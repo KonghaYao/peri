@@ -6,7 +6,7 @@ use crate::application::operations::{CompletionGate, OperationScope, OperationTi
 use peri_middlewares::mcp::{
     InstallPlan, RegistryLifecycleStatus, RegistryServerDetail, RegistryServerListItem,
 };
-use peri_tui_components::textarea::TextAreaState;
+use peri_tui_components::input::TextField;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum MarketFetchStatus {
@@ -61,16 +61,16 @@ pub(crate) enum AddSourceField {
 /// 列表页内联「新增来源」草稿：别名 → URL。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AddSourceDraft {
-    pub alias: String,
-    pub url: String,
+    pub alias: TextField,
+    pub url: TextField,
     pub field: AddSourceField,
 }
 
 impl Default for AddSourceDraft {
     fn default() -> Self {
         Self {
-            alias: String::new(),
-            url: String::new(),
+            alias: TextField::default(),
+            url: TextField::default(),
             field: AddSourceField::Alias,
         }
     }
@@ -84,7 +84,7 @@ impl AddSourceDraft {
         };
     }
 
-    pub fn active_mut(&mut self) -> &mut String {
+    pub fn active_mut(&mut self) -> &mut TextField {
         match self.field {
             AddSourceField::Alias => &mut self.alias,
             AddSourceField::Url => &mut self.url,
@@ -108,7 +108,7 @@ pub(crate) struct MarketState {
     pub source_url: String,
     pub source_index: usize,
     pub sources: Vec<(String, String, bool)>,
-    pub editor: TextAreaState,
+    pub editor: TextField,
     pub search_focused: bool,
     pub status: MarketFetchStatus,
     pub items: Vec<MarketListItem>,
@@ -131,7 +131,7 @@ impl Default for MarketState {
             source_url: peri_config::PERI_MARKET_REGISTRY_URL.to_string(),
             source_index: 0,
             sources: Vec::new(),
-            editor: TextAreaState::default(),
+            editor: TextField::default(),
             search_focused: false,
             status: MarketFetchStatus::Idle,
             items: Vec::new(),

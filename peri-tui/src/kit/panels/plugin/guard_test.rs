@@ -296,3 +296,31 @@ fn loading_has_one_completion_owner() {
     ));
     assert!(!state.is_pending());
 }
+
+#[test]
+#[serial]
+fn escape_cancels_the_marketplace_draft_without_closing_the_panel() {
+    use crate::kit::atoms::ACTIVE_PANEL;
+    let _guard = Guard::new();
+    operation::tests::mount_panel(|panel| {
+        *panel.active_tab.write() = PluginViewTab::Marketplaces;
+        let before = ACTIVE_PANEL.get();
+        assert!(before.is_some());
+        panel.event(key(KeyCode::Enter));
+        assert!(*panel.add_marketplace_active.read());
+        panel.event(key(KeyCode::Char('a')));
+        panel.event(key(KeyCode::Left));
+        panel.event(key(KeyCode::Char('中')));
+        assert_eq!(panel.add_marketplace_input.read().value(), "中a");
+        panel.event(key(KeyCode::Tab));
+        assert_eq!(*panel.active_tab.read(), PluginViewTab::Marketplaces);
+        panel.event(key(KeyCode::Esc));
+        assert!(!*panel.add_marketplace_active.read());
+        assert!(panel.add_marketplace_input.read().value().is_empty());
+        assert!(Guard::requests().is_empty());
+        assert_eq!(ACTIVE_PANEL.get(), before);
+
+        panel.event(key(KeyCode::Esc));
+        assert!(ACTIVE_PANEL.get().is_none());
+    });
+}

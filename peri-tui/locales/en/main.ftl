@@ -1505,6 +1505,7 @@ popup-hitl-truncated-info =     ... ({ $chars } chars total)
 popup-hitl-batch-header =   Batch ({ $more } more):
 popup-hitl-batch-item =     - { $name } ({ $input })
 popup-hitl-batch-more =     ... and { $count } more
+popup-hitl-btn-close = Close
 popup-hitl-action-hint =   Enter: approve  |  Esc: reject
 popup-hitl-title =  Approval Required 
 

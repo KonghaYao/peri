@@ -9,7 +9,7 @@ use super::{data, discover, identity, operation, panel_handler, render, search_h
 use crate::app::panel_types::PanelKind;
 use crate::application::operations::OperationScope;
 use crate::i18n;
-use peri_tui_components::textarea::TextAreaState;
+use peri_tui_components::input::TextField;
 
 use fluent_bundle::FluentValue;
 use peri_theme::atoms::THEME_ATOM;
@@ -141,7 +141,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
     let operation = hooks.use_state(operation::OperationState::default);
     let projection_error = hooks.use_atom(&SERVICE_PROJECTION_ERROR);
     let plugin_error = hooks.use_atom(&PLUGIN_PROJECTION_ERROR);
-    let add_marketplace_input = hooks.use_state(TextAreaState::default);
+    let add_marketplace_input = hooks.use_state(TextField::default);
     let add_marketplace_active = hooks.use_state(|| false);
     // Marketplace detail state
     let marketplace_detail = hooks.use_state(|| Option::<MarketplaceIdentity>::None);
@@ -307,6 +307,7 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
         let theme = theme_def.read();
         (render::Styles::new(&theme), TabStyles::panel(&theme))
     };
+    let width = area.map_or(80, |rect| rect.width);
     let mut lines: Vec<Line<'_>> = Vec::new();
 
     // ── tab bar ──
@@ -397,11 +398,11 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 );
                 self::render::render_discover_list(
                     &mut lines,
-                    &discover_read.editor.text,
-                    show_cursor && discover_read.focused,
-                    &discover_read.status,
+                    &discover_read,
+                    show_cursor,
                     &items,
-                    discover_read.selected,
+                    width,
+                    &theme_def.read(),
                     scroll,
                     VISIBLE_ITEMS,
                     &styles,
@@ -412,8 +413,9 @@ pub fn PluginPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                 sel,
                 &styles,
                 operation.read().pending_action() == Some("refresh_marketplace"),
-                *add_marketplace_active.read(),
-                add_marketplace_input.read().text.as_str(),
+                (*add_marketplace_active.read()).then_some(&*add_marketplace_input.read()),
+                width,
+                &theme_def.read(),
                 confirm_action.read().clone().as_deref(),
                 marketplace_confirmation
                     .read()

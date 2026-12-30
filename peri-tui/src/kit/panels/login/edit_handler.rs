@@ -1,3 +1,4 @@
+use peri_tui_components::input::TextField;
 use std::path::PathBuf;
 
 use crate::chatgpt_auth::AuthTarget;
@@ -574,98 +575,32 @@ fn handle_login_text_input(
         return true;
     }
 
-    use KeyCode::*;
-    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-
-    // 先取长度与快照，再在可变借用内编辑，避免跨字段借用冲突。
-    let mut value = state.field_text(field);
-    let chars: Vec<char> = value.chars().collect();
-
-    let mut edited = false;
-    match key.code {
-        Char(ch) if !is_ctrl => {
-            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                state.inline_error = Some(super::edit_state::LoginError {
-                    field,
-                    message: crate::i18n::tr("login-error-single-line"),
-                    kind: LoginErrorKind::Field,
-                });
-                return true;
-            }
-            let pos = (*edit_cursor).min(chars.len());
-            let prefix: String = chars[..pos].iter().collect();
-            let suffix: String = chars[pos..].iter().collect();
-            value = format!("{}{}{}", prefix, ch, suffix);
-            *edit_cursor = pos + 1;
-            edited = true;
-        }
-        Backspace if !is_ctrl => {
-            if *edit_cursor > 0 && *edit_cursor <= chars.len() {
-                let prefix: String = chars[..*edit_cursor - 1].iter().collect();
-                let suffix: String = chars[*edit_cursor..].iter().collect();
-                value = format!("{}{}", prefix, suffix);
-                *edit_cursor -= 1;
-                edited = true;
-            } else if *edit_cursor > chars.len() && !chars.is_empty() {
-                value = chars[..chars.len() - 1].iter().collect();
-                *edit_cursor = chars.len() - 1;
-                edited = true;
-            }
-        }
-        Delete => {
-            if *edit_cursor < chars.len() {
-                let prefix: String = chars[..*edit_cursor].iter().collect();
-                let suffix: String = chars[*edit_cursor + 1..].iter().collect();
-                value = format!("{}{}", prefix, suffix);
-                edited = true;
-            }
-        }
-        Left if !is_ctrl => {
-            if *edit_cursor > 0 {
-                *edit_cursor -= 1;
-            }
-            return true;
-        }
-        Right if !is_ctrl => {
-            let max_pos = chars.len();
-            if *edit_cursor < max_pos {
-                *edit_cursor += 1;
-            }
-            return true;
-        }
-        Home if !is_ctrl => {
-            *edit_cursor = 0;
-            return true;
-        }
-        End if !is_ctrl => {
-            *edit_cursor = chars.len();
-            return true;
-        }
-        Char('w') if is_ctrl => {
-            let pos = (*edit_cursor).min(chars.len());
-            if pos == 0 {
-                return true;
-            }
-            let mut end = pos;
-            while end > 0 && chars[end - 1].is_whitespace() {
-                end -= 1;
-            }
-            while end > 0 && !chars[end - 1].is_whitespace() {
-                end -= 1;
-            }
-            let prefix: String = chars[..end].iter().collect();
-            let suffix: String = chars[pos..].iter().collect();
-            *edit_cursor = end;
-            value = format!("{}{}", prefix, suffix);
-            edited = true;
-        }
-        _ => return false,
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl && !matches!(key.code, KeyCode::Char('w') | KeyCode::Delete) {
+        return false;
+    }
+    if matches!(key.code, KeyCode::Char(ch) if !TextField::accepts(ch)) {
+        state.inline_error = Some(LoginError {
+            field,
+            message: crate::i18n::tr("login-error-single-line"),
+            kind: LoginErrorKind::Field,
+        });
+        return true;
     }
 
-    if edited {
-        if let Some(target) = state.field_text_mut(field) {
-            *target = value;
-        }
+    let Some(value) = state.field_text_mut(field) else {
+        return false;
+    };
+    // The draft owns the secret. Only the character offset survives between events.
+    let mut input = TextField::at_char(value.as_str(), *edit_cursor);
+    if ctrl && key.code == KeyCode::Delete {
+        input.delete_forward();
+    } else if !input.key(*key) {
+        return false;
+    }
+    *edit_cursor = input.caret_char();
+    if value != input.value() {
+        input.value().clone_into(value);
         if matches!(field, LoginField::PlanStore | LoginField::PlanAccount) {
             // A changed store/account cannot inherit the previous verified identity.
             state.plan.clear_identity();
@@ -688,23 +623,13 @@ pub(super) fn handle_login_paste(
         return;
     }
     const MAX_PASTE_CHARS: usize = 10_000;
-    let normalized = paste_text.replace("\r\n", "\n").replace('\r', "\n");
-    let (sanitized, removed): (String, usize) =
-        normalized
-            .chars()
-            .fold((String::new(), 0usize), |(mut text, removed), ch| {
-                if ch == '\n' || ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-                    (text, removed + 1)
-                } else {
-                    text.push(ch);
-                    (text, removed)
-                }
-            });
-    let truncated: String = sanitized.chars().take(MAX_PASTE_CHARS).collect();
-    if sanitized.chars().count() > truncated.chars().count() {
+    let removed = paste_text.chars().any(|ch| !TextField::accepts(ch));
+    let mut clean = paste_text.chars().filter(|&ch| TextField::accepts(ch));
+    let truncated: String = clean.by_ref().take(MAX_PASTE_CHARS).collect();
+    if clean.next().is_some() {
         tracing::warn!("login panel: paste truncated to {MAX_PASTE_CHARS} chars (CJK-safe)");
     }
-    if removed > 0 {
+    if removed {
         state.inline_error = Some(super::edit_state::LoginError {
             field,
             message: crate::i18n::tr("login-error-single-line"),
@@ -715,20 +640,16 @@ pub(super) fn handle_login_paste(
         state.inline_error = None;
     }
 
-    let mut value = state.field_text(field);
-    let chars: Vec<char> = value.chars().collect();
-    let pos = (*edit_cursor).min(chars.len());
-    let prefix: String = chars[..pos].iter().collect();
-    let suffix: String = chars[pos..].iter().collect();
-    let paste_len = truncated.chars().count();
-    value = format!("{}{}{}", prefix, truncated, suffix);
-    if let Some(target) = state.field_text_mut(field) {
-        *target = value;
-    }
+    let Some(value) = state.field_text_mut(field) else {
+        return;
+    };
+    let mut input = TextField::at_char(value.as_str(), *edit_cursor);
+    input.insert_str(&truncated);
+    *edit_cursor = input.caret_char();
+    input.value().clone_into(value);
     if matches!(field, LoginField::PlanStore | LoginField::PlanAccount) {
         state.plan.clear_identity();
     }
-    *edit_cursor = pos + paste_len;
 }
 
 use crate::kit::atoms::CONFIG_SOURCE_HANDLE;

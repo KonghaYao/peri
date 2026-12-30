@@ -377,34 +377,5 @@ pub(super) fn scroll_subview_focus(
         }
     };
     let height = area.height.saturating_sub(2).max(1) as usize;
-    let max_offset = total.saturating_sub(height);
-    let mut sv = sv_state.write();
-    let offset = sv.offset().y as usize;
-    let next = next_scroll_offset(row, offset, height, max_offset);
-    sv.set_offset(Position::new(0, next as u16));
-}
-
-/// Keep a focused content row inside `[offset, offset + height)`.
-fn next_scroll_offset(row: usize, offset: usize, height: usize, max_offset: usize) -> usize {
-    let next = if row < offset {
-        row
-    } else if row >= offset + height {
-        row + 1 - height
-    } else {
-        offset
-    };
-    next.min(max_offset)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::next_scroll_offset;
-
-    #[test]
-    fn focus_scrolls_up_down_and_clamps_to_content_end() {
-        assert_eq!(next_scroll_offset(2, 5, 10, 40), 2);
-        assert_eq!(next_scroll_offset(20, 0, 10, 40), 11);
-        assert_eq!(next_scroll_offset(20, 15, 10, 40), 15);
-        assert_eq!(next_scroll_offset(45, 0, 10, 40), 36);
-    }
+    peri_tui_components::scroll_area::reveal_row(&mut sv_state.write(), row, total, height);
 }

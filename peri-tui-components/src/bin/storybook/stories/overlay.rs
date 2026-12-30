@@ -7,10 +7,12 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph, Widget};
+use ratatui::widgets::{Clear, Paragraph, StatefulWidget, Widget};
 use ratatui_kit::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
-use peri_tui_components::overlay::{OverlayActions, OverlayFrame, OverlayHit, actions, hit};
+use peri_tui_components::overlay::{
+    ActionPopup, OverlayAction, OverlayActions, OverlayFrame, OverlayHit, actions, hit,
+};
 
 use super::{Ink, StoryState, Variant, WHEEL_ROWS, accent_style, muted_style, rect_contains};
 
@@ -23,21 +25,21 @@ pub(crate) struct OverlayFixture {
     body: &'static [(&'static str, Ink)],
     width: u16,
     height: u16,
-    /// 外框内点击是否执行确认（下载弹窗没有确认动作）。
-    click_confirms: bool,
+    /// 是否有确认和返回按钮（下载弹窗没有确认动作）。
+    has_actions: bool,
     confirm_label: &'static str,
 }
 
 const CONFIRM: OverlayFixture = OverlayFixture {
     title: "确认操作",
     body: &[
-        ("  切换到线程「重构 TUI 组件」？", Ink::Text),
-        ("  当前未提交的输入会保留。", Ink::Muted),
+        ("切换到线程「重构 TUI 组件」？", Ink::Text),
+        ("当前未提交的输入会保留。", Ink::Muted),
         ("", Ink::Text),
     ],
     width: 46,
     height: 11,
-    click_confirms: true,
+    has_actions: true,
     confirm_label: "confirmed",
 };
 
@@ -54,7 +56,7 @@ const DOWNLOAD: OverlayFixture = OverlayFixture {
     ],
     width: 46,
     height: 13,
-    click_confirms: false,
+    has_actions: false,
     confirm_label: "popup clicks",
 };
 
@@ -133,34 +135,6 @@ fn action_row() -> OverlayActions {
     actions("确认", "返回", super::theme())
 }
 
-/// 动作行的绝对行号与按钮列区间（相对弹窗内区左上角）。
-fn action_geometry(state: &OverlayState, area: Rect) -> Option<(u16, (u16, u16))> {
-    if !state.fixture.click_confirms {
-        return None;
-    }
-    let popup = popup_rect(area, state.fixture);
-    // 正文从内区左上角开始；动作行紧随 fixture 正文之后。
-    let row = popup
-        .y
-        .saturating_add(1)
-        .saturating_add(state.fixture.body.len() as u16);
-    let actions = action_row();
-    let x = popup.x.saturating_add(1);
-    Some((
-        row,
-        (
-            x.saturating_add(actions.back.0),
-            x.saturating_add(actions.back.1),
-        ),
-    ))
-}
-
-#[cfg(test)]
-pub(crate) fn back_button_bounds(state: &OverlayState, area: Rect) -> Option<Rect> {
-    let (row, (start, end)) = action_geometry(state, area)?;
-    Some(Rect::new(start, row, end.saturating_sub(start), 1))
-}
-
 fn body_lines(state: &OverlayState) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = state
         .fixture
@@ -168,10 +142,9 @@ fn body_lines(state: &OverlayState) -> Vec<Line<'static>> {
         .iter()
         .map(|(text, color)| Line::from(Span::styled(*text, color.style())))
         .collect();
-    if state.fixture.click_confirms {
-        lines.push(action_row().line);
+    if state.fixture.has_actions {
         lines.push(Line::from(Span::styled(
-            format!("  已确认 {} 次", state.confirmed),
+            format!("已确认 {} 次", state.confirmed),
             accent_style(),
         )));
     }
@@ -204,15 +177,20 @@ pub(crate) fn render(state: &OverlayState, area: Rect, buf: &mut Buffer) {
         // 宿主在既有矩形只清屏一次；OverlayFrame 自己不清屏。
         Clear.render(popup, buf);
         let frame = frame_for(state.fixture);
-        frame.render(popup, buf);
-        let inner = frame.inner(popup);
-        let body = Rect::new(
-            inner.x.saturating_add(1),
-            inner.y,
-            inner.width.saturating_sub(2),
-            inner.height,
-        );
-        if body.width > 0 && body.height > 0 {
+        if state.fixture.has_actions {
+            ActionPopup {
+                frame,
+                body: body_lines(state),
+                buttons: Some(action_row()),
+                hint: None,
+                scrollbar: peri_tui_components::scrollbar::ScrollbarStyles::from_theme(
+                    super::theme(),
+                ),
+            }
+            .render(popup, buf, &mut Default::default());
+        } else {
+            frame.render(popup, buf);
+            let body = frame.inner(popup).inner(ratatui::layout::Margin::new(1, 0));
             Paragraph::new(body_lines(state)).render(body, buf);
         }
     }
@@ -227,7 +205,8 @@ pub(crate) fn handle_mouse(state: &mut OverlayState, mouse: &MouseEvent, area: R
     if !rect_contains(area, mouse.column, mouse.row) {
         return false;
     }
-    let boundary = hit(mouse, popup_rect(area, state.fixture));
+    let popup = popup_rect(area, state.fixture);
+    let boundary = hit(mouse, popup);
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => match boundary {
             // 外点归宿主：故事只记账，不触发确认。
@@ -236,15 +215,14 @@ pub(crate) fn handle_mouse(state: &mut OverlayState, mouse: &MouseEvent, area: R
                 false
             }
             OverlayHit::Border | OverlayHit::Inside => {
-                if state.fixture.click_confirms {
-                    let on_back =
-                        action_geometry(state, area).is_some_and(|(row, (start, end))| {
-                            mouse.row == row && (start..end).contains(&mouse.column)
-                        });
-                    if on_back {
-                        state.back += 1;
-                    } else {
-                        state.confirmed += 1;
+                if state.fixture.has_actions {
+                    match action_row()
+                        .layout(popup)
+                        .action_at(mouse.column, mouse.row)
+                    {
+                        Some(OverlayAction::Back) => state.back += 1,
+                        Some(OverlayAction::Confirm) => state.confirmed += 1,
+                        None => {}
                     }
                 }
                 true

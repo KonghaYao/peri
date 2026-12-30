@@ -13,8 +13,12 @@ use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
-use crate::textarea::{TextAreaState, TextAreaStyles, display_width_before};
+use crate::textarea::{TextAreaState, TextAreaStyles};
 
 /// Mask character used for secret fields.
 pub const MASK: char = '•';
@@ -65,6 +69,14 @@ impl TextField {
         field
     }
 
+    /// Restore a character caret without copying a host's undo history or selection.
+    #[must_use]
+    pub fn at_char(value: impl Into<String>, caret: usize) -> Self {
+        let mut field = Self::new(value);
+        field.state.cursor = caret.min(field.state.len());
+        field
+    }
+
     /// Current value. Secret callers must not display the result.
     #[must_use]
     pub fn value(&self) -> &str {
@@ -94,9 +106,15 @@ impl TextField {
         self.set_value("");
     }
 
-    /// Insert text, dropping control characters (a paste may include newlines).
+    /// Characters that can be entered in a single-line field.
+    #[must_use]
+    pub fn accepts(ch: char) -> bool {
+        !ch.is_control() && !matches!(ch, '\u{2028}' | '\u{2029}')
+    }
+
+    /// Insert text, dropping control characters and Unicode line separators.
     pub fn insert_str(&mut self, text: &str) {
-        let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        let clean: String = text.chars().filter(|&ch| Self::accepts(ch)).collect();
         if clean.is_empty() {
             return;
         }
@@ -105,7 +123,7 @@ impl TextField {
 
     /// Insert one character at the caret.
     pub fn insert_char(&mut self, character: char) {
-        if !character.is_control() {
+        if Self::accepts(character) {
             self.state.insert_char(character);
         }
     }
@@ -267,6 +285,7 @@ impl TextField {
     pub fn key(&mut self, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release
             || matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter)
+            || matches!(key.code, KeyCode::Char(c) if !Self::accepts(c))
         {
             return false;
         }
@@ -294,9 +313,29 @@ impl TextField {
         if area.is_empty() {
             return;
         }
-        let view = self.display(area.width, false);
+        self.line(Span::default(), area.width, theme, focused, placeholder)
+            .render(Rect { height: 1, ..area }, buf);
+    }
+
+    /// Same plain-text field for panels that compose styled lines. The prefix
+    /// counts towards the total width and never scrolls with the input.
+    #[must_use]
+    pub fn line(
+        &self,
+        prefix: Span<'static>,
+        width: u16,
+        theme: &ThemeDefinition,
+        focused: bool,
+        placeholder: &str,
+    ) -> Line<'static> {
+        let budget = usize::from(width).saturating_sub(prefix.width());
+        let mut line = Line::from(prefix);
+        if budget == 0 {
+            return line;
+        }
+        let view = self.display(budget as u16, false);
         let styles = TextAreaStyles::from_theme(theme);
-        let (text, style) = if self.value().is_empty() {
+        let (text, base) = if self.value().is_empty() {
             (placeholder, styles.placeholder)
         } else {
             (
@@ -304,119 +343,137 @@ impl TextField {
                 Style::new().fg(theme.semantic.text.primary),
             )
         };
-        buf.set_stringn(area.x, area.y, text, usize::from(area.width), style);
-        if focused {
-            if let Some((from, to)) = view.selection {
-                buf.set_style(
-                    Rect::new(area.x + from, area.y, to - from, 1),
-                    styles.selection,
-                );
+        // Group adjacent graphemes into runs. Keep the cursor and selection
+        // on the same cell boundaries as the field's horizontal viewport.
+        let mut col = 0;
+        let mut start = 0;
+        let mut visible = 0;
+        let mut current = base;
+        for (byte, glyph) in text.grapheme_indices(true) {
+            let end = col + glyph.width();
+            if end > budget {
+                break;
             }
-            buf[(area.x + view.caret_col, area.y)].set_style(styles.cursor);
+            let mut style = base;
+            if focused
+                && view
+                    .selection
+                    .is_some_and(|(from, to)| usize::from(from) < end && col < usize::from(to))
+            {
+                style = style.patch(styles.selection);
+            }
+            if focused && (col..end).contains(&usize::from(view.caret_col)) {
+                style = style.patch(styles.cursor);
+            }
+            if style != current {
+                if start < byte {
+                    line.push_span(Span::styled(text[start..byte].to_owned(), current));
+                }
+                start = byte;
+                current = style;
+            }
+            col = end;
+            visible = byte + glyph.len();
         }
+        if start < visible {
+            line.push_span(Span::styled(text[start..visible].to_owned(), current));
+        }
+        if focused && col == usize::from(view.caret_col) && col < budget {
+            line.push_span(Span::styled(" ", styles.cursor));
+        }
+        line
     }
 
     /// Visible window for the current caret.
     #[must_use]
     pub fn display(&self, width: u16, masked: bool) -> FieldDisplay {
-        let width = usize::from(width.max(1));
-        let caret_char = self.caret_char();
-        let start = self.window_start(width, masked, caret_char);
-        let chars: Vec<char> = self.state.text.chars().collect();
-        let mut text = String::new();
-        let mut used = 0usize;
-        let mut end = start;
-        while end < chars.len() {
-            let character_width = if masked {
-                1
-            } else {
-                display_width_before(&self.state.text, end + 1)
-                    - display_width_before(&self.state.text, end)
-            };
-            if used + character_width > width {
-                break;
-            }
-            used += character_width;
-            text.push(if masked { MASK } else { chars[end] });
-            end += 1;
-        }
-        let caret_width = self.width_between(start, caret_char, masked);
-        let caret_col = caret_width.min(width.saturating_sub(1)) as u16;
-        let selection = self
-            .state
-            .selection_range()
-            .and_then(|(sel_start, sel_end)| {
-                let visible_start = sel_start.max(start);
-                let visible_end = sel_end.min(end);
-                if visible_start >= visible_end {
-                    return None;
-                }
-                let start_cell = self.width_between(start, visible_start, masked);
-                let end_cell = self.width_between(start, visible_end, masked);
-                (start_cell < end_cell).then_some((start_cell as u16, end_cell as u16))
-            });
-        FieldDisplay {
-            text,
-            caret_col,
-            selection,
-        }
+        self.window(width, masked).1
     }
 
-    /// Place the caret from a click `column` inside a field of `width` cells.
-    ///
-    /// The visible window is recomputed with the same rule as [`Self::display`],
-    /// so a click maps to the cell the user actually saw.
-    pub fn caret_from_column(&mut self, column: u16, width: u16, masked: bool) {
+    /// Return the first character index and the painted cells together. A
+    /// character cursor inside a combined glyph uses its leading cell.
+    fn window(&self, width: u16, masked: bool) -> (usize, FieldDisplay) {
         let width = usize::from(width.max(1));
-        let caret_char = self.caret_char();
-        let start = self.window_start(width, masked, caret_char);
-        let chars: Vec<char> = self.state.text.chars().collect();
-        let mut consumed = 0usize;
-        let mut target = start;
-        for offset in start..chars.len() {
-            let character_width = if masked {
-                1
-            } else {
-                display_width_before(&self.state.text, offset + 1)
-                    - display_width_before(&self.state.text, offset)
-            };
-            if usize::from(column) < consumed + character_width {
-                target = offset;
+        let selection = self.state.selection_range();
+        if masked {
+            let caret = self.caret_char();
+            let first = caret.saturating_sub(width - 1);
+            let visible = (self.state.len() - first).min(width);
+            return (
+                first,
+                FieldDisplay {
+                    text: MASK.to_string().repeat(visible),
+                    caret_col: (caret - first) as u16,
+                    selection: selection.and_then(|(a, b)| {
+                        let a = a.saturating_sub(first);
+                        let b = b.saturating_sub(first).min(visible);
+                        (a < b).then_some((a as u16, b as u16))
+                    }),
+                },
+            );
+        }
+
+        let value = self.value();
+        let caret = self.caret();
+        let mut start = caret;
+        let mut col = 0;
+        // Walk whole glyphs once instead of measuring every prefix of a long URL.
+        for (byte, glyph) in value.grapheme_indices(true).rev() {
+            if byte >= caret {
+                continue;
+            }
+            if byte + glyph.len() <= caret {
+                let next = col + glyph.width();
+                if next >= width {
+                    break;
+                }
+                col = next;
+            }
+            start = byte;
+        }
+
+        let first = value[..start].chars().count();
+        let mut index = first;
+        let mut used = 0;
+        let mut view = FieldDisplay {
+            caret_col: col as u16,
+            ..FieldDisplay::default()
+        };
+        for glyph in value[start..].graphemes(true) {
+            let end = used + glyph.width();
+            if end > width {
                 break;
             }
-            consumed += character_width;
-            target = offset + 1;
+            let next = index + glyph.chars().count();
+            if used < end && selection.is_some_and(|(a, b)| a < next && b > index) {
+                view.selection.get_or_insert((used as u16, end as u16)).1 = end as u16;
+            }
+            view.text.push_str(glyph);
+            used = end;
+            index = next;
         }
-        self.state.cursor = target.min(chars.len());
+        (first, view)
+    }
+
+    /// Reuse the painted window, including wide glyphs and the masked view.
+    pub fn caret_from_column(&mut self, column: u16, width: u16, masked: bool) {
+        let (mut target, view) = self.window(width, masked);
+        let mut cells = 0;
+        for glyph in view.text.graphemes(true) {
+            cells += glyph.width();
+            if usize::from(column) < cells {
+                break;
+            }
+            target += glyph.chars().count();
+        }
+        self.state.cursor = target;
         self.state.cancel_selection();
     }
 
     /// Caret character index, clamped to the text length.
-    fn caret_char(&self) -> usize {
+    #[must_use]
+    pub fn caret_char(&self) -> usize {
         self.state.cursor.min(self.state.len())
-    }
-
-    /// First visible character so the caret stays inside the last cell.
-    fn window_start(&self, width: usize, masked: bool, caret_char: usize) -> usize {
-        let limit = width.saturating_sub(1);
-        let mut start = caret_char;
-        while start > 0 {
-            if self.width_between(start - 1, caret_char, masked) > limit {
-                break;
-            }
-            start -= 1;
-        }
-        start
-    }
-
-    /// Cell width between two character indexes.
-    fn width_between(&self, start: usize, end: usize, masked: bool) -> usize {
-        if masked {
-            end.saturating_sub(start)
-        } else {
-            display_width_before(&self.state.text, end)
-                .saturating_sub(display_width_before(&self.state.text, start))
-        }
     }
 }
 

@@ -263,3 +263,78 @@ fn themed_frames_share_geometry_and_respect_warning_titles() {
         assert_eq!(buf[(5, 1)].bg, theme.component.popup.bg);
     }
 }
+
+#[test]
+fn popup_footer_draws_at_its_hit_rects_after_resizing_and_wrapping() {
+    use ratatui::widgets::StatefulWidget;
+
+    let theme = peri_theme::builtin::dark_theme();
+    for (width, height) in [(64, 14), (32, 8), (15, 9), (9, 6), (7, 4), (1, 1)] {
+        let area = Rect::new(5, 3, width, height);
+        let buttons = actions("Confirm", "Close", &theme);
+        let layout = buttons.layout(area);
+        let mut buf = Buffer::empty(area);
+        super::ActionPopup {
+            frame: frame(),
+            body: vec![Line::from("long body ".repeat(30))],
+            buttons: Some(buttons),
+            hint: Some(Line::from("Enter / Esc")),
+            scrollbar: crate::scrollbar::ScrollbarStyles::from_theme(&theme),
+        }
+        .render(area, &mut buf, &mut Default::default());
+        if width < 9 {
+            assert!(layout.confirm.is_empty() && layout.back.is_empty());
+            continue;
+        }
+        assert_eq!(
+            layout.back.y,
+            area.bottom() - if height >= 7 { 3 } else { 2 }
+        );
+        assert_eq!(layout.confirm.y < layout.back.y, width < 20);
+        for (rect, action, text) in [
+            (layout.confirm, OverlayAction::Confirm, "Confirm"),
+            (layout.back, OverlayAction::Back, "Close"),
+        ] {
+            assert!(row_text(&buf, rect.y).contains(text));
+            assert_eq!(buf[(rect.x + 1, rect.y)].symbol(), "C");
+            assert_eq!(layout.action_at(rect.x, rect.y), Some(action));
+            assert_eq!(layout.action_at(rect.right() - 1, rect.y), Some(action));
+            assert_eq!(layout.action_at(rect.right(), rect.y), None);
+        }
+    }
+}
+
+#[test]
+fn compact_approval_scrolls_only_the_body_to_the_end_of_a_wrapped_command() {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent};
+    use ratatui::widgets::StatefulWidget;
+
+    let theme = peri_theme::builtin::dark_theme();
+    let area = Rect::new(2, 2, 40, 6);
+    let popup = super::ActionPopup {
+        frame: frame(),
+        body: vec![
+            Line::from("Tool: Bash"),
+            Line::default(),
+            Line::from("{"),
+            Line::from(format!("  command: {} END", "echo test ".repeat(8))),
+            Line::from("}"),
+        ],
+        buttons: Some(actions("Confirm", "Close", &theme)),
+        hint: None,
+        scrollbar: crate::scrollbar::ScrollbarStyles::from_theme(&theme),
+    };
+    let mut scroll = crate::scroll_area::ScrollArea::default();
+    let mut buf = Buffer::empty(area);
+    (&popup).render(area, &mut buf, &mut scroll);
+    let footer = row_text(&buf, area.bottom() - 2);
+    assert!(footer.contains("Confirm    Close"));
+    assert!(row_text(&buf, area.y + 3).contains("command"));
+    assert!(scroll.mouse(mouse(MouseEventKind::ScrollDown, 10, 4)));
+    let mut buf = Buffer::empty(area);
+    (&popup).render(area, &mut buf, &mut scroll);
+    assert!(row_text(&buf, area.y + 2).contains("END"));
+    assert_eq!(row_text(&buf, area.bottom() - 2), footer);
+    assert!(scroll.key(KeyEvent::from(KeyCode::Home)));
+    assert_eq!(scroll.offset(), 0);
+}

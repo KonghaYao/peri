@@ -99,7 +99,7 @@ fn overlay_popup(app: &App, area: Rect) -> Rect {
 }
 
 #[test]
-fn overlay_confirm_click_inside_is_an_action_and_outside_is_left_to_the_host() {
+fn overlay_only_buttons_decide_and_outside_clicks_are_left_to_the_host() {
     let mut app = story_app("overlay", "confirm");
     let area = Rect::new(0, 10, 60, 20);
     let popup = overlay_popup(&app, area);
@@ -118,32 +118,27 @@ fn overlay_confirm_click_inside_is_an_action_and_outside_is_left_to_the_host() {
     assert_eq!(overlay_state(&app).confirmed, 0);
     assert_eq!(overlay_state(&app).outside, 1);
 
-    // 内区点击 = 确认。
+    for row in [popup.y, popup.y + 2, popup.bottom() - 2] {
+        assert!(handle_story_mouse(
+            &mut app.state,
+            &mouse(MouseEventKind::Down(MouseButton::Left), popup.x + 3, row),
+            area
+        ));
+    }
+    assert_eq!(overlay_state(&app).confirmed, 0);
     assert!(handle_story_mouse(
         &mut app.state,
         &mouse(
             MouseEventKind::Down(MouseButton::Left),
-            popup.x + 2,
-            popup.y + 2
+            popup.x + 3,
+            popup.bottom() - 3
         ),
         area
     ));
     assert_eq!(overlay_state(&app).confirmed, 1);
 
-    // 上边框同样属于弹窗（整窗点击）。
-    assert!(handle_story_mouse(
-        &mut app.state,
-        &mouse(
-            MouseEventKind::Down(MouseButton::Left),
-            popup.x + 2,
-            popup.y
-        ),
-        area
-    ));
-    assert_eq!(overlay_state(&app).confirmed, 2);
-
     let screen = dump_screen(&mut app, 100, 32);
-    assert!(screen.contains("已确认 2 次"));
+    assert!(screen.contains("已确认 1 次"));
     assert!(screen.contains("outside clicks 1"));
 }
 
@@ -151,9 +146,14 @@ fn overlay_confirm_click_inside_is_an_action_and_outside_is_left_to_the_host() {
 fn overlay_back_button_reports_back_instead_of_confirming() {
     let mut app = story_app("overlay", "confirm");
     let area = Rect::new(0, 10, 60, 20);
-    let back = crate::stories::overlay::back_button_bounds(overlay_state(&app), area)
-        .expect("confirm story renders a back button");
-    assert!(back.width > 0 && back.height == 1);
+    let popup = overlay_popup(&app, area);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    crate::stories::overlay::render(overlay_state(&app), area, &mut buf);
+    let back = area
+        .positions()
+        .find(|&pos| buf[pos].symbol() == "返")
+        .unwrap();
+    assert_eq!(back.y, popup.bottom() - 3);
 
     assert!(handle_story_mouse(
         &mut app.state,

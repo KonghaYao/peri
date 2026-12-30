@@ -5,9 +5,6 @@
 //! - 完成后本组件处理 Esc；下载中交给 root 关闭展示，后台任务继续
 
 use ratatui_kit::crossterm::event::Event;
-use ratatui_kit::crossterm::event::KeyCode;
-use ratatui_kit::crossterm::event::KeyEventKind;
-use ratatui_kit::crossterm::event::KeyModifiers;
 use ratatui_kit::prelude::*;
 use ratatui_kit::ratatui::style::Style;
 use ratatui_kit::ratatui::text::Line;
@@ -16,31 +13,21 @@ use ratatui_kit::ratatui::text::Span;
 use crate::i18n;
 
 use peri_theme::atoms::THEME_ATOM;
-use peri_tui_components::overlay::OverlayFrame;
+use peri_tui_components::dialog::Dialog;
+use peri_tui_components::overlay::{OverlayAction, OverlayFrame};
 
 /// 弹窗最大行数（标题 + 条目）
 const MAX_VISIBLE_ITEMS: usize = 16;
 
 pub(crate) fn handle_download_progress_event(event: Event) -> EventResult {
-    let Event::Key(key) = event else {
-        return EventResult::Ignored;
-    };
-    if key.kind != KeyEventKind::Press {
-        return EventResult::Ignored;
+    // 仅接收键盘。未完成时交给 root Esc 链关闭展示，后台下载继续。
+    if Dialog::for_frame(None).decision(&event, None) == Some(OverlayAction::Back)
+        && DOWNLOAD_PROGRESS.state().read().finished
+    {
+        crate::kit::popup_overlay::close_popup();
+        return EventResult::Consumed;
     }
-    match (key.modifiers, key.code) {
-        // 未完成时交给 root Esc 链关闭展示；展示清空不释放下载 owner。
-        (KeyModifiers::NONE, KeyCode::Esc) => {
-            let dl = DOWNLOAD_PROGRESS.state();
-            let current = dl.read().clone();
-            if current.finished {
-                crate::kit::popup_overlay::close_popup();
-                return EventResult::Consumed;
-            }
-            EventResult::Ignored
-        }
-        _ => EventResult::Ignored,
-    }
+    EventResult::Ignored
 }
 
 #[component]

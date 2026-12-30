@@ -259,7 +259,7 @@ re-export，`persistence.rs` 维护 revision 保存；`tui_config.rs` 只 re-exp
 | SlashCompletion / MentionPopup | `slash_completion.rs` + `mention_popup.rs` | slash 命令补全弹窗（fuzzy 过滤，仅搜索层）；文件 @mention 弹窗 |
 | PanelOverlay / PopupOverlay | `panel_overlay.rs` + `popup_overlay.rs` | 面板层（`PanelOverlay`）与居中弹窗层（`PopupOverlay`，`open_popup`） |
 | 面板目录 PanelRegistry | `panel_registry.rs` | 面板种类→渲染函数注册表（`render`、`open_panel`、快捷键 `from_shortcut`） |
-| AskUserPanel（问答面板） | panels/ask_user/ask_user_panel.rs + ask_user/{form,typing}.rs | 面板保留主题布局、命中区域与 owner 响应副作用；`FormState` 处理选择/导航/编辑/答案构造，鼠标与 Space 共用操作；外部 elicitation 在 Tab 前多渲染来源/URL 头部，`elicitation_header_rows` 让点击行映射与渲染同构 |
+| AskUserPanel（问答面板） | panels/ask_user/ask_user_panel.rs + ask_user/{form,typing}.rs | 面板保留主题布局、命中区域与 owner 响应副作用；`FormState` 处理选择/导航/编辑/答案构造，鼠标与 Space 共用操作；`build_lines` 记录选项、输入与外部 elicitation 动作实际占用的行，`FormHits::at` 按滚动偏移命中 |
 | 模型与 Workflow 面板回归 | panels/{model,workflow}_test.rs | 私有 tests 模块挂载；覆盖窄屏列宽、run 选择与 Unicode 截断，生产渲染仍在对应面板 |
 | 模型配置编辑与提交 | panels/model/model_panel.rs + model/{edit,editor_view,panel_input,panel_render}.rs + model/{hit,responses,mouse,provider,commit}_test.rs | `switch_active_alias` 保留面板/快捷弹窗共同入口；`edit_field` 修改唯一 PeriConfig，`commit_snapshot` 在释放配置锁后统一保存、通知、按 `ModelChange` 投影并推送 ACP；inactive 编辑不切换展示，alias 切换独有高亮。右栏固定六行（Provider / Model / Effort / Max tokens / Context window / 1m enable），所有 provider 共用同一渲染与编辑路径；已知订阅模型由配置解析器提供缺失窗口的 1M 默认值，编辑时预填而不自动落盘；窗口输入 Enter 保存、Esc 放弃，其余字段即时保存；底部 `provider_button_label` 命中区与 `Ctrl+L` 共用 `open_provider_management`；真实磁盘/MPSC 回归覆盖保存失败不推送 |
 | tool 展示 | `tool_display.rs` + `tool_semantics.rs` + `shell_summary.rs` | `format_tool_name`（本地化动词）；skill/todo/shell 语义展示（`tool_semantics`）、todo diff；Bash 的 Shell presentation 由 `shell_summary.rs` 解析纯工具链（剥离 `cd`、环境赋值、包装器，保留子命令），header 只放工具链，完整命令作为常驻第二行，展开后不重复；缺少 `raw_input.command` 的旧记录仍走通用摘要。`format_tool_args` 为**匹配型归一**：先按传入名匹配、未命中再用 `original_tool_name_of_effective` 归一后的原始名重试，因此 当前 Web 原名按绑定来源走 WebSearch / WebFetch 的参数摘要；历史前缀仅用于旧记录兼容；未知名（含外部 `mcp__*`）两次都不命中 ⇒ 通用路径。本模块**不得**硬编码 effective name 字面量或自建反查表（A4 / A8） |
@@ -329,9 +329,12 @@ re-export，`persistence.rs` 维护 revision 保存；`tui_config.rs` 只 re-exp
 | --- | --- | --- |
 | 可交互示例 | [组件与 Storybook 入口](../../peri-tui-components/README.md#interactive-examples)、`src/bin/storybook/stories/{deploy,controls,explorer,profile}.rs`（在组件 crate 下） | 复用 `choice`、`table`、`dialog`、`slider`、`switch`、`tree`、`scroll_area`、`form` 与现有编辑器，按焦点和最近绘制的区域分发事件，示例操作仅影响本地状态 |
 | 面板列表与页签 | `list::ListRowStyles`、`tabs::TabStyles` | 提供选中与启用状态，维护稳定的项目身份和点击位置 |
-| 设置向导与登录 | `form::FormStyles`、`textarea::TextAreaStyles` | 密钥先脱敏，再传入显示值、字符位置和可用列数 |
+| 单行编辑 | `input::TextField::{at_char, key, line, caret_from_column}` | 插件搜索、添加市场、MCP 搜索与来源草稿持有输入状态。登录与设置向导按事件恢复草稿光标，保留字段校验，交给 `form::FormStyles` 的密钥必须已脱敏 |
+| 配置与问答 | `switch::Switch::segments`、`choice::segment`、`ChoiceKind::prefix` | 配置面板保留开关写入，问答保留可取消的单选和多选提交顺序 |
+| MCP 表格 | `table::Grid::{new, body, item_at, reveal}`、`panels/mcp/{installed,doctor/render,market/render}.rs` | 安装、诊断、市场页提供行数据和固定头尾，表格随同一 ScrollView 滚动。回归见 `panels/mcp/tests/{installed,registry}.rs` |
+| 选中行跟随 | `scroll_area::reveal_row` | 会话列表、登录面板和 MCP 在事件中传入当前行及视口高度，宿主继续管理滚轮与焦点 |
 | 工具与后台任务 | `activity::{ActivityRow, ActivitySummary, group_heading}` | 决定状态、摘要、折叠、符号和动画相位 |
-| 模态弹窗 | `overlay::OverlayFrame::{themed, warning}`、`kit/popups/mod.rs::popup_text_shell` | 控制清屏、路由、焦点和确认动作 |
+| 模态弹窗 | `dialog::Dialog::{for_frame, decision, mouse}`、`overlay::OverlayFrame::{themed, warning}`、`kit/popups/mod.rs::popup_text_shell` | 确认、审批、下载和模型快切按上一帧几何处理事件。宿主负责清屏、快照校验、前景焦点和动作执行 |
 | 文本选区 | `selection::{highlight_range, highlight_style}` | 先映射视觉行和复制范围，再按相同字节范围高亮 |
 
 ### 面板与弹窗（src/kit/panels/ + popups/ + overlay）

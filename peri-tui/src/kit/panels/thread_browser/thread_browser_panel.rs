@@ -322,7 +322,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                         let selected =
                             peri_tui_components::list_nav::previous_selection(*cursor.read());
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        crate::kit::panels::shared::scroll::keep_selection_visible(
+                        peri_tui_components::scroll_area::reveal_row(
                             &mut sv.write(),
                             selected,
                             item_count,
@@ -332,7 +332,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     KeyCode::PageUp => {
                         let selected = cursor.read().saturating_sub(viewport_rows);
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        crate::kit::panels::shared::scroll::keep_selection_visible(
+                        peri_tui_components::scroll_area::reveal_row(
                             &mut sv.write(),
                             selected,
                             item_count,
@@ -341,7 +341,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                     }
                     KeyCode::Home => {
                         set_selection(&cursor, &selected_id, 0, &event_threads);
-                        crate::kit::panels::shared::scroll::keep_selection_visible(
+                        peri_tui_components::scroll_area::reveal_row(
                             &mut sv.write(),
                             0,
                             item_count,
@@ -361,7 +361,7 @@ pub fn ThreadBrowserPanel(mut hooks: Hooks) -> impl Into<AnyElement<'static>> {
                             _ => item_count.saturating_sub(1),
                         };
                         set_selection(&cursor, &selected_id, selected, &event_threads);
-                        crate::kit::panels::shared::scroll::keep_selection_visible(
+                        peri_tui_components::scroll_area::reveal_row(
                             &mut sv.write(),
                             selected,
                             item_count,
