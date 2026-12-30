@@ -666,19 +666,14 @@ fn merge_enabled_plugins(
     project.enabled_plugins.iter().cloned().collect()
 }
 
-/// 选出已启用插件（installed 记录 ∩ enabledPlugins）。
-///
-/// 严格与宽容入口共用本函数：启用范围规则只有一份，两条路径不复制解析逻辑。
-fn select_enabled_plugins(
+/// 按用户、项目、本地配置计算有效启用 ID。仅读取设置，不装载插件或修复清单。
+/// 调用方仍需与安装记录取交集。
+pub fn load_enabled_plugin_ids(
     plugin_dir_root: &Path,
     cwd: Option<&Path>,
-) -> Result<InstalledPlugins, LoaderError> {
-    let plugins_path = plugin_dir_root
-        .join("plugins")
-        .join("installed_plugins.json");
+) -> Result<HashSet<String>, LoaderError> {
     let settings_path = plugin_dir_root.join("plugin-settings.json");
 
-    let installed = config::load_installed_plugins(Some(&plugins_path))?;
     let user_settings = config::load_plugin_settings(Some(&settings_path))?;
 
     let project_settings = cwd
@@ -697,7 +692,21 @@ fn select_enabled_plugins(
             .collect(),
         ..PluginSettings::default()
     };
-    let enabled_ids = merge_enabled_plugins(&inherited, local_settings.as_ref());
+    Ok(merge_enabled_plugins(&inherited, local_settings.as_ref()))
+}
+
+/// 选出已启用插件（installed 记录 ∩ enabledPlugins）。
+///
+/// 严格与宽容入口共用本函数：启用范围规则只有一份，两条路径不复制解析逻辑。
+fn select_enabled_plugins(
+    plugin_dir_root: &Path,
+    cwd: Option<&Path>,
+) -> Result<InstalledPlugins, LoaderError> {
+    let plugins_path = plugin_dir_root
+        .join("plugins")
+        .join("installed_plugins.json");
+    let installed = config::load_installed_plugins(Some(&plugins_path))?;
+    let enabled_ids = load_enabled_plugin_ids(plugin_dir_root, cwd)?;
 
     let filtered: Vec<_> = installed
         .plugins

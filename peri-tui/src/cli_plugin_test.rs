@@ -70,13 +70,13 @@ fn scoped_directory_must_exist_and_be_absolute() {
 fn scoped_toggle_context_preserves_user_settings() {
     let home = tempfile::tempdir().expect("scoped toggle context preserves user settings: isolated fixture workspace must remain accessible");
     let project = tempfile::tempdir().expect("scoped toggle context preserves user settings: isolated fixture workspace must remain accessible");
-    let user_settings = home.path().join("settings.json");
+    let user_settings = home.path().join("plugin-settings.json");
     let original =
         r#"{"enabledPlugins":{"shared@fixture":true},"pluginConfigs":{"private":"keep"}}"#;
     std::fs::write(&user_settings, original).expect("scoped toggle context preserves user settings: isolated fixture workspace must remain accessible");
     for (value, filename) in [
-        ("project", "settings.json"),
-        ("local", "settings.local.json"),
+        ("project", "plugin-settings.json"),
+        ("local", "plugin-settings.local.json"),
     ] {
         let context =
             super::plugin_scope_context(Some(value), || Ok(project.path().to_path_buf())).expect("scoped toggle context preserves user settings: the plugin_scope_context fixture operation uses valid inputs");
@@ -89,7 +89,7 @@ fn scoped_toggle_context_preserves_user_settings() {
         .expect(
             "scoped toggle context preserves user settings: fixture must have the expected variant",
         );
-        let settings_path = project.path().join(".claude").join(filename);
+        let settings_path = project.path().join(".peri").join(filename);
         let settings: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&settings_path).expect("scoped toggle context preserves user settings: isolated fixture workspace must remain accessible")).expect("scoped toggle context preserves user settings: fixture JSON must match the expected schema");
         assert_eq!(settings["enabledPlugins"]["shared@fixture"], true);
@@ -107,4 +107,50 @@ fn scoped_toggle_context_preserves_user_settings() {
         assert!(settings["enabledPlugins"].get("shared@fixture").is_none());
         assert_eq!(std::fs::read_to_string(&user_settings).expect("scoped toggle context preserves user settings: the fixture storage and layout must support the requested operation"), original);
     }
+}
+
+#[test]
+fn list_and_info_share_effective_enabled_ids_without_loading_manifests() -> anyhow::Result<()> {
+    use serde_json::json;
+    let home = tempfile::tempdir()?;
+    let project = tempfile::tempdir()?;
+    let root = home.path();
+    let config = project.path().join(".peri");
+    std::fs::create_dir_all(root.join("plugins"))?;
+    std::fs::create_dir_all(&config)?;
+    let plugins: Vec<_> = [("a", "User"), ("b", "Project"), ("c", "Local")]
+        .into_iter()
+        .map(|(name, scope)| json!({
+            "id": format!("{name}@fixture"), "name": name, "version": "1", "marketplace": "fixture",
+            "scope": scope, "install_path": root.join(name)
+        }))
+        .collect();
+    std::fs::write(
+        root.join("plugins/installed_plugins.json"),
+        json!({"version":2,"plugins":plugins}).to_string(),
+    )?;
+    let states = || -> anyhow::Result<Vec<bool>> {
+        Ok(super::load_plugins(root, Some(project.path()))?
+            .into_iter()
+            .map(|p| p.enabled)
+            .collect())
+    };
+    assert_eq!(states()?, [false, false, false]);
+    std::fs::write(
+        root.join("plugin-settings.json"),
+        r#"{"enabledPlugins":{"a@fixture":true,"b@fixture":false}}"#,
+    )?;
+    assert_eq!(states()?, [true, false, false]);
+    std::fs::write(
+        config.join("plugin-settings.json"),
+        r#"{"enabledPlugins":["b@fixture"]}"#,
+    )?;
+    assert_eq!(states()?, [false, true, false]);
+    let local = config.join("plugin-settings.local.json");
+    std::fs::write(&local, r#"{"enabledPlugins":{"c@fixture":true}}"#)?;
+    assert_eq!(states()?, [false, false, true]);
+    std::fs::write(local, r#"{"enabledPlugins":{}}"#)?;
+    assert_eq!(states()?, [false, true, false]);
+    assert!(!root.join("c").exists());
+    Ok(())
 }
