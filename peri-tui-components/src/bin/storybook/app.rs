@@ -58,6 +58,7 @@ struct App {
     state: StoryState,
     metrics: LayoutMetrics,
     expanded: bool,
+    preview_focus: bool,
     /// Stories 面板内容的滚动行数：面板放不下全部 story + variant 时由滚轮或键盘移动。
     nav_scroll: usize,
     /// 方向键与翻页键作用于 story 列表还是当前 story 的 variant 列表。
@@ -75,6 +76,7 @@ impl App {
             state: (STORIES[story].variants[0].initial)(),
             metrics: LayoutMetrics::default(),
             expanded: false,
+            preview_focus: false,
             nav_scroll: 0,
             nav_focus: NavFocus::Variants,
             pending_reveal: Some(story),
@@ -86,7 +88,12 @@ impl App {
         if variant != 0 {
             app.select_variant(variant);
         }
+        app.preview_focus = app.state.interactive();
         app
+    }
+
+    fn in_preview(&self) -> bool {
+        self.state.interactive() && (self.preview_focus || self.expanded || self.state.modal())
     }
 
     fn current(&self) -> &'static crate::stories::Story {
@@ -98,6 +105,7 @@ impl App {
     }
 
     fn reset_state(&mut self) {
+        self.preview_focus = false;
         self.state = (self.current().variants[self.variant].initial)();
     }
 
@@ -410,7 +418,11 @@ fn draw_preview(frame: &mut ratatui::Frame, area: Rect, app: &mut App) {
         story_area = crate::composer::draw(buf, story_area, *focused, &editor.text);
     }
     app.metrics.story_area = story_area;
-    render_story(&mut app.state, story_area, buf);
+    let focused = app.in_preview();
+    render_story(&mut app.state, story_area, buf, focused);
+    if app.state.interactive() && !focused {
+        buf.set_style(story_area, Style::new().add_modifier(Modifier::DIM));
+    }
 }
 
 fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -420,6 +432,10 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &App) {
     let variant = app.current_variant();
     let position = format!(" {}/{} ", app.variant + 1, app.current().variants.len());
     let hint = match &app.state {
+        _ if app.state.modal() => "↑↓ choose · Enter apply · Esc close ",
+        _ if app.in_preview() && app.expanded => "Tab focus · Esc split · Ctrl-C quit ",
+        _ if app.in_preview() => "Tab focus · Esc sidebar · Ctrl-C quit ",
+        _ if app.state.interactive() => "↑↓ Tab · Enter preview · q quit ",
         StoryState::TextArea { focused: true, .. } => "Ctrl-Z undo · Esc quit ",
         StoryState::TextArea { .. } => "↑↓ PgDn Tab · click to edit · q quit ",
         StoryState::Review(_) | StoryState::Activity(_) => "↑↓ PgDn · click title · q quit ",
@@ -428,7 +444,17 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &App) {
         StoryState::Chart { .. } | StoryState::Image(_) => "↑↓ PgDn · q quit ",
         _ => "↑↓ PgUp/PgDn Tab · wheel · q quit ",
     };
-    let hint = if area.width < 60 && hint.ends_with("q quit ") {
+    let hint = if area.width < 60 && app.state.modal() {
+        "Esc close "
+    } else if area.width < 60 && app.in_preview() {
+        if app.expanded {
+            "Esc split "
+        } else {
+            "Esc sidebar "
+        }
+    } else if area.width < 60 && app.state.interactive() {
+        "Enter preview "
+    } else if area.width < 60 && hint.ends_with("q quit ") {
         "q quit "
     } else {
         hint
@@ -469,6 +495,15 @@ fn row_index(rows: Rect, column: u16, row: u16) -> Option<usize> {
 const NAV_WHEEL_ROWS: usize = 3;
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    // Never route through stale child rectangles below the minimum terminal size.
+    if app.metrics.story_area.is_empty() {
+        return;
+    }
+    // A dismissal on the sidebar must never also change stories.
+    if app.state.modal() {
+        handle_story_mouse(&mut app.state, &mouse, app.metrics.story_area);
+        return;
+    }
     if mouse.kind == MouseEventKind::Down(MouseButton::Left)
         && row_index(app.metrics.toggle, mouse.column, mouse.row).is_some()
     {
@@ -496,12 +531,23 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
         if let Some(offset) = row_index(app.metrics.story_rows, mouse.column, mouse.row) {
             app.select_story(app.metrics.story_first + offset);
+            app.preview_focus = app.state.interactive();
             return;
         }
         if let Some(offset) = row_index(app.metrics.variant_rows, mouse.column, mouse.row) {
             app.select_variant(app.metrics.variant_first + offset);
+            app.preview_focus = app.state.interactive();
             return;
         }
+    }
+    if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        && app.state.interactive()
+        && app
+            .metrics
+            .story_area
+            .contains((mouse.column, mouse.row).into())
+    {
+        app.preview_focus = true;
     }
     // 文档需要收到预览外的 Up 和点击；各 story 自己判断区域。
     handle_story_mouse(&mut app.state, &mouse, app.metrics.story_area);
@@ -531,6 +577,32 @@ fn handle_key(state: &mut StoryState, key: KeyEvent) -> bool {
 /// two sections. Focused TextArea editing, overlays and the expanded preview
 /// keep their own key handling.
 fn handle_app_key(app: &mut App, key: KeyEvent) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return true;
+    }
+    if app.in_preview() {
+        let modal = app.state.modal();
+        if app.state.preview_key(key) || modal {
+            return false;
+        }
+        if key.code == KeyCode::Esc {
+            if app.expanded {
+                handle_resize(&mut app.state);
+            }
+            app.expanded = false;
+            app.preview_focus = false;
+            return false;
+        }
+        // Keep unhandled preview arrows out of the sidebar.
+        return key.code == KeyCode::Char('q') && key.modifiers.is_empty();
+    }
+    if app.state.interactive() && key.code == KeyCode::Enter {
+        app.preview_focus = true;
+        return false;
+    }
     if handle_key(&mut app.state, key) {
         return true;
     }
@@ -570,6 +642,8 @@ fn handle_resize(state: &mut StoryState) {
         }
         StoryState::Scrollbar { grab, .. } => *grab = None,
         StoryState::Streaming(document) => document.cancel_press(),
+        StoryState::Controls(view) => view.cancel_drag(),
+        StoryState::Explorer(view) => view.cancel_drag(),
         _ => {}
     }
 }
@@ -578,38 +652,19 @@ fn forward_textarea_key(state: &mut StoryState, key: KeyEvent) {
     let StoryState::TextArea { editor, .. } = state else {
         return;
     };
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    match key.code {
-        KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
-            'a' => editor.cursor_line_home(),
-            'e' => editor.cursor_line_end(),
-            'w' => editor.delete_word_backward(),
-            'z' => {
-                editor.undo();
-            }
-            'y' => {
-                editor.redo();
-            }
-            _ => {}
-        },
-        KeyCode::Char(c) => editor.insert_char(c),
-        KeyCode::Enter => editor.insert_char('\n'),
-        KeyCode::Backspace => editor.backspace(),
-        KeyCode::Delete => editor.delete_forward(),
-        KeyCode::Left if ctrl => editor.cursor_word_left(),
-        KeyCode::Right if ctrl => editor.cursor_word_right(),
-        KeyCode::Left => editor.cursor_left(),
-        KeyCode::Right => editor.cursor_right(),
-        KeyCode::Up => {
+    // Preserve the standalone composer's shortcuts and logical-line navigation.
+    match (key.code, key.modifiers) {
+        (KeyCode::Char('a'), KeyModifiers::CONTROL) => editor.cursor_line_home(),
+        (KeyCode::Tab, _) => editor.insert_str("    "),
+        (KeyCode::Up, KeyModifiers::NONE) => {
             editor.cursor_line_up();
         }
-        KeyCode::Down => {
+        (KeyCode::Down, KeyModifiers::NONE) => {
             editor.cursor_line_down();
         }
-        KeyCode::Home => editor.cursor_line_home(),
-        KeyCode::End => editor.cursor_line_end(),
-        KeyCode::Tab => editor.insert_str("    "),
-        _ => {}
+        _ => {
+            editor.edit_key(key, usize::MAX);
+        }
     }
 }
 

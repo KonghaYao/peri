@@ -624,6 +624,23 @@ impl TextAreaState {
             .unwrap_or(s.len())
     }
 
+    /// Map a cell in the visible, wrapped viewport to its character offset.
+    /// Blank rows below the last line have no target.
+    pub fn place_caret(&mut self, row: usize, column: usize, wrap_width: usize, height: usize) {
+        if height == 0 || wrap_width == 0 {
+            return;
+        }
+        let lines = super::wrap_text(&self.text, self.cursor, wrap_width);
+        let (start, end) =
+            super::viewport_window(lines.total_visual_rows, lines.cursor_visual_row, height);
+        let target = start.saturating_add(row);
+        if target < end {
+            self.cancel_selection();
+            self.desired_col = None;
+            self.cursor = Self::visual_row_col_to_cursor(&lines.visual_lines, target, column);
+        }
+    }
+
     /// 给定视觉行列表、目标视觉行索引、视觉列，返回对应的全局字符索引。
     /// 若目标行比 desired_col 短，光标放在目标行尾。
     fn visual_row_col_to_cursor(

@@ -1,4 +1,6 @@
 //! Theme-driven form rows. The host keeps focus, translations, secret masking and hit geometry.
+mod fields;
+pub use fields::{FieldMode, Form, FormEvent, FormField};
 
 use peri_theme::theme::ThemeDefinition;
 use ratatui::style::{Modifier, Style};

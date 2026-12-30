@@ -174,3 +174,36 @@ fn wide_characters_keep_the_caret_inside_the_window() {
     field.caret_from_column(1, 3, false);
     assert_eq!(field.caret(), "你".len());
 }
+
+#[test]
+fn field_key_and_paint_share_the_window_and_reserve_host_keys() {
+    use ratatui::style::Modifier;
+    let mut input = TextField::new("世界");
+    for code in [
+        KeyCode::Tab,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Enter,
+        KeyCode::Esc,
+    ] {
+        assert!(!input.key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+    assert!(!input.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    assert!(input.key(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT)));
+    let mut buf = Buffer::empty(Rect::new(3, 5, 8, 1));
+    input.render(
+        buf.area,
+        &mut buf,
+        &peri_theme::builtin::dark_theme(),
+        true,
+        "",
+    );
+    assert_eq!(buf[(5, 5)].symbol(), "界");
+    assert!(
+        buf[(5, 5)]
+            .modifier
+            .contains(Modifier::REVERSED | Modifier::UNDERLINED)
+    );
+    assert!(input.key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+    assert_eq!(input.value(), "世q");
+}

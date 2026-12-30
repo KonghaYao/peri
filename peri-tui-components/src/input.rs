@@ -8,7 +8,13 @@
 //! Masking is applied at render time: the value itself stays in clear text.
 //! `Debug` prints the length only, because a field may hold an API key.
 
-use crate::textarea::{TextAreaState, display_width_before};
+use peri_theme::theme::ThemeDefinition;
+use ratatui::buffer::Buffer;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::textarea::{TextAreaState, TextAreaStyles, display_width_before};
 
 /// Mask character used for secret fields.
 pub const MASK: char = '•';
@@ -255,6 +261,59 @@ impl TextField {
     /// Delete the selection, returning the removed text.
     pub fn delete_selection(&mut self) -> Option<String> {
         self.state.delete_selection()
+    }
+
+    /// Edit on press or repeat. Let the owner handle submission and focus changes.
+    pub fn key(&mut self, key: KeyEvent) -> bool {
+        if key.kind == KeyEventKind::Release
+            || matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter)
+        {
+            return false;
+        }
+        match (key.modifiers, key.code) {
+            (KeyModifiers::CONTROL, KeyCode::Backspace | KeyCode::Char('w')) => {
+                self.delete_word_left()
+            }
+            (KeyModifiers::CONTROL, KeyCode::Delete) => self.delete_word_right(),
+            _ => return self.state.edit_key(key, 1),
+        }
+        true
+    }
+
+    /// Draw a plain-text field with the same window used by `caret_from_column`.
+    /// For secrets, use `display(width, true)` and render only the masked value.
+    pub fn render(
+        &self,
+        area: Rect,
+        buf: &mut Buffer,
+        theme: &ThemeDefinition,
+        focused: bool,
+        placeholder: &str,
+    ) {
+        let area = area.intersection(buf.area);
+        if area.is_empty() {
+            return;
+        }
+        let view = self.display(area.width, false);
+        let styles = TextAreaStyles::from_theme(theme);
+        let (text, style) = if self.value().is_empty() {
+            (placeholder, styles.placeholder)
+        } else {
+            (
+                view.text.as_str(),
+                Style::new().fg(theme.semantic.text.primary),
+            )
+        };
+        buf.set_stringn(area.x, area.y, text, usize::from(area.width), style);
+        if focused {
+            if let Some((from, to)) = view.selection {
+                buf.set_style(
+                    Rect::new(area.x + from, area.y, to - from, 1),
+                    styles.selection,
+                );
+            }
+            buf[(area.x + view.caret_col, area.y)].set_style(styles.cursor);
+        }
     }
 
     /// Visible window for the current caret.

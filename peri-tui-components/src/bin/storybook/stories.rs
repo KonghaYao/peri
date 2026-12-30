@@ -15,7 +15,10 @@ use std::time::Instant;
 
 mod activity;
 mod catalog;
+mod controls;
+mod deploy;
 mod document;
+mod explorer;
 mod form;
 mod image;
 mod list_items;
@@ -23,6 +26,7 @@ mod markdown;
 mod mermaid_matrix;
 mod openui;
 pub(crate) mod overlay;
+mod profile;
 mod review;
 pub(crate) mod spinner;
 pub(crate) mod streaming;
@@ -41,16 +45,13 @@ use peri_tui_components::list::{ListMetrics, ListRowStyles};
 use peri_tui_components::list_nav::scroll_start_for_selected;
 use peri_tui_components::panel_mouse::is_scrollbar_column;
 use peri_tui_components::scrollbar::{ScrollbarStyles, VerticalBar, VerticalPress, bounded_offset};
-use peri_tui_components::textarea::{
-    TextArea, TextAreaState, TextAreaStyles, viewport_window, wrap_text,
-};
+use peri_tui_components::textarea::{TextArea, TextAreaState, TextAreaStyles};
 use ratatui::buffer::Buffer;
-use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, StatefulWidgetRef, Widget};
-use unicode_width::UnicodeWidthChar;
 
 /// A single immutable palette per storybook run. The library itself never
 /// reads global state. All renderers take explicit styles or a theme reference.
@@ -149,6 +150,37 @@ pub(crate) enum StoryState {
     Activity(activity::ActivityState),
     Review(review::ReviewState),
     Form(form::Preview),
+    Controls(Box<controls::Preview>),
+    Deploy(Box<deploy::Preview>),
+    Explorer(Box<explorer::Preview>),
+    Profile(Box<profile::Preview>),
+}
+
+impl StoryState {
+    pub(crate) fn interactive(&self) -> bool {
+        matches!(
+            self,
+            Self::Deploy(_) | Self::Controls(_) | Self::Explorer(_) | Self::Profile(_)
+        )
+    }
+
+    pub(crate) fn modal(&self) -> bool {
+        match self {
+            Self::Deploy(view) => view.modal(),
+            Self::Controls(view) => view.modal(),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn preview_key(&mut self, key: KeyEvent) -> bool {
+        match self {
+            Self::Deploy(view) => view.key(key),
+            Self::Controls(view) => view.key(key),
+            Self::Explorer(view) => view.key(key),
+            Self::Profile(view) => view.key(key),
+            _ => false,
+        }
+    }
 }
 
 pub(crate) struct Variant {
@@ -390,7 +422,7 @@ fn document_state(source: &'static str, scroll: usize) -> StoryState {
 // Rendering
 // ---------------------------------------------------------------------------
 
-pub(crate) fn render_story(state: &mut StoryState, area: Rect, buf: &mut Buffer) {
+pub(crate) fn render_story(state: &mut StoryState, area: Rect, buf: &mut Buffer, focused: bool) {
     match state {
         StoryState::TextArea {
             editor,
@@ -435,6 +467,10 @@ pub(crate) fn render_story(state: &mut StoryState, area: Rect, buf: &mut Buffer)
         StoryState::Activity(state) => activity::render(state, area, buf),
         StoryState::Review(state) => review::render(state, area, buf),
         StoryState::Form(state) => state.render(area, buf),
+        StoryState::Deploy(state) => state.render(area, buf),
+        StoryState::Controls(state) => state.render(area, buf),
+        StoryState::Explorer(state) => state.render(area, buf),
+        StoryState::Profile(state) => state.render(area, buf, focused),
     }
 }
 
@@ -724,7 +760,11 @@ pub(crate) fn handle_story_mouse(state: &mut StoryState, mouse: &MouseEvent, are
         scrollbar_grab && matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left));
     if !matches!(
         state,
-        StoryState::Document { .. } | StoryState::Streaming(_)
+        StoryState::Document { .. }
+            | StoryState::Streaming(_)
+            | StoryState::Deploy(_)
+            | StoryState::Controls(_)
+            | StoryState::Explorer(_)
     ) && outside
         && !release_drag
     {
@@ -859,6 +899,10 @@ pub(crate) fn handle_story_mouse(state: &mut StoryState, mouse: &MouseEvent, are
         StoryState::Activity(state) => activity::mouse(state, mouse, area),
         StoryState::Review(state) => review::mouse(state, mouse, area),
         StoryState::Form(state) => state.click(mouse, area),
+        StoryState::Deploy(state) => state.mouse(*mouse),
+        StoryState::Controls(state) => state.mouse(*mouse),
+        StoryState::Explorer(state) => state.mouse(*mouse),
+        StoryState::Profile(state) => state.mouse(*mouse),
         // Static image frames consume clicks like chart frames.
         StoryState::Image(_) => matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)),
     }
@@ -868,34 +912,12 @@ pub(crate) fn place_caret(editor: &mut TextAreaState, mouse: &MouseEvent, area: 
     if editor.text.is_empty() || area.width == 0 || area.height == 0 {
         return;
     }
-    let visual_row = mouse.row.saturating_sub(area.y) as usize;
-    let display_col = mouse.column.saturating_sub(area.x) as usize;
-    let max_width = area.width.saturating_sub(2).max(1) as usize;
-    let wrapped = wrap_text(&editor.text, editor.cursor, max_width);
-    // 渲染器在文本超出视口时以光标行为中心裁剪窗口，命中测试必须用同一窗口，
-    // 否则滚动态下点击会落到错误源码行。
-    let (start, end) = viewport_window(
-        wrapped.total_visual_rows,
-        wrapped.cursor_visual_row,
-        area.height as usize,
+    editor.place_caret(
+        usize::from(mouse.row.saturating_sub(area.y)),
+        usize::from(mouse.column.saturating_sub(area.x)),
+        usize::from(area.width.saturating_sub(2).max(1)),
+        usize::from(area.height),
     );
-    let source_row = start + visual_row;
-    if source_row >= end {
-        return;
-    }
-    let line = &wrapped.visual_lines[source_row];
-    let mut column = 0usize;
-    let mut target = line.char_range.0;
-    for (offset, ch) in line.text.char_indices() {
-        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if column + char_width > display_col {
-            break;
-        }
-        column += char_width;
-        target = line.char_range.0 + line.text[..offset + ch.len_utf8()].chars().count();
-    }
-    editor.desired_col = None;
-    editor.cursor = target;
 }
 
 /// Wheel scroll: move the viewport and leave the selection alone. The host drives a

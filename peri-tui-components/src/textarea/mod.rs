@@ -1,3 +1,4 @@
+mod editing;
 mod history;
 mod render;
 pub mod text_area_state;
