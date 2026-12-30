@@ -63,13 +63,12 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
 
     let report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered, vec!["child-b".to_owned()]);
-    recovery.launch(&report).await;
-    crate::host::requests::tests::recovery_tests::wait_for("父 MQ 收到恢复结果", || async {
-        !recovery_child::parent_notices(&harness, &root)
-            .await
-            .is_empty()
-    })
-    .await;
+    // 父级被结果唤醒后即可消费，在 Receive 前核对投递和父任务投影。
+    let gate = recovery_child::launch_until_root_admission(&recovery, &report).await;
+    assert_eq!(
+        recovery_child::parent_notices(&harness, &root).await.len(),
+        1
+    );
     harness._mock.assert_async().await;
 
     // 结果通知先于父任务结算提交；以任务投影离开 running 作为收尾完成的可观察点，
@@ -102,6 +101,7 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
         task["output_preview"], "recovered",
         "父任务预览取本轮子回复"
     );
+    recovery_child::finish_root_turn(&harness, &gate).await;
 }
 
 /// 同一恢复投递重复登记是 no-op：父任务与 Started 事件都只有一个。
