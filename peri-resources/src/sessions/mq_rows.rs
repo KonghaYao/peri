@@ -230,16 +230,22 @@ pub(in crate::sessions) fn filter_entries(
     selected
 }
 
-/// 两条 payload 是否表示同一条消息（按规范化信封比较）。
+/// 同一输入的重投必须保留正文和插件选择。重连后可能只剩历史信封可供核对。
 ///
 /// 不逐字比字符串：legacy 行可能存的是未包裹的裸 `BaseMessage`，逐字比较会把「同一内容」
 /// 判成冲突，从而删掉一条其实已经移交过的待发项。解不开的一侧一律视为不同内容——冲突路径
 /// 删除 MQ 行且不写历史，宁可失败关闭也不重复追加。
 pub(in crate::sessions) fn same_payload(left: &str, right: &str) -> bool {
     let normalize = |text: &str| {
-        peri_acp_types::store::deserialize_persisted_payload(text)
+        peri_acp_types::store::deserialize_persisted_payload_with_selections(text)
             .ok()
-            .and_then(|payload| peri_acp_types::store::serialize_persisted_payload(&payload).ok())
+            .and_then(|(payload, selections)| {
+                peri_acp_types::store::serialize_persisted_payload_with_selections(
+                    &payload,
+                    &selections,
+                )
+                .ok()
+            })
     };
     match (normalize(left), normalize(right)) {
         (Some(left), Some(right)) => left == right,
