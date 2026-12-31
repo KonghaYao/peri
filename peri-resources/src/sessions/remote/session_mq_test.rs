@@ -876,3 +876,41 @@ async fn remote_promotion_failure_surfaces_and_same_id_retry_promotes() {
 
 #[path = "session_settlement_test.rs"]
 mod settlement_tests;
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn receive_filter_skips_unselected_drafts_before_limiting_the_page() {
+    let fixture = fixture().await;
+    let thread = thread("mq-thread");
+    let store = &fixture.data;
+    let selected = MessageId::new();
+    let event = MessageId::new();
+    for (id, source) in [
+        (MessageId::new(), MessageSource::UserInput),
+        (selected, MessageSource::UserInput),
+        (event, MessageSource::ChannelMessage),
+    ] {
+        let row = MqInput {
+            source,
+            ..input(id, "message")
+        };
+        store.mq_enqueue(&thread, row).await.unwrap();
+    }
+    for (selection, expected) in [(vec![], event), (vec![selected], selected)] {
+        let rows = store
+            .mq_query(
+                &thread,
+                MqFilter {
+                    selected_user_inputs: Some(selection),
+                    limit: Some(1),
+                    ..MqFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, expected);
+    }
+    let rows = store.mq_query(&thread, MqFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 3);
+}

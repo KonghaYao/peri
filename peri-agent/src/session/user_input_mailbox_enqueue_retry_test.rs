@@ -223,3 +223,74 @@ async fn stopped_selection_needs_reselection_after_reloading_sqlite() {
     );
     deliver_only_input(&restored, &inbox, &stopped).await;
 }
+
+#[tokio::test]
+async fn only_a_recovered_child_can_pick_up_its_unread_delegation() {
+    use peri_acp_types::session::QueuedMessage;
+
+    fn direct(text: &str) -> QueuedMessage {
+        QueuedMessage::prompt(MessageSource::UserInput, BaseMessage::human(text))
+    }
+
+    let session = crate::session::test_resources::TestSession::open().await;
+    let queue = session.queue();
+    let instruction = direct("delegated work");
+    let id = instruction.id();
+    // spawn / resume 已接纳，但首次 Receive 前进程退出。其他行不是该任务的指令。
+    for row in [
+        direct("interactive").with_original_draft("interactive"),
+        direct("editor without text").with_original_draft(""),
+        direct(""),
+        instruction,
+    ] {
+        queue.enqueue_sent(row).await.unwrap();
+    }
+    drop(queue);
+
+    let inbox = Arc::new(SessionInbox::new(Arc::new(session.queue())));
+    let restored = UserInputMailbox::new("child".into(), inbox.clone(), Arc::new(|_| {}));
+    restored.hydrate().await.unwrap();
+    assert!(restored.reserve_run().is_none());
+    let ticket = restored
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    assert!(restored.pending_steer_ids(&[]).is_empty());
+    restored.bind_recovered_child_prompt(&ticket);
+    assert_eq!(restored.pending_steer_ids(&[]), vec![id]);
+    restored.select_tool_boundary_inputs().await.unwrap();
+    let batch = inbox.queue_for_test().drain_all_async().await;
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].id(), id);
+    assert_eq!(inbox.queue_for_test().len().await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn stop_before_child_recovery_does_not_authorize_a_later_task() {
+    let (mailbox, inbox) = make_mailbox();
+    inbox
+        .queue()
+        .enqueue(peri_acp_types::session::QueuedMessage::prompt(
+            MessageSource::UserInput,
+            BaseMessage::human("delegated work"),
+        ))
+        .await
+        .unwrap();
+    mailbox.hydrate().await.unwrap();
+    let ticket = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    mailbox.stop().await;
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+        .await;
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    mailbox.bind_recovered_child_prompt(&ticket);
+    assert!(mailbox.pending_steer_ids(&[]).is_empty());
+    mailbox.select_tool_boundary_inputs().await.unwrap();
+    assert!(inbox.queue().selected_input_ids().is_empty());
+}

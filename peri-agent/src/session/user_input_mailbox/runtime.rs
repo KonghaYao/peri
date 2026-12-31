@@ -138,6 +138,23 @@ impl UserInputMailbox {
         Some(ticket)
     }
 
+    /// 宿主已核对冷子任务的父级。仅让尚未摄取的原委托搭乘这次恢复执行。
+    pub fn bind_recovered_child_prompt(&self, ticket: &UserInputRunTicket) {
+        let mut state = self.state.lock();
+        if state.paused
+            || state.running_ticket() != Some(ticket)
+            || state.records.iter().any(|record| record.live_dispatch())
+        {
+            return;
+        }
+        let mut candidates = state.records.iter_mut().filter(|record| {
+            record.admission == InputAdmission::Direct && record.state == UserInputState::Queued
+        });
+        if let (Some(record), None) = (candidates.next(), candidates.next()) {
+            record.boundary_attempt = Some(ticket.clone());
+        }
+    }
+
     /// 当前预留的执行身份。
     ///
     /// 宿主在 attach 之前绑定取消令牌、或核对在途 ticket 时使用；只读快照，

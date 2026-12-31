@@ -205,16 +205,23 @@ impl QueueOwner<'_> {
     }
 
     pub async fn select_for_receive(&self, permit: &ReceivePermit) -> Result<Vec<MqReceiveItem>> {
-        Ok(self.queue.select_for_receive(permit, None).await?.0)
+        Ok(self
+            .queue
+            .select_for_receive(permit, MqFilter::default(), None)
+            .await?
+            .0)
     }
 
     /// 在同一选择快照内检查后续可移交行，不提前领取或改变本批上限。
     pub async fn select_for_receive_with_lookahead(
         &self,
         permit: &ReceivePermit,
+        filter: MqFilter,
         matches: fn(&MqEntry, &ExecutionBinding) -> bool,
     ) -> Result<(Vec<MqReceiveItem>, bool)> {
-        self.queue.select_for_receive(permit, Some(matches)).await
+        self.queue
+            .select_for_receive(permit, filter, Some(matches))
+            .await
     }
 
     pub async fn receive(

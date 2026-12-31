@@ -327,7 +327,13 @@ async fn reason_completion_checks_force_selection_before_dispatch_confirmation()
         }
     }
 
-    for (force, failed) in [(false, false), (true, false), (true, true)] {
+    for (force, failed, after_response) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
         let mut context = make_context();
         let inbox = Arc::new(SessionInbox::new(Arc::new(context.session.queue.clone())));
         let mailbox = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
@@ -342,12 +348,31 @@ async fn reason_completion_checks_force_selection_before_dispatch_confirmation()
             failed,
         });
         context.runtime.llm = model.clone();
-        let mut reason = Box::pin(super::run_reason(ReasonInput {
-            context,
-            has_tool_calls: false,
-        }));
+        let mut reason = Box::pin(async {
+            let input = ReasonInput {
+                context,
+                has_tool_calls: false,
+            };
+            if after_response {
+                let outcome = super::run_reason_with_admission(input, Some(&[])).await?;
+                let std::ops::ControlFlow::Continue((_, gate)) = outcome else {
+                    panic!("no input was pending at admission");
+                };
+                Ok(gate)
+            } else {
+                super::run_reason(input).await.map(|_| None)
+            }
+        });
         assert!(futures::poll!(&mut reason).is_pending());
         assert!(mailbox.is_model_request_in_flight());
+        let gate = if after_response {
+            model.resume.notify_one();
+            let gate = reason.as_mut().await.expect("model response");
+            assert!(mailbox.is_model_request_in_flight());
+            gate
+        } else {
+            None
+        };
 
         let input = EnqueueUserInputRequest {
             session_id: "session".into(),
@@ -382,13 +407,18 @@ async fn reason_completion_checks_force_selection_before_dispatch_confirmation()
         // 仅 poll 到发送选择已生效。让模型在接纳和移交确认之间返回。
         assert!(futures::poll!(&mut send).is_pending());
         assert_eq!(inbox.queue().selected_input_ids().len(), 1);
-        model.resume.notify_one();
-        let result = reason.await;
-        if force {
-            assert!(matches!(result, Err(AgentError::Interrupted)));
+        if after_response {
+            drop(gate);
         } else {
-            assert!(result.is_ok());
+            model.resume.notify_one();
+            let result = reason.await;
+            if force {
+                assert!(matches!(result, Err(AgentError::Interrupted)));
+            } else {
+                assert!(result.is_ok());
+            }
         }
+        assert!(!mailbox.is_model_request_in_flight());
         assert_eq!(cancel.is_cancelled(), force);
         assert_eq!(mailbox.is_steer_interruption(&ticket), force);
         send.await.expect("handoff confirmation");

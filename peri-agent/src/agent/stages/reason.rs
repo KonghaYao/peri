@@ -11,13 +11,14 @@ use crate::agent::stages::ReasonOutput;
 use crate::error::{AgentError, AgentResult};
 
 use crate::messages::MessageId;
+use crate::session::user_input_mailbox::ModelRequestGuard;
 use std::ops::ControlFlow;
 
 pub async fn run_reason(input: ReasonInput) -> AgentResult<ReasonOutput> {
     // Standalone stage callers own their input snapshot. The RCRA runner can also
     // return to Receive before committing to a model request.
     match run_reason_with_admission(input, None).await? {
-        ControlFlow::Continue(output) => Ok(output),
+        ControlFlow::Continue((output, _)) => Ok(output),
         ControlFlow::Break(_) => unreachable!("standalone Reason does not defer to Receive"),
     }
 }
@@ -25,7 +26,7 @@ pub async fn run_reason(input: ReasonInput) -> AgentResult<ReasonOutput> {
 pub(super) async fn run_reason_with_admission(
     input: ReasonInput,
     missing: Option<&[MessageId]>,
-) -> AgentResult<ControlFlow<Vec<MessageId>, ReasonOutput>> {
+) -> AgentResult<ControlFlow<Vec<MessageId>, (ReasonOutput, Option<ModelRequestGuard>)>> {
     let ctx = &input.context;
     let step = ctx.session.turn.current_step();
     let attempt_id = ctx.attempt_id();
@@ -131,7 +132,7 @@ pub(super) async fn run_reason_with_admission(
         tool_refs.iter().map(|t| t.definition()).collect();
     // All asynchronous request preparation has finished. Admit the snapshot
     // before creating receipts or emitting a start event for an actual call.
-    let steer_gate = if let Some(mailbox) = &ctx.session.user_input_mailbox {
+    let mut steer_gate = if let Some(mailbox) = &ctx.session.user_input_mailbox {
         match mailbox.admit_model_request(missing.is_some(), missing.unwrap_or_default()) {
             Ok(guard) => Some(guard),
             Err(ids) => return Ok(ControlFlow::Break(ids)),
@@ -156,16 +157,19 @@ pub(super) async fn run_reason_with_admission(
         }
         result = llm.generate_reasoning_with_observed_body(&messages_snapshot, &tool_refs, streaming) => result,
     };
-    // select 返回即关闭窗口：错误处理与 payload 处理期间不得再被 steer 取消。
-    drop(steer_gate);
+    let model_result = model_result.and_then(|output| match output.0.completion_error() {
+        Some(error) => Err(AgentError::ModelError(error)),
+        None => Ok(output),
+    });
+    // 独立调用和失败没有后续 Act。正常路径由循环在交接时关闭窗口。
+    if missing.is_none() || model_result.is_err() {
+        drop(steer_gate.take());
+    }
 
     let model_result = if ctx.session.turn.is_cancelled() {
         Err(AgentError::Interrupted)
     } else {
-        model_result.and_then(|output| match output.0.completion_error() {
-            Some(error) => Err(AgentError::ModelError(error)),
-            None => Ok(output),
-        })
+        model_result
     };
     let (reasoning, observed_body): (Reasoning, Option<serde_json::Value>) = match model_result {
         Ok((r, body)) => (r, body),
@@ -288,12 +292,13 @@ pub(super) async fn run_reason_with_admission(
         return Err(AgentError::Interrupted);
     }
 
-    Ok(ControlFlow::Continue(ReasonOutput {
+    let output = ReasonOutput {
         reasoning,
         catalog,
         messages_snapshot,
         receipt,
-    }))
+    };
+    Ok(ControlFlow::Continue((output, steer_gate)))
 }
 
 /// 按当次最终工具目录重算硬记忆的可执行入口。

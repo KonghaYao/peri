@@ -577,11 +577,15 @@ impl RemoteSessionData {
     ) -> SessionResourceResult<Vec<MqEntry>> {
         let store = self.store().await?;
         // 一致读取：排序与投影取自同一快照，不会出现「按这页排序、读那页内容」。
+        let mut params = vec![Value::Text(thread_id.as_str().to_owned())];
+        let sql = if let Some(ids) = &filter.selected_user_inputs {
+            params.push(Value::Text(crate::sessions::mq_rows::selected_ids_json(ids)));
+            crate::sessions::mq_rows::SELECT_RECEIVE_MQ_SQL
+        } else {
+            SELECT_THREAD_MQ_SQL
+        };
         let mut batches = store
-            .read_batch(vec![StatementSpec::new(
-                SELECT_THREAD_MQ_SQL,
-                vec![Value::Text(thread_id.as_str().to_owned())],
-            )])
+            .read_batch(vec![StatementSpec::new(sql, params)])
             .await?;
         let rows = batches
             .pop()

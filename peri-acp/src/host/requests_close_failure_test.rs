@@ -100,6 +100,10 @@ macro_rules! forward_session_resources_except_close {
     ($( $method:ident ( $( $argument:ident : $kind:ty ),* ) -> $output:ty; )*) => {
         #[async_trait]
         impl SessionResources for FlakyResources {
+            fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
+                self.inner.local_dispatch_namespace()
+            }
+
             fn oauth_credentials(
                 &self,
             ) -> Option<Arc<dyn peri_acp_types::oauth_credentials::OAuthCredentialPort>> {

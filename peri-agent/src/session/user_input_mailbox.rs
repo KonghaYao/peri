@@ -13,6 +13,7 @@ mod snapshot;
 mod state;
 mod window;
 
+pub(crate) use mailbox::ModelRequestGuard;
 pub use mailbox::UserInputRunTicket;
 
 pub use mailbox::UserInputAttemptOutcome;

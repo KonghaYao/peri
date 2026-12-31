@@ -295,6 +295,12 @@ pub(super) async fn run_prompt_attempt(
         Arc::clone(&user_input_mailbox),
         input_attempt.clone(),
     );
+    if session_manager
+        .get_session(&session_id)
+        .is_some_and(|runtime| runtime.recovery_parent().is_some())
+    {
+        user_input_mailbox.bind_recovered_child_prompt(&input_attempt);
+    }
     if managed_input {
         super::super::user_input::publish_run_started(
             &session_id,

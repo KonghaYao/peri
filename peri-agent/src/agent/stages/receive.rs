@@ -9,7 +9,7 @@ use crate::agent::stages::StageContext;
 use crate::session::{MessageKind, MessageSource, QueuedMessage, QueuedPayload};
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::session::{
-    ExecutionBinding, MessageDisposition, MqEntry, MqReceivePurpose, MqReceiveStatus,
+    ExecutionBinding, MessageDisposition, MqEntry, MqFilter, MqReceivePurpose, MqReceiveStatus,
 };
 use peri_acp_types::store::PersistedPayload;
 use std::collections::HashSet;
@@ -104,8 +104,12 @@ async fn receive_page(
     let (selected, more_controls) = cancel
         .run_until_cancelled(async {
             queue.await_pending_enqueues().await;
+            let filter = MqFilter {
+                selected_user_inputs: Some(queue.producer().selected_input_ids()),
+                ..MqFilter::default()
+            };
             owner
-                .select_for_receive_with_lookahead(&permit, |entry, execution| {
+                .select_for_receive_with_lookahead(&permit, filter, |entry, execution| {
                     stops_execution(entry, execution)
                         || super::tool_dispatch::mcp_guard::is_guard(entry)
                 })

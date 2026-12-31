@@ -12,13 +12,15 @@
 | --- | --- |
 | 空闲时提交，队列此前为空 | 首次请求确认入队且仍是唯一待发项时，TUI 以同一 input ID 追加发送选择。Stop、核对未知回执或 TUI 已观察到后台执行时不追加选择。已从存储恢复的待发项仍可手动发送或取回 |
 | 工作中按 Enter，或已有其他项待发 | 输入按稳定 ID 保存。支持工具边界的入口将运行中的普通 Steer 留待下一次已有的推理机会。错过最后一次推理仍留在队列，不自动变成 Prompt。普通主动输入由 Runtime 依接纳结果调度。 |
-| 对选中项立即发送 | Force Steer 复用选中项的 ID。尚未摄取且 Reason 在途时令该请求失效。若模型在移交确认前返回，丢弃旧决定，禁止进入 Act。在 Receive 或 Compact 期间接纳时，发送前回到 Receive 补取。执行工具期间只记下选择，等整批完成后再摄取。 |
+| 对选中项立即发送 | Force Steer 复用选中项的 ID。尚未摄取且 Reason 在途时令该请求失效。模型已经返回时，仍在交给 Act 前复查已接纳的强制选择。若新选择未被这次请求覆盖，丢弃旧决定。在 Receive 或 Compact 期间接纳时，发送前回到 Receive 补取。执行工具期间只记下选择，等整批完成后再摄取。 |
 | 单发、全发、取回 | 单发 B 可越过尚未选中的 A。显式重发已停止的 Prompt、stdio 按原身份重试恢复的待发项时，也只发送选中的 ID。全发用点击时的 ID 集合，含折叠项。取回只允许仍为 Queued 的项，返回完整原稿，保留正在编辑的新草稿。 |
 | Stop | 取消匹配的当前执行，同步收回未摄取的选择并保留 MQ 正文。旧查询晚到或重试原发送命令都不能恢复发送资格。当前邮箱再次确认行仍在 MQ 后转为待发。用户可用新命令重新选择发送，旧执行随后失败或提前退出也保留新选择。普通 Prompt 还可通过显式“继续”按顺序恢复一条。独立 Task 不能携带已撤销的输入，未选中的 Steer 和后到的 Prompt 仍按各自规则处理。 |
 
 工具完成与下一次模型请求之间存在竞态。若新选择已被接纳而将发出的请求快照尚未包含输入，执行器回到 Receive，沿同一 attempt 重新准备；已被摄取的输入不会再通过取消重复运行。未协商工具边界的客户端仍按自身能力执行。[TUI 选择逻辑](../../peri-tui/src/kit/steer_state.rs) · [控制与竞态测试](../../peri-agent/src/session/user_input_mailbox_control_test.rs)
 
-**现行**（D4）：Swarm 等待期（Turn `waiting`，当前无 Attempt 在跑）允许显式 steer，作为原 Turn 的下一 Attempt（经既有 `session/input/enqueue` + `dispatch` 队列路径，宿主 `runKind="queued"`，不新建 Turn）；有 live host 且存在 open Turn 时，普通新 Turn 仍返回 `409 turn_in_progress`。等待期取消立即关闭原 Turn，保留 `created_at` / `started_at` / `usage`，并在 `session/cancel` 入队前持有 steer 与准入锁，避免旧取消命中随后准入的新 Turn；取消后迟到的后台结果按无 Turn 的独立 Attempt 处理，不重开原 Turn。无 live host 时 update/delete/cancel 返回 `502 session_resume_required`（只读 `turns.retrieve` 返回 `waiting`），这是恢复门，不是 live open Turn 阻塞新输入的 `409`。直接 ACP / stdio 的队列输入属于一次 Attempt，不存在权威 Turn。
+Swarm 对外的 `mode=steer` 表示显式发送选中项，对应 Force Steer。仅入队的普通 Steer 仍是被动输入。没有可附着的 Turn 时，Swarm 按新 Turn 重新申请准入。
+
+Swarm 等待期（Turn `waiting`，当前无 Attempt 在跑）允许显式 steer，作为原 Turn 的下一 Attempt（经既有 `session/input/enqueue` + `dispatch` 队列路径，宿主 `runKind="queued"`，不新建 Turn）；有 live host 且存在 open Turn 时，普通新 Turn 仍返回 `409 turn_in_progress`。等待期取消立即关闭原 Turn，保留 `created_at` / `started_at` / `usage`，并在 `session/cancel` 入队前持有 steer 与准入锁，避免旧取消命中随后准入的新 Turn；取消后迟到的后台结果按无 Turn 的独立 Attempt 处理，不重开原 Turn。无 live host 时 update/delete/cancel 返回 `502 session_resume_required`（只读 `turns.retrieve` 返回 `waiting`），这是恢复门，不是 live open Turn 阻塞新输入的 `409`。直接 ACP / stdio 的队列输入属于一次 Attempt，不存在权威 Turn。
 
 ## 协议与不确定结果
 
@@ -26,7 +28,7 @@
 
 [恢复受阻的会话](17-session-durability.md)仍可查看队列、取回草稿和核对已有命令回执。新的入队、发送选择和标准 stdio `session/prompt` 在写入 MQ 或发布选择前返回 `-32017` 与 `data.reason = "recovery_execution_blocked"`。宿主在实际调度执行时再次核对恢复状态。
 
-发送选择只在当前邮箱代次有效。重建后仅凭 MQ 旧行不能判断用户是否撤销过选择，因此恢复为待发草稿，保留原身份、附件和插件选择，等待显式重选。新任务唤醒不会顺带发送这些草稿。同代次的普通 Steer 继续被动加入已有的推理机会。Stop 在会话锁内立即撤销资格，锁外核对存储。
+发送选择只在当前邮箱代次有效。重建后仅凭 MQ 旧行不能判断用户是否撤销过选择，因此恢复为待发草稿，保留原身份、附件和插件选择，等待显式重选。新任务唤醒不会顺带发送这些草稿。同代次的普通 Steer 继续被动加入已有的推理机会。已绑定收件人的冷恢复子会话还可在当前执行中接收唯一未读取的直传委托。只匹配无编辑器原稿、无插件选择、正文非空的纯文本 Prompt，多个候选或已有显式选择时不推断。Stop 在会话锁内立即撤销资格，锁外核对存储。
 
 邮箱在提交存储操作前绑定 command ID 和请求内容。相同命令的并发请求先核对首份回执。即使调用方取消等待或回执丢失，重试也不能改用其他输入。入队命令保留首次接纳时的输入类型和所属执行。同一代次的快照先读到未确认写入时，原命令确认前不把这条输入交给其他任务。运行中提交的 Steer 在执行结束后重试仍留在待发区，Stop 之前的 Prompt 即使迟到也不会自行启动。发送命令在查询 MQ 前固定选择序号，重试只核对该序号下仍有效的选择。入队或取回的写入结果无法确认、发送选择的存储查询失败时，队列 RPC 返回 `-32603` 和 `rejected = false`。客户端保留原命令和输入 ID 对账。身份冲突等确认未受理的错误仍返回 `-32602` 和 `rejected = true`。[错误映射](../../peri-acp/src/host/requests/user_input.rs) · [并发与存储测试](../../peri-agent/src/session/user_input_mailbox_store_test.rs)
 

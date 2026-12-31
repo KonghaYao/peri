@@ -182,6 +182,7 @@ impl ThreadMqStore for InMemoryMqStore {
             .rows
             .iter()
             .filter(|row| row.thread_id == *thread_id)
+            .filter(|row| filter.includes_input(&row.entry.source, row.entry.id))
             .map(|row| row.entry.clone())
             .collect::<Vec<_>>();
         entries.sort_by_key(MqEntry::watermark);
@@ -396,9 +397,6 @@ fn filter_entries(entries: impl IntoIterator<Item = MqEntry>, filter: &MqFilter)
     let limit = filter.limit.unwrap_or(usize::MAX);
     let mut selected = Vec::new();
     for entry in entries {
-        if filter.user_input_only && entry.source != MessageSource::UserInput {
-            continue;
-        }
         if !filter.sources.is_empty() && !filter.sources.contains(&entry.source) {
             continue;
         }

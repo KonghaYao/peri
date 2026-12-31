@@ -50,7 +50,7 @@
 
 ### 5.4 Receive 与关闭
 
-Receive 在按资格、绑定和发送选择过滤后的快照上分页。后续页还有本轮有效的 `HookStopIntent` 或待核对的 `mcp_dispatch_guard` 时，按顺序继续移交，先处理停止或核对派发结果，再决定是否进入 Reason。取消、预算保留与子 Agent 结算仍在每页生效。[Receive](../../peri-agent/src/agent/stages/receive.rs)
+Receive 在读取前固定已选用户输入 ID。SQLite 和 PostgreSQL 先按这些 ID 排除未选草稿正文，保留其他来源。查询返回后再核对发送资格，防止并发撤销的旧选择被领取。Receive 在同一候选快照上分页。后续页还有本轮有效的 `HookStopIntent` 或待核对的 `mcp_dispatch_guard` 时，按顺序继续移交，先处理停止或核对派发结果，再决定是否进入 Reason。取消、预算保留与子 Agent 结算仍在每页生效。[Receive](../../peri-agent/src/agent/stages/receive.rs)
 
 Stop 可打断移交前的查询和空闲复查。已经进入原子移交的操作按存储结果结清，提交成功的输入只确认一次。存储按 thread、ID 和入队时间复核所选行。新记录写历史和删 MQ 同时生效；相同历史已存在只清 MQ。过期控制消息仅移出 MQ，身份冲突独立报告，不能当成成功消费。关闭停驻 child 时，非模型结算保留终态和未处理输入的处置记录。后端缺少原子端口时返回 `Unsupported`。[SQLite 实现](../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs) · [PostgreSQL 实现](../../peri-resources/src/sessions/remote/session_mq.rs)
 

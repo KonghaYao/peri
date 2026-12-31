@@ -483,7 +483,7 @@ pub(super) async fn run_until_yield(
         }
 
         // ── Reason ──
-        let reason_out = match run_stage(&context, Stage::Reason, || async {
+        let (reason_out, steer_gate) = match run_stage(&context, Stage::Reason, || async {
             reason::run_reason_with_admission(
                 ReasonInput {
                     context: context.clone(),
@@ -508,9 +508,6 @@ pub(super) async fn run_until_yield(
             }
         };
 
-        // Reason 成功后上一批义务已被读取；失败时仍保留供 runner 交接。
-        context.async_ctx.unprocessed_tool_calls.lock().clear();
-
         // 完整工具仍照常执行；无工具截断必须与自然完成区分，不能靠空队列判成功。
         let truncated_without_tools = !reason_out.reasoning.needs_tool_call()
             && (reason_out.reasoning.stop_reason == peri_model::StopReason::MaxTokens
@@ -531,6 +528,12 @@ pub(super) async fn run_until_yield(
             .iter()
             .map(|call| call.id.clone())
             .collect();
+        // 关闭窗口会在邮箱锁内复查已选中但确认尚未返回的 Force Steer。
+        drop(steer_gate);
+        if context.session.turn.is_cancelled() {
+            return LoopResult::Interrupted;
+        }
+        context.async_ctx.unprocessed_tool_calls.lock().clear();
         let act_out = match run_stage(&context, Stage::Act, || async {
             act::run_act(ActInput {
                 context: context.clone(),

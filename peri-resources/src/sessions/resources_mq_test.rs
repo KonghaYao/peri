@@ -501,3 +501,41 @@ async fn a_late_recovery_reminder_cannot_reopen_stopped_work() {
         WorkState::Stopped
     );
 }
+
+#[tokio::test]
+async fn receive_filter_skips_unselected_drafts_before_limiting_the_page() {
+    let fixture = Fixture::new().await;
+    fixture.create("mq-receive").await;
+    let thread: ThreadId = "mq-receive".to_owned();
+    let store = &fixture.facade;
+    let selected = MessageId::new();
+    let event = MessageId::new();
+    for (id, source) in [
+        (MessageId::new(), MessageSource::UserInput),
+        (selected, MessageSource::UserInput),
+        (event, MessageSource::ChannelMessage),
+    ] {
+        let row = MqInput {
+            source,
+            ..input(id, "message")
+        };
+        store.mq_enqueue(&thread, row).await.unwrap();
+    }
+    for (selection, expected) in [(vec![], event), (vec![selected], selected)] {
+        let rows = store
+            .mq_query(
+                &thread,
+                MqFilter {
+                    selected_user_inputs: Some(selection),
+                    limit: Some(1),
+                    ..MqFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, expected);
+    }
+    let rows = store.mq_query(&thread, MqFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 3);
+}

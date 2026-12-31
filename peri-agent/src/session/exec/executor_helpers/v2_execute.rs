@@ -273,7 +273,9 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         let prompt = QueuedMessage::prompt(
             V2MessageSource::UserInput,
             BaseMessage::human(req.agent_input.content.clone()),
-        );
+        )
+        // 旧 ACP 直传同样保留用户文本，重建时不能误认成子任务委托。
+        .with_original_draft(req.agent_input.content.text_content());
         direct_input = Some(prompt.id());
         if let Err(error) = v2_out.context.session.queue.enqueue_sent(prompt).await {
             // 初始指令没有进入 MQ：本轮不得继续跑并报告 Completed。

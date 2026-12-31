@@ -324,6 +324,40 @@ async fn run_child_turn(harness: &RecoveryHarness, id: &str, recovery: bool) {
 }
 
 #[tokio::test]
+async fn cold_child_recovers_its_delegation_without_sending_an_editor_draft() {
+    use peri_acp_types::messages::BaseMessage;
+    use peri_acp_types::recovery::SessionRecovery;
+    use peri_acp_types::session::{MessageSource, QueuedMessage};
+
+    let harness = RecoveryHarness::new().await;
+    let root = &harness.thread_id;
+    let id = "child-before-first-receive";
+    harness.add_child(root, id, root).await;
+    let instruction = QueuedMessage::prompt(MessageSource::UserInput, BaseMessage::human("work"));
+    let draft = QueuedMessage::prompt(MessageSource::UserInput, BaseMessage::human("draft"))
+        .with_original_draft("draft");
+    let instruction_id = instruction.id();
+    let draft_id = draft.id();
+    let queue = harness.queue(id);
+    queue.enqueue_sent(instruction).await.unwrap();
+    queue.enqueue(draft).await.unwrap();
+    drop(queue);
+    harness.set_working(id).await;
+    let report = harness.recovery().enter(root).await.unwrap();
+    assert_eq!(report.recovered, [id]);
+    let queue = harness.queue(id);
+    assert!(queue.producer().selected_input_ids().is_empty());
+
+    run_child_turn(&harness, id, true).await;
+
+    assert!(queue.history_contains(instruction_id).await.unwrap());
+    assert!(!queue.history_contains(draft_id).await.unwrap());
+    let pending = queue.snapshot().await.unwrap();
+    assert!(pending.iter().any(|row| row.id() == draft_id));
+    harness._mock.assert_async().await;
+}
+
+#[tokio::test]
 async fn recovered_child_rejects_parent_messages_during_terminal_commit() {
     use peri_acp_types::recovery::SessionRecovery;
     use peri_agent::agent::async_tasks::{SubagentMessageError, TaskManager};

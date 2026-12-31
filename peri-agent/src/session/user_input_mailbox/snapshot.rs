@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 
 use peri_acp_types::event_v2::StateEvent;
+use peri_acp_types::messages::MessageContent;
+use peri_acp_types::session::MessageKind;
 use peri_acp_types::session::MqEntry;
 use peri_acp_types::session::MqFilter;
 use peri_acp_types::session::UserInputQueueItem;
@@ -176,6 +178,13 @@ fn merge_store_entries(
         // MQ 只证明输入仍待发。旧代次的发送选择可能已被 Stop 撤销，重选前按草稿保留。
         if state.unconfirmed_input(fingerprint) {
             record.admission = InputAdmission::Unconfirmed;
+        } else if entry.kind == MessageKind::Prompt
+            && entry.original_draft.is_none()
+            && entry.plugin_selections.is_empty()
+            && matches!(&record.content, MessageContent::Text(text) if !text.is_empty())
+        {
+            // spawn / resume 直接写入委托。缺少原稿本身不授予任何发送资格。
+            record.admission = InputAdmission::Direct;
         }
         state.records.push(record);
         changed = true;

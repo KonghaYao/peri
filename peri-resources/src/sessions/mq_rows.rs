@@ -11,10 +11,18 @@ use peri_acp_types::session::{MqEntry, MqFilter, MqReceiveItemOutcome, MqReceive
 use peri_acp_types::session::{MqHeader, MqWatermark};
 use peri_acp_types::session_resources::SessionResourceResult;
 
-/// 按 thread 读取全部 MQ 行：`ORDER BY (enqueued_at, id)` 就是消费顺序。
-///
-/// 投影过滤（来源 / 水位 / 上限）在 Rust 侧应用：两种执行器的 SQL 因此逐字相同，远端不需要
-/// 为「来源集合」拼可变长度的 `IN (?, ?, ...)`。
+/// 绑定单个 JSON 参数，发送选择不受 SQL 参数个数上限约束。
+pub(in crate::sessions) fn selected_ids_json(ids: &[peri_acp_types::messages::MessageId]) -> String {
+    let labels: Vec<_> = ids.iter().map(|id| id.as_uuid().to_string()).collect();
+    serde_json::Value::from(labels).to_string()
+}
+
+pub(in crate::sessions) const SELECT_RECEIVE_MQ_SQL: &str =
+    "SELECT id, enqueued_at, kind, source, policy_json, payload_json, original_draft
+    FROM thread_mq WHERE thread_id = $1
+      AND (source <> 'user_input' OR id IN (SELECT jsonb_array_elements_text($2::text::jsonb)))
+    ORDER BY enqueued_at, id";
+
 pub(in crate::sessions) const SELECT_THREAD_MQ_SQL: &str =
     "SELECT id, enqueued_at, kind, source, policy_json, payload_json, original_draft
     FROM thread_mq WHERE thread_id = $1 ORDER BY enqueued_at, id";

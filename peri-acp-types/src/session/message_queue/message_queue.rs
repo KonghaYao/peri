@@ -594,16 +594,17 @@ impl MessageQueue {
             .retain(|id| !ids.contains(id));
     }
 
-    /// 生成本次 Receive 的选择：非用户输入全收，用户输入只收 `send_selection` 选中的。
+    /// 读取 Receive 指定的候选投影。查询返回后再核对发送选择，防止领取已撤销的输入。
     ///
     /// 顺序固定为 `(enqueued_at, id)`；`Suppressed` 策略与空 Prompt 唤醒信号
     /// 标记为只删不写历史。最多 [`RECEIVE_BATCH_LIMIT`] 条，且不消费发送选择。
     pub(super) async fn select_for_receive(
         &self,
         permit: &ReceivePermit,
+        filter: MqFilter,
         lookahead: Option<fn(&MqEntry, &ExecutionBinding) -> bool>,
     ) -> Result<(Vec<MqReceiveItem>, bool)> {
-        let entries = self.query(MqFilter::default()).await?;
+        let entries = self.query(filter).await?;
         let selection = self.inner.send_selection.lock().clone();
         let mut items = Vec::new();
         let mut eligible = entries
