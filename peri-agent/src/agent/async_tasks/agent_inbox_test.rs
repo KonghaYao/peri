@@ -135,6 +135,32 @@ fn test_agent_inbox_cancel_token_rejects_send() {
 }
 
 #[tokio::test]
+async fn final_check_drains_owned_writes_and_serializes_parent_sends() {
+    let (inbox, queue) = make_inbox();
+    let writer = queue.begin_detached_enqueue();
+    let check = inbox.retain_if_pending(async { queue.has_ensure_processing().await.unwrap() });
+    tokio::pin!(check);
+    assert!(futures::poll!(&mut check).is_pending());
+    let send = inbox.send("bg-task", Some("too late"));
+    tokio::pin!(send);
+    assert!(futures::poll!(&mut send).is_pending());
+    drop(writer);
+    assert!(!check.await);
+    assert!(matches!(send.await, Err(SubagentMessageError::Closed)));
+    assert!(queue.is_empty_sync());
+
+    let (inbox, queue) = make_inbox();
+    inbox.send("bg-task", Some("accepted")).await.unwrap();
+    assert!(
+        inbox
+            .retain_if_pending(async { queue.has_ensure_processing().await.unwrap() })
+            .await
+    );
+    inbox.send("bg-task", Some("next")).await.unwrap();
+    assert_eq!(queue.len_sync(), 2);
+}
+
+#[tokio::test]
 async fn test_agent_inbox_task_manager_scopes_target_and_revokes_on_cancel() {
     let (inbox, queue) = make_inbox();
     let owner = TaskManager::new();

@@ -223,6 +223,7 @@ pub(super) fn select_dispatch(
         state.paused = false;
         if mode == InputDispatch::Explicit {
             // 单发和全发都只选择点击时的 ID，未选中的旧 Steer 不随本次发送。
+            state.selection_epoch += 1;
             for record in &mut state.records {
                 if record.state == UserInputState::Queued {
                     record.boundary_attempt = None;

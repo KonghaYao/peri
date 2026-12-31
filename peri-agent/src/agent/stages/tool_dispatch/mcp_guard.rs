@@ -153,7 +153,11 @@ mod tests {
             session.queue().clone(),
         );
         let result = run_react_loop(context.clone(), 2).await;
-        assert!(matches!(result, LoopResult::Error(error) if error.to_string().contains("c42")));
+        let LoopResult::Error(error) = result else {
+            panic!("unresolved dispatch must stop the attempt");
+        };
+        assert!(error.to_string().contains("c42"));
+        assert_eq!(crate::goal::goal_recovery_reason(&error), None);
         assert_eq!(context.session.turn.current_step(), 0);
         let history = bound
             .resources()
@@ -167,6 +171,59 @@ mod tests {
         let pending = session.queue().snapshot().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id(), draft.id);
+    }
+
+    #[tokio::test]
+    async fn same_page_identity_conflict_cannot_hide_an_unresolved_dispatch() {
+        use crate::agent::stages::{run_react_loop, LoopResult, StageContext};
+        use crate::messages::BaseMessage;
+        use crate::session::{store::FrozenContext, test_resources::TestSession};
+
+        let bound = TestSession::open().await;
+        let queue = bound.queue();
+        let entry = queue
+            .enqueue(QueuedMessage::defer(
+                MessageSource::SubAgentComplete,
+                BaseMessage::human("pending"),
+            ))
+            .await
+            .unwrap()
+            .entry;
+        // Another writer wins the same identity between enqueue and Receive.
+        bound
+            .resources()
+            .append_history(
+                &bound.thread_id,
+                &[PersistedPayload::Message(BaseMessage::Human {
+                    id: entry.id,
+                    content: "different".into(),
+                })],
+            )
+            .await
+            .unwrap();
+        reserve(
+            &queue,
+            MessageId::new(),
+            vec![("workspace", "write", "c43")],
+        )
+        .await
+        .unwrap();
+        let session = bound.session("/tmp", FrozenContext::builder().build());
+        let context = StageContext::new(
+            session.start_attempt(),
+            session.transcript(),
+            session.queue().clone(),
+        );
+        let LoopResult::Error(error) = run_react_loop(context, 2).await else {
+            panic!("both diagnostics must stop the attempt");
+        };
+        let failure = peri_acp_types::session::ExecutionFailure::from_agent_error(&error);
+        assert!(failure
+            .public_message
+            .contains("thread MQ identity conflict: 1"));
+        assert!(failure.public_message.contains("c43"));
+        assert_eq!(crate::goal::goal_recovery_reason(&error), None);
+        assert!(queue.is_empty().await.unwrap());
     }
 
     #[tokio::test]

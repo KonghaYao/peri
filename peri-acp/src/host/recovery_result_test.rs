@@ -168,6 +168,7 @@ async fn cancelled_recovery_keeps_failed_delivery_but_releases_finished_tickets(
             let mut events = manager.subscribe_events();
             if cancel_first {
                 manager.cancel(CHILD).unwrap();
+                assert!(manager.expects_delivery(), "取消投影不能提前结清子任务");
             }
             if retry {
                 let attempts = Arc::new(AtomicUsize::new(0));
@@ -249,6 +250,46 @@ async fn run_child_turn(harness: &RecoveryHarness, id: &str, recovery: bool) {
     .await
     .unwrap();
     assert_eq!(response["stopReason"], "end_turn");
+}
+
+#[tokio::test]
+async fn recovered_child_rejects_parent_messages_during_terminal_commit() {
+    use peri_acp_types::recovery::SessionRecovery;
+    use peri_agent::agent::async_tasks::{SubagentMessageError, TaskManager};
+
+    let harness = RecoveryHarness::new().await;
+    let root = &harness.thread_id;
+    let id = "child-closing-inbox";
+    harness.add_child(root, id, root).await;
+    harness.set_working(id).await;
+    let report = harness.recovery().enter(root).await.unwrap();
+    assert_eq!(report.recovered, [id]);
+    let parent = harness
+        .cfg
+        .session_manager
+        .get_session(root)
+        .unwrap()
+        .task_manager
+        .clone();
+    let manager = parent.as_any().downcast_ref::<TaskManager>().unwrap();
+    let gate =
+        crate::host::prompt_dispatch::admission_gate::install(&format!("{id}:before_delivery"));
+    let late_send = async {
+        tokio::time::timeout(super::WAIT_TIMEOUT, gate.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(parent.active_count(), 1);
+        let result = manager
+            .send_subagent_message(id, Some("late instruction"))
+            .await;
+        gate.release.notify_one();
+        assert!(matches!(result, Err(SubagentMessageError::Closed)));
+    };
+    tokio::join!(run_child_turn(&harness, id, true), late_send);
+    assert!(harness.queue(id).activation_ids().await.unwrap().is_empty());
+    assert_eq!(parent_notices(&harness, root).await.len(), 1);
+    assert_eq!(parent.active_count(), 0);
+    harness._mock.assert_async().await;
 }
 
 async fn recovered_child_waiting_on_shell(

@@ -11,7 +11,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 | 协议 | 选择与请求特点 |
 | --- | --- |
 | Anthropic 兼容 | 依据精确模型、历史签名和输出预算选择 adaptive 或手动 thinking。DeepSeek 官方 Anthropic 域名独立处理配置的 `output_config.effort`，即使预算不足以发送手动 thinking 也不应遗漏 effort。 |
-| OpenAI Chat Completions | `openai` 继续选择该编码。流内错误必须可见，结束需要有效 `finish_reason`，[DONE] 单独不足以确认成功。按索引聚合工具分片，调用 ID 不得改变。工具名可在参数开始前分片，已有参数后不得改名。 |
+| OpenAI Chat Completions | `openai` 继续选择该编码。流内错误必须可见，结束需要有效 `finish_reason`，[DONE] 单独不足以确认成功。只在同一响应、同一候选中按索引聚合工具分片，调用 ID 不得改变。工具名可在参数开始前分片，已有参数后不得改名。结束后允许补报 usage，追加输出或改写停止原因会终止请求，整批工具不执行。 |
 | OpenAI Responses | `openai_responses` 显式选择独立编码。Platform 用配置的 endpoint 和 API Key；ChatGPT plan 通过宿主注入凭据，固定公共 Responses endpoint，function tools 带 `peri` namespace。两者均发送全历史 input 和 `store:false`。 |
 
 模型层从宿主取得 `RequestAuth`，不承担登录或读取凭据文件的职责。ChatGPT plan 认证失败不切换凭据类型。缓存分界符须在 adapter 内消费，不进入 wire。[System Prompt](07-system-prompt.md) · [模型代码索引](../code-index/peri-model.md)

@@ -23,6 +23,12 @@ struct Activation {
     blocked: HashSet<MessageId>,
 }
 
+impl Activation {
+    fn has_new_input(&self, ids: &[MessageId]) -> bool {
+        ids.iter().any(|id| !self.blocked.contains(id))
+    }
+}
+
 impl SessionActivation {
     pub(crate) fn allow(&self) {
         let mut state = self.state.lock();
@@ -88,10 +94,12 @@ impl SessionActivation {
     /// 失败和 Stop 都只结清本轮准入身份。MQ 仍保存正文供下一次有效执行选取。
     pub(crate) fn eligible(&self, ids: &[MessageId]) -> bool {
         let state = self.state.lock();
-        if !state.enabled && !state.stopped {
-            return false;
-        }
-        ids.iter().any(|id| !state.blocked.contains(id))
+        (state.enabled || state.stopped) && state.has_new_input(ids)
+    }
+
+    /// 定时批准可以先于监听器启用，但不能重试已由监听器准入并失败的同一批输入。
+    pub(crate) fn eligible_for_schedule(&self, ids: &[MessageId]) -> bool {
+        self.state.lock().has_new_input(ids)
     }
 
     pub(crate) async fn can_activate(&self, queue: &MessageQueue) -> Result<bool, anyhow::Error> {

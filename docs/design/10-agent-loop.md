@@ -25,7 +25,7 @@
 
 当前执行的状态、收件人、消息种类和模型受众共同决定激活。普通失败只封锁尝试开始前已接纳输入的自动重试；后来入队、模型可见且要求处理的消息仍可推动新运行。显式 Stop、关闭或过期执行身份继续生效。被动提醒不会自行开始推理。
 
-迭代预算耗尽时，Receive 保留循环启动后新到且符合条件的 Required / EnsureProcessing 原始输入，包括其 delivery ID、接纳序号与顺序；本次运行返回 `MaxIterationsExceeded`。首批零预算输入先入历史再报超限，零预算空队列正常结束。该保留规则不赋予工具结果或当前 run 绑定输入跨 run 重试资格，也不重置子 Agent 的累计预算。同批含 HookStopIntent 时优先消费整批并停止。[Receive](../../peri-agent/src/agent/stages/receive.rs) · [预算边界测试](../../peri-agent/src/agent/stages/loop_iteration_budget_cases_test.rs)
+Loop 入口按消息 ID 记录当时已获准处理的 Required / EnsureProcessing 输入。迭代预算耗尽时，Receive 将后来才获准的输入留在 MQ，保留原 ID 和顺序，本次运行返回 `MaxIterationsExceeded`。[最后一批工具运行时才选中的旧草稿](../../peri-agent/src/agent/stages/loop_lifecycle_test.rs)也按此处理。首批零预算输入先入历史再报超限，零预算空队列正常结束。该保留规则不赋予工具结果或当前 run 绑定输入跨 run 重试资格，也不重置子 Agent 的累计预算。同批含 HookStopIntent 时优先消费整批并停止。[Receive](../../peri-agent/src/agent/stages/receive.rs) · [预算边界测试](../../peri-agent/src/agent/stages/loop_iteration_budget_cases_test.rs)
 
 ## 浏览历史、进入会话与恢复
 

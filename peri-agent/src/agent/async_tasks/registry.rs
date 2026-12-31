@@ -43,11 +43,15 @@ impl BackgroundTaskRegistry {
         let tasks = self.tasks.lock();
         let registrations = self.registrations.lock();
         {
-            // A cancelled task has left the active map. During a retry its
-            // callback owns the result and the retry queue is empty.
+            // Cancellation removes the UI task before its producer publishes
+            // the cleanup result. During a retry the callback owns that result.
             let cleanup = self.cancelled_tasks_waiting_cleanup.lock();
             let pending = self.pending_deliveries.lock();
-            if !pending.is_empty()
+            if cleanup.keys().any(|id| {
+                registrations
+                    .get(id)
+                    .is_some_and(|receipt| receipt.expects_delivery.load(Ordering::Acquire))
+            }) || !pending.is_empty()
                 || (self.settlements_in_flight.load(Ordering::SeqCst) != 0
                     && registrations.iter().any(|(id, receipt)| {
                         !receipt.is_settled()

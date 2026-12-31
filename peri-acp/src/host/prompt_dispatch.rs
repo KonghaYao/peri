@@ -271,7 +271,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             }
         };
         let allowed = match origin {
-            PromptOrigin::Scheduled => !activation.user_stopped() || activation.eligible(&inputs),
+            PromptOrigin::Scheduled => activation.eligible_for_schedule(&inputs),
             PromptOrigin::Continuation { recovery: true } => {
                 activation.is_allowed() && activation.eligible(&inputs)
             }
@@ -692,13 +692,29 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
 
     // 模型结束当前 Loop 不等于委派已完成。保留原父级绑定，由新结果的 MQ 激活
     // 继续运行；取消、失败和超限仍立即收尾。
-    let follow_up = recovery_activation.is_some()
-        && result
-            .as_ref()
-            .is_ok_and(|value| value["stopReason"] == "end_turn")
-        && super::pending_continuation::PendingContinuationProbe::new(sessions, cfg)
-            .pending_continuation(&prompt_session_id)
-            .await;
+    let follow_up = if recovery_activation.is_some() {
+        let ticket = cfg
+            .session_manager
+            .get_session(&prompt_session_id)
+            .and_then(|runtime| {
+                let slot = runtime.recovery_parent.lock();
+                slot.as_ref()?.task.as_ref().map(|task| task.ticket.clone())
+            });
+        let pending = async {
+            result
+                .as_ref()
+                .is_ok_and(|value| value["stopReason"] == "end_turn")
+                && super::pending_continuation::PendingContinuationProbe::new(sessions, cfg)
+                    .pending_continuation(&prompt_session_id)
+                    .await
+        };
+        match ticket {
+            Some(ticket) => ticket.retain_agent_inbox(pending).await,
+            None => pending.await,
+        }
+    } else {
+        false
+    };
     let recovery_delivery = if follow_up {
         // 监听器可能仍持有本轮执行中的快照，交接时重新订阅父任务的取消。
         if let Some(queue) = cfg.session_manager.v2_queue_for(&prompt_session_id) {

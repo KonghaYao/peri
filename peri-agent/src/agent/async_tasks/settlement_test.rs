@@ -162,6 +162,8 @@ fn cancelled_shell_cleanup_is_delivered_without_ghost_completion() {
     registry
         .cancel("task")
         .expect("the cancel fixture result is required for this assertion");
+    assert_eq!(registry.active_count(), 0);
+    assert!(registry.expects_delivery(), "清理回执尚未入队");
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |result, kind| {
@@ -178,6 +180,7 @@ fn cancelled_shell_cleanup_is_delivered_without_ghost_completion() {
         .expect("the settle completed fixture result is required for this assertion"));
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert_eq!(registry.snapshot().tasks[0].status, "cancelled");
+    assert!(!registry.expects_delivery());
 }
 
 #[test]
@@ -648,6 +651,7 @@ async fn aborted_agent_does_not_fabricate_cleanup_delivery() {
     tokio::task::yield_now().await;
     tokio::time::advance(std::time::Duration::from_millis(2999)).await;
     assert!(!abort.is_finished());
+    assert!(registry.expects_delivery(), "协作取消仍可回报");
     tokio::time::advance(std::time::Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -656,6 +660,10 @@ async fn aborted_agent_does_not_fabricate_cleanup_delivery() {
     assert_eq!(registry.snapshot().tasks[0].status, "cancelled");
     registry.scope.close();
     assert!(!registry.scope.wait().await);
+    assert!(
+        !registry.expects_delivery(),
+        "强制中断后没有可唤醒执行的生产者"
+    );
     assert!(
         !registry.scope.is_idle(),
         "abort lost execution cleanup evidence"

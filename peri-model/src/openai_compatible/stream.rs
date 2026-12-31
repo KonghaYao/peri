@@ -67,7 +67,53 @@ struct StreamState {
     tool_calls: BTreeMap<usize, ToolCallAccumulator>,
     usage: Option<TokenUsage>,
     request_id: Option<String>,
+    choice_index: Option<u64>,
     finish_reason: Option<crate::StopReason>,
+}
+
+impl StreamState {
+    fn admit_choice(&mut self, frame: &Value, choice: &Value) -> ModelResult<()> {
+        let terminal = |message: &str| {
+            ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal).with_message(message)
+        };
+        // Tool indices are local to one completion choice. Never combine a
+        // call from one choice with arguments or a stop signal from another.
+        if let Some(id) = frame["id"].as_str().filter(|id| !id.is_empty()) {
+            if self.request_id.as_deref().is_some_and(|prior| prior != id) {
+                return Err(terminal("OpenAI stream changed completion ID"));
+            }
+            self.request_id.get_or_insert_with(|| id.to_owned());
+        }
+        if let Some(index) = choice["index"].as_u64() {
+            if self.choice_index.is_some_and(|prior| prior != index) {
+                return Err(terminal("OpenAI stream changed choice index"));
+            }
+            self.choice_index = Some(index);
+        }
+        let reason = choice["finish_reason"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| checked_stop_reason(response::stop_reason(Some(value))))
+            .transpose()?;
+        if let Some(prior) = &self.finish_reason {
+            // Some providers repeat an empty choice alongside trailing usage.
+            // No later frame can extend or replace the already finished output.
+            let delta = &choice["delta"];
+            if reason.as_ref().is_some_and(|reason| reason != prior)
+                || ["content", "reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| delta[*key].as_str().is_some_and(|text| !text.is_empty()))
+                || delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return Err(terminal("OpenAI stream changed output after finish_reason"));
+            }
+        } else {
+            self.finish_reason = reason;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn decoders() -> SseDecoderFactory {
@@ -102,10 +148,6 @@ fn decode_event_inner(
     let mut state = state
         .lock()
         .map_err(|error| response::provider_protocol_error().with_message(error.to_string()))?;
-    if state.request_id.is_none() {
-        state.request_id = value.get("id").and_then(Value::as_str).map(str::to_owned);
-    }
-
     let mut events = Vec::new();
     if let Some(usage) = value.get("usage").and_then(decode_usage) {
         state.usage = Some(usage.clone());
@@ -127,14 +169,7 @@ fn decode_event_inner(
     if !choice.is_object() {
         return Err(malformed_frame_error("openai_stream_choice_not_object"));
     }
-    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-        // 过滤结论已经确定。不能等到 DONE 才解析，否则残缺参数、EOF 或后续帧会掩盖拒绝。
-        state.finish_reason = if reason.trim().is_empty() {
-            None
-        } else {
-            Some(checked_stop_reason(response::stop_reason(Some(reason)))?)
-        };
-    }
+    state.admit_choice(&value, choice)?;
     let delta = match choice.get("delta") {
         Some(delta) if !delta.is_object() && !delta.is_null() => {
             return Err(malformed_frame_error("openai_stream_delta_not_object"));

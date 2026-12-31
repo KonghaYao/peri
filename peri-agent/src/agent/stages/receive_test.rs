@@ -227,7 +227,14 @@ async fn exhausted_receive_preserves_only_fresh_ensure_processing_inputs() {
         .session
         .queue
         .push_sync(QueuedMessage::prompt(MessageSource::UserInput, initial));
-    let watermark = context.session.queue.admission_watermark_sync();
+    let initial_ids = context
+        .session
+        .queue
+        .activation_ids()
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
     let passive = BaseMessage::human("passive input");
     let passive_id = passive.id();
     context
@@ -258,7 +265,7 @@ async fn exhausted_receive_preserves_only_fresh_ensure_processing_inputs() {
         ReceiveInput {
             context: context.clone(),
         },
-        watermark,
+        Some(&initial_ids),
     )
     .await
     .expect("the run receive with budget fixture result is required for this assertion");

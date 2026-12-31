@@ -323,10 +323,11 @@ pub(super) async fn spawn_background_subagent(
 
         let (mut outcome, reply_text) = {
             let replies = super::util::ChildRunReplies::capture(&session.transcript().read());
-            let outcome = crate::session::subagent::child_runner::run_child_until_terminal(
+            let outcome = crate::session::subagent::child_runner::run_child_with_inbox(
                 context,
                 max_iterations,
                 &session,
+                &inbox_guard.0,
             )
             .await;
             // Freeze the result while this execution still owns the child session.
@@ -429,9 +430,6 @@ pub(super) async fn spawn_background_subagent(
             cleanup_guard.disarm_stop();
             return;
         }
-        // Stop accepting messages before any async terminal work or notifications.
-        drop(inbox_guard);
-
         // Successful settlement and cooperative cancellation publish the terminal
         // result; handoff/failure paths report through the delivery callback only.
         let mut publish_completed = matches!(

@@ -435,6 +435,70 @@ async fn approved_schedule_runs_without_reenabling_suppressed_passive_results() 
         .pre_close_session(&harness.session_id);
 }
 
+#[tokio::test]
+#[serial]
+async fn delayed_scheduled_dispatch_cannot_retry_a_failed_listener_admission() {
+    let harness = ActivationHarness::new().await;
+    let sid = &harness.session_id;
+    let queue = harness.cfg.session_manager.v2_queue_for(sid).unwrap();
+    harness
+        .cfg
+        .session_manager
+        .get_session(sid)
+        .unwrap()
+        .activation
+        .allow();
+    queue
+        .push_async(QueuedMessage::defer(
+            MessageSource::CronTrigger,
+            BaseMessage::human("first firing"),
+        ))
+        .await;
+    let first = queue.activation_ids().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let (epoch, frozen) = {
+        let mut sessions = harness.sessions.lock().await;
+        let state = sessions.get_mut(sid).unwrap();
+        (state.continuation_epoch, state.frozen.take())
+    };
+    // 同一次投递产生两个派发请求。监听器先获得锁，在 Receive 前失败。
+    let dispatch = |origin| {
+        crate::host::dispatch_prompt_turn(
+            json!({"sessionId": sid, "message": {"role": "user", "content": []}}),
+            origin,
+            Some(epoch),
+            &harness.sessions,
+            &harness.locks,
+            &harness.transport,
+            &harness.cfg,
+            &harness.sender,
+        )
+    };
+    let error = dispatch(crate::host::PromptOrigin::Continuation { recovery: false })
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("frozen snapshot"));
+    harness.sessions.lock().await.get_mut(sid).unwrap().frozen = frozen;
+
+    assert!(dispatch(crate::host::PromptOrigin::Scheduled)
+        .await
+        .unwrap()
+        .is_null());
+    assert_eq!(queue.activation_ids().await.unwrap(), first);
+    queue
+        .push_async(QueuedMessage::defer(
+            MessageSource::CronTrigger,
+            BaseMessage::human("second firing"),
+        ))
+        .await;
+    let next = dispatch(crate::host::PromptOrigin::Scheduled)
+        .await
+        .unwrap();
+    assert_eq!(next["stopReason"], "end_turn");
+    assert!(queue.is_empty().await.unwrap());
+    harness.cfg.session_manager.pre_close_session(sid);
+}
+
 /// 模型配置变化会让旧 token 快照失效（设计 §2.2）。
 #[tokio::test]
 #[serial]

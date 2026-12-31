@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use peri_acp_types::tasks::{
-    BgTaskKind, ExternalTaskOwner, TaskOwnerHandle, TaskRegistrationReceipt, TaskRegistrationTicket,
+    BgTaskKind, ExternalTaskOwner, PendingAgentWork, TaskOwnerHandle, TaskRegistrationReceipt,
+    TaskRegistrationTicket,
 };
 
 use super::background_task_registry::TaskRegistration;
@@ -18,6 +19,7 @@ pub(super) struct RegistrationReceipt {
     pub(super) initiator_session_id: parking_lot::RwLock<Option<String>>,
     settled: AtomicBool,
     started: AtomicBool,
+    inbox: Option<std::sync::Weak<crate::agent::async_tasks::BackgroundAgentInbox>>,
     /// Monitor 一旦观察到终态，重试期间仍需投递，不能凭面板的 running/lost 推断。
     pub(super) expects_delivery: AtomicBool,
     host_lease: parking_lot::Mutex<Option<Arc<dyn Send + Sync>>>,
@@ -46,6 +48,7 @@ impl RegistrationReceipt {
             initiator_session_id: parking_lot::RwLock::new(task.initiator_session_id.clone()),
             settled: AtomicBool::new(false),
             started: AtomicBool::new(!matches!(registration, TaskRegistration::PendingStart)),
+            inbox: task.agent_inbox.as_ref().map(Arc::downgrade),
             expects_delivery: AtomicBool::new(
                 !monitor || matches!(registration, TaskRegistration::TerminalRecovery),
             ),
@@ -76,6 +79,12 @@ impl TaskRegistrationReceipt for RegistrationReceipt {
     }
     fn initiator_session_id(&self) -> Option<String> {
         self.initiator_session_id.read().clone()
+    }
+    fn retain_agent_inbox<'a>(&'a self, pending: PendingAgentWork<'a>) -> PendingAgentWork<'a> {
+        let Some(inbox) = self.inbox.as_ref().and_then(std::sync::Weak::upgrade) else {
+            return pending;
+        };
+        Box::pin(async move { inbox.retain_if_pending(pending).await })
     }
 }
 
