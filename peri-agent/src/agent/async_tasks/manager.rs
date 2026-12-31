@@ -4,7 +4,7 @@ use std::sync::Arc;
 use peri_acp_types::system_reminder::MAX_REMINDER_BODY_BYTES;
 use peri_acp_types::tasks::{
     BgRegistryEvent, BgShellHandle, BgTaskKind, BgTaskRegistration, ExternalTaskRegistration,
-    TaskCancelChannel, TaskChange, TaskRegistrationTicket, TaskSnapshot,
+    TaskCancelChannel, TaskChange, TaskManager as _, TaskRegistrationTicket, TaskSnapshot,
 };
 use sha2::{Digest, Sha256};
 
@@ -512,6 +512,9 @@ impl TaskManager {
         if children.contains_key(&owner.child_thread_id) {
             return Err("child resource owner is already registered".into());
         }
+        if let Some(lease) = self.registry.current_host_lease() {
+            owner.manager.retain_task_host(&lease);
+        }
         children.insert(owner.child_thread_id.clone(), owner);
         Ok(())
     }
@@ -824,10 +827,7 @@ impl TaskManager {
         self.registry.active_count()
     }
 
-    /// 当前活跃任务数，含 child-owned 子会话的递归汇总。
-    ///
-    /// 子会话任务由各自的 owner 管理器持有；父会话不汇总会把「子 shell 仍在跑」
-    /// 投影成已完成。树形登记（每个 owner 只挂在直接父会话）保证不重复计数。
+    /// 每个 owner 只挂在直接父会话，递归统计未结清的后代任务。
     #[must_use]
     pub fn active_count_including_children(&self) -> usize {
         self.active_count()

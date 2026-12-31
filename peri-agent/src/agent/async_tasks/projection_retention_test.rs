@@ -408,6 +408,21 @@ fn test_started_execution_cannot_use_the_unstarted_withdrawal_path() {
     assert!(registry.external_settled());
 }
 
+/// 无 live inbox 的强制取消不会再回调结果，执行停止后必须释放登记。
+#[test]
+fn forced_agent_cancellation_needs_no_result_callback() {
+    let registry = BackgroundTaskRegistry::new();
+    let ticket = registry
+        .register_with_kind(task("forced", BgTaskKind::Agent))
+        .unwrap();
+    registry.cancel(ticket.task_id()).unwrap();
+    assert!(ticket.is_settled());
+    assert!(!registry.external_settled());
+    registry.confirm_external_stopped(&ticket);
+    assert!(registry.external_settled());
+    assert!(registry.cancelled_tasks_waiting_cleanup.lock().is_empty());
+}
+
 /// [回归测试] 不需要通知父会话的 producer 也必须结清真实协作取消结果。
 #[tokio::test]
 async fn test_execution_only_agent_cancellation_releases_its_original_ticket() {

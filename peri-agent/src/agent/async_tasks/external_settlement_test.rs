@@ -60,6 +60,44 @@ async fn reconcile_terminal(
 }
 
 #[tokio::test]
+async fn continuation_monitor_inherits_the_waiting_turn_lease_until_settlement() {
+    let manager = TaskManager::new();
+    let first = manager
+        .register_external(make_registration(ok_notify()))
+        .unwrap();
+    let turn: Arc<dyn Send + Sync> = Arc::new(());
+    let retained = Arc::downgrade(&turn);
+    manager.retain_task_host(&turn);
+    assert!(manager
+        .settle_external(&first, "first", make_result())
+        .await
+        .unwrap());
+    assert!(first.is_settled());
+    assert!(!manager.requires_live_host());
+    assert_eq!(retained.strong_count(), 1, "only the waiting Turn remains");
+
+    // The continuation runs in ACP without another Swarm TurnJob handoff.
+    let mut request = make_registration(ok_notify());
+    request.owner = ExternalTaskOwner::monitor("follow-up");
+    let monitor = manager.register_external(request).unwrap();
+    assert!(!manager.expects_delivery());
+    drop(turn);
+    assert!(
+        retained.upgrade().is_some(),
+        "the Monitor still needs this host"
+    );
+    assert!(manager
+        .settle_external(&monitor, "last", make_result())
+        .await
+        .unwrap());
+    assert!(monitor.is_settled());
+    assert!(
+        retained.upgrade().is_none(),
+        "settled tickets cannot pin the host"
+    );
+}
+
+#[tokio::test]
 async fn live_monitor_retains_host_but_only_its_delivery_holds_the_turn() {
     let manager = TaskManager::new();
     let release = Arc::new(tokio::sync::Notify::new());

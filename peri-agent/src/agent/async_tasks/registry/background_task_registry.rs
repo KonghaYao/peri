@@ -158,6 +158,7 @@ pub struct BackgroundTaskRegistry {
     pub(super) tasks: parking_lot::Mutex<HashMap<String, BackgroundTask>>,
     pub(super) registration_owner: uuid::Uuid,
     pub(super) registrations: parking_lot::Mutex<HashMap<String, Arc<RegistrationReceipt>>>,
+    pub(super) host_lease: parking_lot::Mutex<Option<std::sync::Weak<dyn Send + Sync>>>,
     pub(super) projection: parking_lot::Mutex<TaskProjection>,
     pub(super) changes: tokio::sync::broadcast::Sender<TaskChange>,
     /// Derived wake signal for consumers waiting on task lifecycle changes.
@@ -215,6 +216,7 @@ impl BackgroundTaskRegistry {
             tasks: parking_lot::Mutex::new(HashMap::new()),
             registration_owner: uuid::Uuid::now_v7(),
             registrations: parking_lot::Mutex::new(HashMap::new()),
+            host_lease: parking_lot::Mutex::default(),
             projection: parking_lot::Mutex::new(TaskProjection::default()),
             changes,
             activity_version,
@@ -691,7 +693,7 @@ impl BackgroundTaskRegistry {
             external_owner.as_ref(),
         );
         let ticket = receipt.ticket();
-        self.registrations.lock().insert(task.id.clone(), receipt);
+        self.insert_registration(receipt);
         if !matches!(&task.cancel_handle, BgCancelHandle::Abort(_)) {
             self.unsettled_external.lock().insert(task.id.clone());
         }

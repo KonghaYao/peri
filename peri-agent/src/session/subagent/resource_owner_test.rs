@@ -349,6 +349,45 @@ async fn test_close_without_canonical_port_refuses_to_drop_required_input() {
     );
 }
 
+#[tokio::test]
+async fn late_child_inherits_the_host_lease_through_cancel_and_cleanup() {
+    let root = Arc::new(TaskManager::new());
+    let lease: Arc<dyn Send + Sync> = Arc::new(());
+    let retained = Arc::downgrade(&lease);
+    root.retain_task_host(&lease);
+    let child = owner("root", "late");
+    root.register_child_owner(child.clone()).unwrap();
+    let ticket = child
+        .manager
+        .register(peri_acp_types::tasks::BgTaskRegistration {
+            task_id: "late-shell".into(),
+            kind: peri_acp_types::tasks::BgTaskKind::Shell,
+            summary: "late shell".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    drop(lease);
+    child.manager.cancel_async("late-shell").await.unwrap();
+    child.manager.registry().confirm_external_stopped(&ticket);
+    assert!(
+        retained.upgrade().is_some(),
+        "the result still needs delivery"
+    );
+    child.manager.finalize_bg_shell(
+        None,
+        ticket,
+        "late shell".into(),
+        false,
+        "cancelled".into(),
+        0,
+        false,
+        None,
+    );
+    assert!(retained.upgrade().is_none());
+    assert!(!root.requires_live_host());
+}
+
 /// root 可在真实三层 owner 树中查询、取消、关闭任意后代资源。
 #[tokio::test]
 async fn test_root_queries_cancels_and_closes_nested_owner_tree() {

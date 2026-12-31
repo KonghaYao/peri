@@ -122,6 +122,113 @@ async fn oversized_failure_diagnostic_preserves_terminal_and_parent_notice() {
 }
 
 #[tokio::test]
+async fn cancelled_recovery_keeps_failed_delivery_but_releases_finished_tickets() {
+    use peri_acp_types::tasks::BgRegistryEvent;
+    use peri_acp_types::thread::ThreadId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    const CHILD: &str = "child-b";
+    for cancel_first in [false, true] {
+        for retry in [false, true] {
+            let mut harness = RecoveryHarness::new().await;
+            let root = harness.thread_id.clone();
+            harness.add_child(&root, CHILD, &root).await;
+            harness.set_working(CHILD).await;
+            harness.load_session(CHILD).await;
+            let token = CancellationToken::new();
+            harness
+                .sessions
+                .lock()
+                .await
+                .get_mut(CHILD)
+                .unwrap()
+                .cancel_token = Some(token.clone());
+            let sessions = &harness.cfg.session_manager;
+            assert!(sessions.get_session(CHILD).unwrap().record_recovery_parent(
+                ThreadId::from(root.clone()),
+                None,
+                &[],
+            ));
+            assert!(recovery::register_recovered_child_for_turn(
+                &harness.cfg,
+                &harness.sessions,
+                CHILD,
+            )
+            .await
+            .unwrap());
+            let manager = sessions.get_session(&root).unwrap().task_manager.clone();
+            let delivery = sessions
+                .get_session(CHILD)
+                .unwrap()
+                .take_recovery_parent()
+                .unwrap();
+            let ticket = &delivery.task.as_ref().unwrap().ticket;
+            let mut events = manager.subscribe_events();
+            if cancel_first {
+                manager.cancel(CHILD).unwrap();
+            }
+            if retry {
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let calls = attempts.clone();
+                recovery::finish_recovered_child(
+                    &harness.cfg,
+                    &delivery,
+                    Some(recovery::RecoveryTaskTerminal::Cancelled),
+                    Some(Arc::new(move |result, _| {
+                        assert_eq!(result.child_thread_id.as_deref(), Some(CHILD));
+                        assert!(!result.success);
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            return Err("temporary MQ outage".into());
+                        }
+                        Ok(())
+                    })),
+                );
+                assert!(!ticket.is_settled());
+                assert!(manager.has_pending_deliveries());
+                assert!(manager.expects_delivery());
+                assert_eq!(manager.retry_pending_deliveries(), 1);
+                assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            } else if cancel_first {
+                recovery::finish_recovered_child_without_result(&harness.cfg, &delivery);
+                assert!(parent_notices(&harness, &root).await.is_empty());
+            } else {
+                recovery::deliver_child_turn(
+                    &harness.cfg,
+                    &harness.sessions,
+                    CHILD,
+                    &delivery,
+                    recovery::ChildTurnOutcome::Finished {
+                        stop_reason: "cancelled",
+                    },
+                )
+                .await;
+                assert_eq!(parent_notices(&harness, &root).await.len(), 1);
+                assert_eq!(
+                    settled_meta(&harness, CHILD).await.agent_status,
+                    AgentStatus::Cancelled
+                );
+            }
+            assert!(token.is_cancelled());
+            assert!(ticket.is_settled());
+            assert_eq!(manager.active_count(), 0);
+            assert!(!manager.has_pending_deliveries());
+            assert_eq!(manager.retry_pending_deliveries(), 0);
+            assert!(!manager.expects_delivery());
+            if !retry {
+                assert!(!manager.requires_live_host());
+            }
+            assert!(matches!(
+                events.try_recv().unwrap().event,
+                BgRegistryEvent::Cancelled { .. }
+            ));
+            assert!(events.try_recv().is_err(), "不能重复发布终态");
+        }
+    }
+}
+
+#[tokio::test]
 async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
     use peri_acp_types::recovery::SessionRecovery;
     use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration};

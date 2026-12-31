@@ -310,14 +310,27 @@ impl BackgroundTaskRegistry {
         }
     }
 
+    pub(in crate::agent::async_tasks) fn current_host_lease(&self) -> Option<Arc<dyn Send + Sync>> {
+        self.host_lease
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
+    pub(super) fn insert_registration(&self, receipt: Arc<RegistrationReceipt>) {
+        let mut registrations = self.registrations.lock();
+        // A continuation can start work after the initial Turn handed off
+        // its slot. Serialize inheritance with the handoff and retirement.
+        *receipt.host_lease.lock() = self.current_host_lease();
+        registrations.insert(receipt.task_id.clone(), receipt);
+    }
+
     pub(in crate::agent::async_tasks) fn retain_task_host(&self, lease: &Arc<dyn Send + Sync>) {
-        // Serialize with removal. A later Turn never stacks another lease on
-        // the same registration, even if the parent is repeatedly cancelled.
-        for receipt in self.registrations.lock().values() {
-            receipt
-                .host_lease
-                .lock()
-                .get_or_insert_with(|| Arc::clone(lease));
+        let registrations = self.registrations.lock();
+        // Only the open Turn and its unsettled registrations keep a host alive.
+        *self.host_lease.lock() = Some(Arc::downgrade(lease));
+        for receipt in registrations.values() {
+            *receipt.host_lease.lock() = Some(Arc::clone(lease));
         }
     }
 

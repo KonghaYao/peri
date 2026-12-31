@@ -41,9 +41,12 @@ impl BackgroundTaskRegistry {
             ));
         }
         if let Some(task) = tasks.remove(task_id) {
+            // Recovered children have a live inbox and a cooperative Kill
+            // handle. Their final MQ delivery can still need a retry.
             let needs_cleanup = task.kind == BgTaskKind::Shell
                 || (task.kind == BgTaskKind::Agent
-                    && matches!(task.cancel_handle, BgCancelHandle::Abort(_)));
+                    && (task.agent_inbox.is_some()
+                        || matches!(task.cancel_handle, BgCancelHandle::Abort(_))));
             if needs_cleanup {
                 self.cancelled_tasks_waiting_cleanup
                     .lock()
