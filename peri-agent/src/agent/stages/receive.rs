@@ -9,9 +9,16 @@ use crate::agent::stages::StageContext;
 use crate::session::{MessageKind, MessageSource, QueuedMessage, QueuedPayload};
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::session::{
-    ExecutionBinding, MessageDisposition, MqEntry, MqReceivePurpose, MqReceiveStatus, MqWatermark,
+    ExecutionBinding, MessageDisposition, MqEntry, MqReceivePurpose, MqReceiveStatus,
 };
 use peri_acp_types::store::PersistedPayload;
+use std::collections::HashSet;
+
+/// The warning has replaced the guard in history. An automatic Goal retry
+/// would no longer encounter that guard before entering Reason.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UnresolvedMcpDispatch(pub(crate) String);
 
 // ─── Receive 阶段类型 ────────────────────────────────────────────────────────
 
@@ -56,17 +63,17 @@ pub async fn run_receive(input: ReceiveInput) -> crate::error::AgentResult<Recei
 
 pub(super) async fn run_receive_with_budget(
     input: ReceiveInput,
-    exhausted_after: Option<MqWatermark>,
+    exhausted_after: Option<&HashSet<crate::messages::MessageId>>,
 ) -> crate::error::AgentResult<ReceiveOutput> {
     // 已在队尾的 Stop 或 MCP 未决记录必须先于下一次模型请求生效。
     // 仍按原顺序逐页提交，每次提交前重新检查取消和预算。
-    let (mut output, mut more_controls) = receive_page(&input, exhausted_after.as_ref()).await?;
+    let (mut output, mut more_controls) = receive_page(&input, exhausted_after).await?;
     while more_controls
         && !output.stop_requested
         && output.budget_deferred_count == 0
         && !super::react_loop::settlement_due(&input.context)
     {
-        let (page, more) = receive_page(&input, exhausted_after.as_ref()).await?;
+        let (page, more) = receive_page(&input, exhausted_after).await?;
         output.consumed_count += page.consumed_count;
         output.wake_up_count += page.wake_up_count;
         output.input_message_ids.extend(page.input_message_ids);
@@ -85,7 +92,7 @@ fn stops_execution(entry: &MqEntry, execution: &ExecutionBinding) -> bool {
 
 async fn receive_page(
     input: &ReceiveInput,
-    exhausted_after: Option<&MqWatermark>,
+    exhausted_after: Option<&HashSet<crate::messages::MessageId>>,
 ) -> crate::error::AgentResult<(ReceiveOutput, bool)> {
     let execution = input.context.session.turn.execution_binding();
     let queue = input.context.session.queue.clone();
@@ -111,15 +118,15 @@ async fn receive_page(
     let stop_requested = selected
         .iter()
         .any(|item| stops_execution(&item.entry, &execution));
-    // 预算耗尽时只消费循环开始时已存在的可消费前缀；其余留在 MQ，
-    // 不能先出队再补历史。Stop 生效时不因预算推迟。
+    // 旧草稿可以在本轮最后一次 Act 才获准发送。按入口时的资格保留后来选中的输入，
+    // 入队时间只决定顺序。Stop 生效时不因预算推迟。
     let (mut consumed, deferred) = if stop_requested {
         (selected, Vec::new())
-    } else if let Some(watermark) = exhausted_after {
+    } else if let Some(initial_ids) = exhausted_after {
         let cut = selected
             .iter()
             .position(|item| {
-                item.entry.policy.ensures_processing() && item.entry.watermark() > *watermark
+                item.entry.policy.ensures_processing() && !initial_ids.contains(&item.entry.id)
             })
             .unwrap_or(selected.len());
         let mut selected = selected;
@@ -313,16 +320,21 @@ async fn receive_page(
         "Receive 阶段原子移交 MQ"
     );
 
-    if conflict_count > 0 {
-        // 已处理的条目仍然有效；这里只把冲突事实显式暴露给上层，不静默继续。
-        return Err(anyhow::anyhow!(
+    let conflict = (conflict_count > 0).then(|| {
+        format!(
             "thread MQ identity conflict: {conflict_count} row(s) removed without writing history"
         )
-        .into());
-    }
-
+    });
     if let Some(warning) = unknown_mcp {
-        return Err(anyhow::anyhow!(warning).into());
+        // 同页的身份冲突也要上报，但不能把未决的外部写入降级为可自动恢复的错误。
+        let warning = match conflict {
+            Some(conflict) => format!("{conflict}\n{warning}"),
+            None => warning,
+        };
+        return Err(anyhow::Error::new(UnresolvedMcpDispatch(warning)).into());
+    }
+    if let Some(conflict) = conflict {
+        return Err(anyhow::anyhow!(conflict).into());
     }
 
     if more_controls && consumed_count == 0 && budget_deferred_count == 0 {

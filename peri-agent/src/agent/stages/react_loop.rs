@@ -113,7 +113,7 @@ pub struct ActOutput {
 #[derive(Debug, Default)]
 pub(super) struct LoopState {
     pub(super) semantic_iterations: usize,
-    pub(super) initial_input_watermark: Option<peri_acp_types::session::MqWatermark>,
+    pub(super) initial_input_ids: std::collections::HashSet<crate::messages::MessageId>,
     /// 上一轮 Act 是否产出了 tool_calls
     pub(super) has_tool_calls: bool,
     /// 本次 Loop 是否已经准备过输入并通过系统 MCP 准入。
@@ -290,7 +290,7 @@ pub(super) async fn run_until_yield(
     // consumes more FIFO pages or picks up a steer accepted during preparation.
     let mut deferred_steer = Vec::new();
     let execution = context.session.turn.execution_binding();
-    let initial_input_watermark = loop_state.initial_input_watermark.clone();
+    let initial_input_ids = &loop_state.initial_input_ids;
     const MAX_TRUNCATION_CONTINUATIONS: usize = 2;
 
     'rcra: loop {
@@ -321,8 +321,7 @@ pub(super) async fn run_until_yield(
                     context: context.clone(),
                 },
                 (!resumed && deferred_steer.is_empty() && semantic_iterations >= max_iterations)
-                    .then(|| initial_input_watermark.clone())
-                    .flatten(),
+                    .then_some(initial_input_ids),
             )
             .await
         })
@@ -406,7 +405,7 @@ pub(super) async fn run_until_yield(
                 max_iterations,
                 semantic_iterations,
                 budget_deferred_count = receive_out.budget_deferred_count,
-                initial_input_watermark = ?initial_input_watermark,
+                initial_input_count = initial_input_ids.len(),
                 "ReAct v2 循环达到最大语义迭代次数"
             );
             let failure = LoopResult::Error(crate::error::AgentError::MaxIterationsExceeded(

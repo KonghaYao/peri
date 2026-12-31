@@ -252,8 +252,8 @@ impl Segment {
         )
     }
 
-    /// Choose the largest fitting contiguous set of complete units. A barrier
-    /// ends a candidate. No concatenation around a protected entry is allowed.
+    /// Compare fitting prefixes of independent runs of complete units.
+    /// A barrier ends a candidate. Never concatenate around protected entries.
     pub(crate) fn capture_excluding(
         t: &MessageTranscript,
         config: &CompactConfig,
@@ -274,6 +274,7 @@ impl Segment {
         let mut window = std::collections::VecDeque::<(Range<usize>, u64)>::new();
         let mut cost = 0u64;
         let mut reclaimable = 0u64;
+        let mut deferred_start = None;
         let mut skip_until = 0;
         for unit in units(t, &ids, config, tools) {
             if unit.start < skip_until {
@@ -305,8 +306,17 @@ impl Segment {
                     )
                 })
                 .sum::<u64>();
-            if tokens <= summary_limit {
-                reclaimable = reclaimable.saturating_add(tokens);
+            if tokens > summary_limit {
+                continue;
+            }
+            reclaimable = reclaimable.saturating_add(tokens);
+            // A summary permanently pins its predecessor. Sliding past a
+            // useful prefix can strand that exchange when both must shrink.
+            if deferred_start == Some(unit.start)
+                || (cost > floor && cost.saturating_add(tokens) > summary_limit)
+            {
+                deferred_start = Some(unit.end);
+                continue;
             }
             cost = cost.saturating_add(tokens);
             window.push_back((unit.clone(), tokens));

@@ -11,14 +11,14 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
     let initial = tokio::select! {
         biased;
         _ = context.session.turn.cancel_token.cancelled() => return LoopResult::Interrupted,
-        initial = context.session.queue.admission_watermark() => initial,
+        initial = context.session.queue.activation_ids() => initial,
     };
-    let initial_input_watermark = match initial {
-        Ok(watermark) => watermark,
+    let initial_input_ids = match initial {
+        Ok(ids) => ids.into_iter().collect(),
         Err(error) => return LoopResult::Error(anyhow::anyhow!(error).into()),
     };
     let mut state = react_loop::LoopState {
-        initial_input_watermark,
+        initial_input_ids,
         ..Default::default()
     };
     let mut resumed = false;

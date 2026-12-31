@@ -1,4 +1,54 @@
 #[tokio::test]
+async fn late_steer_ack_cannot_expand_an_explicit_selection_during_act() {
+    for retry in [false, true] {
+        let (mailbox, queue) = make_mock_mailbox(MockSessionResources::new());
+        mailbox
+            .attach_external_attempt(CancellationToken::new(), false)
+            .await
+            .unwrap();
+        let selected = make_input(&mailbox, "send this one");
+        mailbox.enqueue_at_tool_boundary(&selected).await.unwrap();
+        let pending = make_input(&mailbox, "still awaiting acknowledgement");
+        let mut admission = Box::pin(mailbox.enqueue_at_tool_boundary(&pending));
+        assert!(futures::poll!(&mut admission).is_pending());
+        queue.await_pending_enqueues().await;
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&selected]))
+            .await
+            .unwrap();
+        if retry {
+            drop(admission);
+            mailbox.refresh_from_store().await.unwrap();
+            mailbox.enqueue_at_tool_boundary(&pending).await.unwrap();
+        } else {
+            admission.await.unwrap();
+        }
+
+        mailbox.select_tool_boundary_inputs().await.unwrap();
+        let batch = queue.drain_all_async().await;
+        assert_eq!(batch.len(), 1);
+        let id = batch[0].message().unwrap().id();
+        assert_eq!(id.as_uuid().to_string(), selected.input_id);
+        mailbox.mark_claimed(&[id]).await;
+        mailbox.mark_delivered(&[(id, selected.content)]).await;
+        assert!(mailbox.pending_steer_ids(&[]).is_empty());
+        assert_eq!(
+            record_state(&mailbox, &pending.input_id),
+            Some((UserInputState::Queued, false))
+        );
+        let fresh = make_input(&mailbox, "new steer after selection");
+        mailbox.enqueue_at_tool_boundary(&fresh).await.unwrap();
+        mailbox.select_tool_boundary_inputs().await.unwrap();
+        let batch = queue.drain_all_async().await;
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch[0].message().unwrap().id().as_uuid().to_string(),
+            fresh.input_id
+        );
+    }
+}
+
+#[tokio::test]
 async fn retrying_enter_after_an_attempt_ends_cannot_turn_steer_into_prompt() {
     for committed in [false, true] {
         for stopped in [false, true] {

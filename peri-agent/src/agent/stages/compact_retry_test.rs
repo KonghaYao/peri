@@ -82,6 +82,7 @@ impl BaseTool for WorkTool {
 
 #[derive(Default)]
 pub(super) struct SummaryModel {
+    window: Option<u32>,
     pub(super) paused: std::sync::atomic::AtomicBool,
     pub(super) entered: tokio::sync::Notify,
     pub(super) release: tokio::sync::Notify,
@@ -97,6 +98,9 @@ pub(super) struct SummaryModel {
 impl peri_model::Model for SummaryModel {
     fn capabilities(&self) -> ModelCapabilities {
         ModelCapabilities::default()
+    }
+    fn context_window(&self) -> Option<u32> {
+        self.window
     }
     async fn stream(
         &self,
@@ -649,6 +653,40 @@ async fn over_window_can_make_progress_on_distinct_ranges_without_spending_anoth
     let b = serde_json::to_string(&inputs[1]).unwrap();
     assert!(a.contains("xxxxxxxxx") && !a.contains("yyyyyyyyy"));
     assert!(b.contains("yyyyyyyyy") && !b.contains("xxxxxxxxx"));
+}
+
+#[tokio::test]
+async fn adjacent_ranges_shrink_in_order_without_pinning_the_first_as_an_anchor() {
+    let (_bound, mut ctx, main, _, _events) = make_scenario(0, false).await;
+    let worker = Arc::new(SummaryModel {
+        window: Some(8_000),
+        ..Default::default()
+    });
+    ctx.compact.compact_llm = Some(worker.clone());
+    // Either interval alone fits the worker. The primary needs both savings
+    // to keep the user constraint and still fit its 3,840-token input budget.
+    {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::human("keep".repeat(1_200)));
+        history.append(BaseMessage::ai("x".repeat(11_600)));
+        history.append(BaseMessage::ai("y".repeat(12_000)));
+    }
+    let result = crate::agent::stages::run_react_loop(ctx, 2).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    let inputs = worker.requests.lock();
+    assert_eq!(inputs.len(), 2);
+    assert!(serde_json::to_string(&inputs[0])
+        .unwrap()
+        .contains("xxxxxxxxx"));
+    assert!(serde_json::to_string(&inputs[1])
+        .unwrap()
+        .contains("yyyyyyyyy"));
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0][0].content(), "keep".repeat(1_200));
+    assert!(requests[0][1].content().contains("RECOVERED"));
+    assert!(requests[0][2].content().contains("RECOVERED"));
+    assert!(requests[0].iter().any(|m| m.content() == "original task"));
 }
 
 #[tokio::test]

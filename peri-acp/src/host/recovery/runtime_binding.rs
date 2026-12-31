@@ -173,13 +173,18 @@ async fn register(
     let Some(parent_session_id) = cfg.session_manager.session_id_for_thread(parent) else {
         return Ok(false);
     };
-    let parent_open = {
-        let states = sessions.lock().await;
-        states
-            .get(&parent_session_id)
-            .is_some_and(|state| !state.closing)
-    };
-    if !parent_open {
+    // 读取策略期间，原 Attempt 可能已经结束。登记须与收尾清除令牌互斥，
+    // 避免最后一次收件检查后又为旧执行开放一个父级入口。
+    let states = sessions.lock().await;
+    if states
+        .get(&parent_session_id)
+        .is_none_or(|state| state.closing)
+        || states.get(child_session_id).is_none_or(|state| {
+            state.closing
+                || state.thread_id != *child
+                || state.cancel_token.as_ref() != Some(cancel_token)
+        })
+    {
         return Ok(false);
     }
     let Some(parent_session) = cfg.session_manager.get_session(&parent_session_id) else {

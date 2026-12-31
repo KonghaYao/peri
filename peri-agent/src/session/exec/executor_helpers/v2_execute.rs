@@ -330,6 +330,11 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         )
         .await
         {
+            // 直发指令在宿主准入之后才选中，mailbox 没有对应记录。此处早退也要
+            // 收回该指令的发送许可，避免监听器在缺少插件指引时自动重跑。
+            if let Some(id) = direct_input {
+                v2_out.context.session.queue.withdraw_send_inputs(&[id]);
+            }
             let crate::session::exec::executor::plugin_guidance::GuidanceEnqueueFailure {
                 error,
                 cleanup,

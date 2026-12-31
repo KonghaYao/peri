@@ -40,6 +40,7 @@ pub struct QueuedSubagentMessage {
 /// Revocable routing capability attached only to background Agent tasks.
 pub struct BackgroundAgentInbox {
     pub(super) thread_id: String,
+    admission: tokio::sync::Mutex<()>,
     queue: Mutex<Option<MessageQueue>>,
     cancel: CancellationToken,
 }
@@ -62,6 +63,7 @@ impl BackgroundAgentInbox {
     ) -> Arc<Self> {
         Arc::new(Self {
             thread_id,
+            admission: tokio::sync::Mutex::new(()),
             queue: Mutex::new(Some(queue)),
             cancel,
         })
@@ -72,6 +74,7 @@ impl BackgroundAgentInbox {
         task_id: &str,
         prompt: Option<&str>,
     ) -> Result<QueuedSubagentMessage, SubagentMessageError> {
+        let _admission = self.admission.lock().await;
         let queue = {
             let guard = self.queue.lock();
             let queue = guard.as_ref().ok_or(SubagentMessageError::Closed)?;
@@ -95,6 +98,9 @@ impl BackgroundAgentInbox {
             >= MAX_PENDING_MESSAGES
         {
             return Err(SubagentMessageError::Full);
+        }
+        if self.cancel.is_cancelled() || self.queue.lock().is_none() {
+            return Err(SubagentMessageError::Closed);
         }
         let reminder = TrustedSystemReminderFactory::for_producer().construct(SystemReminder {
             version: SYSTEM_REMINDER_VERSION,
@@ -124,8 +130,30 @@ impl BackgroundAgentInbox {
         })
     }
 
+    /// A parent message must either participate in the final MQ check or
+    /// observe a closed inbox. Cancelled senders can leave an owned write behind.
+    pub(crate) async fn retain_if_pending(
+        &self,
+        pending: impl std::future::Future<Output = bool>,
+    ) -> bool {
+        let _admission = self.admission.lock().await;
+        let queue = self.queue.lock().clone();
+        if let Some(queue) = queue {
+            queue.await_pending_enqueues().await;
+        }
+        if pending.await {
+            return true;
+        }
+        self.close();
+        false
+    }
+
     pub(crate) fn close(&self) {
         self.queue.lock().take();
+    }
+
+    pub(crate) async fn close_and_drain(&self) {
+        self.retain_if_pending(std::future::ready(false)).await;
     }
 }
 

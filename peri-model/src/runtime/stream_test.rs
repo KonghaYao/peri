@@ -172,7 +172,7 @@ fn config() -> RetryConfig {
         .with_jitter(false)
 }
 
-fn quota_model(anthropic: bool, transport: Arc<FakeTransport>) -> Box<dyn crate::Model> {
+fn provider_model(anthropic: bool, transport: Arc<FakeTransport>) -> Box<dyn crate::Model> {
     let runtime = ModelRuntimeConfig::default().with_retry(config());
     let endpoint = "https://example.test/v1/".parse().unwrap();
     if anthropic {
@@ -212,7 +212,7 @@ async fn sse_hard_quota_stops_before_or_after_visible_output() {
     ];
     for (anthropic, text, error_frame) in cases {
         let transport = Arc::new(FakeTransport::new(vec![sse(error_frame)]));
-        let error = quota_model(anthropic, transport.clone())
+        let error = provider_model(anthropic, transport.clone())
             .complete(request.clone(), CancellationToken::new())
             .await
             .unwrap_err();
@@ -227,7 +227,7 @@ async fn sse_hard_quota_stops_before_or_after_visible_output() {
         let transport = Arc::new(FakeTransport::new(vec![sse(&format!(
             "{text}{error_frame}"
         ))]));
-        let events = quota_model(anthropic, transport.clone())
+        let events = provider_model(anthropic, transport.clone())
             .stream(request.clone(), CancellationToken::new())
             .await
             .unwrap()
@@ -240,6 +240,52 @@ async fn sse_hard_quota_stops_before_or_after_visible_output() {
             Some(Ok(ModelStreamEvent::Interrupted { error, .. }))
                 if error.is_terminal_provider_failure()
                 && error.diagnostic().body().unwrap().contains("plan exhausted")));
+    }
+}
+
+#[tokio::test]
+async fn chat_stream_cannot_extend_a_finished_choice_or_mix_tool_call_fragments() {
+    use serde_json::json;
+
+    let stopped = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+    let truncated = json!({"choices":[{"delta":{"content":"partial"},"finish_reason":"length"}]});
+    let call = |id: &str, index: u64, arguments: &str, reason: Option<&str>| {
+        json!({"id":id,"choices":[{"index":index,"finish_reason":reason,"delta":{
+            "tool_calls":[{"index":0,"id":"call","function":{"name":"Write","arguments":arguments}}]
+        }}]})
+    };
+    let partial = call("first", 0, "{", None);
+    for (first, second) in [
+        (stopped, call("first", 0, "{}", None)),
+        (truncated, json!({"choices":[{"finish_reason":"stop"}]})),
+        (
+            call("first", 0, "{", Some("tool_calls")),
+            call("first", 0, "}", None),
+        ),
+        (partial.clone(), call("other", 0, "}", Some("tool_calls"))),
+        (partial, call("first", 1, "}", Some("tool_calls"))),
+    ] {
+        let transport = Arc::new(FakeTransport::new(vec![sse(&format!(
+            "data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"
+        ))]));
+        let events = provider_model(false, transport.clone())
+            .stream(
+                crate::ModelRequest::new(vec![crate::ModelMessage::user_text("go")]),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(transport.calls(), 1);
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Ok(ModelStreamEvent::TextDelta { .. } | ModelStreamEvent::ToolCallDelta { .. }),
+                 Ok(ModelStreamEvent::Interrupted { error, .. })] if error.is_terminal_provider_failure()
+            ),
+            "{events:?}"
+        );
     }
 }
 
@@ -260,7 +306,7 @@ async fn transient_sse_errors_still_retry_before_visible_output() {
             sse(error_frame),
             sse(&format!("{text}{stop}")),
         ]));
-        let response = quota_model(anthropic, transport.clone())
+        let response = provider_model(anthropic, transport.clone())
             .complete(
                 crate::ModelRequest::new(vec![crate::ModelMessage::user_text("go")]),
                 CancellationToken::new(),

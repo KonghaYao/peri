@@ -188,6 +188,7 @@ pub(super) enum PendingCommand {
         input_fingerprint: u64,
         admission: InputAdmission,
         boundary_attempt: Option<UserInputRunTicket>,
+        selection_epoch: u64,
         stop_epoch: u64,
     },
     Withdraw,
@@ -236,6 +237,8 @@ pub(super) struct MailboxState {
     pub(super) active: Option<ActiveRun>,
     /// 等待 MQ 提交的接纳。按请求计容量，对账按 ID 避免抢先恢复其调度策略。
     pub(super) admissions_in_flight: Vec<uuid::Uuid>,
+    /// 立即发送也要隔离尚未回执的旧 Steer，不能只清理 records 中已可见的输入。
+    pub(super) selection_epoch: u64,
     /// 已发生的 Stop 会撤销尚在等 MQ 回执的 Prompt，即使之后已有新的发送。
     pub(super) stop_epoch: u64,
     pub(super) paused: bool,
@@ -296,6 +299,7 @@ impl MailboxState {
                 input_fingerprint,
                 admission,
                 boundary_attempt: self.running_ticket().filter(|_| tool_boundary).cloned(),
+                selection_epoch: self.selection_epoch,
                 stop_epoch: self.stop_epoch,
             },
         );
@@ -316,6 +320,7 @@ impl MailboxState {
             input_fingerprint,
             admission,
             boundary_attempt,
+            selection_epoch,
             stop_epoch,
         }) = self
             .commands
@@ -338,7 +343,9 @@ impl MailboxState {
             return;
         }
         record.admission = *admission;
-        record.boundary_attempt.clone_from(boundary_attempt);
+        if *selection_epoch == self.selection_epoch {
+            record.boundary_attempt.clone_from(boundary_attempt);
+        }
         if *admission == InputAdmission::Prompt && (self.active.is_none() || self.paused) {
             self.paused = false;
             super::state::promote_next(self, false);
@@ -492,6 +499,7 @@ impl UserInputMailbox {
                 command_locks: HashMap::new(),
                 active: None,
                 admissions_in_flight: Vec::new(),
+                selection_epoch: 0,
                 stop_epoch: 0,
                 paused: false,
                 model_request_in_flight: false,

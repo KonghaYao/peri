@@ -252,6 +252,13 @@ async fn test_enter_dispatch_during_tool_batch_does_not_cancel_the_batch() {
     assert_tool_boundary_steer(0, false, SteerMode::Enter).await;
 }
 
+#[tokio::test]
+async fn older_draft_selected_during_last_act_is_not_delivered_without_a_reason() {
+    for direct in [false, true] {
+        assert_tool_boundary_steer(0, false, SteerMode::AtLimit { direct }).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SteerMode {
     /// 普通入队后显式发送。
@@ -260,6 +267,8 @@ enum SteerMode {
     Boundary,
     /// Enter：按 toolBoundary 入队并立即发送。
     Enter,
+    /// 已有的待发输入在最后一次工具调用期间才获准发送。
+    AtLimit { direct: bool },
 }
 
 async fn assert_tool_boundary_steer(
@@ -416,6 +425,63 @@ async fn assert_tool_boundary_steer(
         BaseMessage::human("初始任务"),
     ));
 
+    if let SteerMode::AtLimit { direct } = mode {
+        use crate::session::user_input_mailbox::UserInputAttemptOutcome;
+
+        let id = crate::messages::MessageId::default();
+        let input_id = id.as_uuid().to_string();
+        let draft = EnqueueUserInputRequest {
+            session_id: "session".into(),
+            generation: mailbox.generation().into(),
+            command_id: "enqueue-old-draft".into(),
+            input_id: input_id.clone(),
+            content: MessageContent::text("late selection"),
+            original_draft: "late selection".into(),
+            plugin_selections: Vec::new(),
+        };
+        let receipt = mailbox.enqueue(&draft).await.unwrap();
+        assert_eq!(receipt.results[0].state, UserInputState::Queued);
+        let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("last tool started");
+        let send = DispatchUserInputsRequest {
+            session_id: draft.session_id,
+            generation: draft.generation,
+            command_id: "select-during-last-act".into(),
+            input_ids: vec![input_id.clone()],
+        };
+        if direct {
+            mailbox.dispatch_non_interrupting(&send).await.unwrap();
+        } else {
+            mailbox.dispatch(&send).await.unwrap();
+        }
+        release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            LoopResult::Error(crate::error::AgentError::MaxIterationsExceeded(1))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(session.transcript().read().get(id).is_none());
+        assert_eq!(session.queue().activation_ids().await.unwrap(), [id]);
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Failed)
+            .await;
+        assert!(mailbox.pending_delivery_notifications().is_empty());
+        let pending = mailbox.snapshot().await.items;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].input_id, input_id);
+        assert_eq!(mailbox.reserve_run().is_some(), direct);
+        if !direct {
+            assert_eq!(pending[0].state, UserInputState::Queued);
+            assert!(session.queue().activation_ids().await.unwrap().is_empty());
+        }
+        return;
+    }
     let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 2));
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
         .await

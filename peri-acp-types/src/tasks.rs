@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::event::BackgroundTaskResult;
 use crate::session::MessageSource;
 
+/// Last check before a live child releases the parent's route to its inbox.
+pub type PendingAgentWork<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
 /// Runtime evidence owned by a task producer, never reconstructed from a task ID.
 /// Implementations live with the task registry; adapters only retain the ticket.
 pub trait TaskRegistrationReceipt: Send + Sync {
@@ -21,6 +24,9 @@ pub trait TaskRegistrationReceipt: Send + Sync {
     fn is_settled(&self) -> bool;
     fn source_identity(&self) -> Option<&str>;
     fn initiator_session_id(&self) -> Option<String>;
+    fn retain_agent_inbox<'a>(&'a self, pending: PendingAgentWork<'a>) -> PendingAgentWork<'a> {
+        pending
+    }
 }
 
 /// One registration's completion capability and retained acceptance evidence.
@@ -53,6 +59,11 @@ impl TaskRegistrationTicket {
     }
     pub fn same_registration(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+    /// Serialize the final check with sends to this registration, even when a
+    /// later execution reuses its child ID.
+    pub async fn retain_agent_inbox(&self, pending: impl Future<Output = bool> + Send) -> bool {
+        self.0.retain_agent_inbox(Box::pin(pending)).await
     }
 }
 
