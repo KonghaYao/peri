@@ -1,4 +1,5 @@
 include!("user_input_mailbox_enqueue_retry_test.rs");
+include!("user_input_mailbox_withdraw_retry_test.rs");
 
 /// 并发 enqueue 都通过前置指纹检查时，即使旧后端误报 Existing，
 /// 选择不同也必须拒绝，不能返回先到者的成功回执。

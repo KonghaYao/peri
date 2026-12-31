@@ -105,27 +105,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         .get(&prompt_session_id)
         .and_then(|state| state.environment.clone());
     let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
-    // 恢复准备失败且分类为不可执行时，服务端拒绝本会话的全部执行入口：
-    // 用户 prompt、scheduled、continuation都在这里截住。
-    if let Some(block) = cfg
-        .session_manager
-        .get_session(&prompt_session_id)
-        .and_then(|session| session.recovery_execution_block())
-    {
-        return Err(AcpError::new(
-            -32017,
-            format!(
-                "Session execution is blocked by a failed recovery: {}: {}",
-                block.kind, block.detail
-            ),
-        )
-        .with_data(serde_json::json!({
-            "reason": "recovery_execution_blocked",
-            "kind": block.kind.as_str(),
-            "threadId": block.thread_id,
-            "detail": block.detail,
-        })));
-    }
+    super::recovery::wiring::ensure_execution_allowed(cfg, &prompt_session_id)?;
     {
         let sessions = sessions.lock().await;
         let state = sessions

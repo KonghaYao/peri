@@ -171,6 +171,7 @@ pub(super) async fn spawn_background_subagent(
     // 需要同一句柄，先克隆一份留在本函数。
     let work_state_resources = session_resources.clone();
     let reminder_cancel = cancel_token.clone();
+    let (close_handoff, close_handoff_rx) = oneshot::channel();
     let execution = async move {
         let mut unstarted_registration = unstarted_registration;
         let mut cleanup_guard = cleanup_guard;
@@ -403,6 +404,18 @@ pub(super) async fn spawn_background_subagent(
                     }
                     return;
                 }
+                if let Err(error) =
+                    super::close::wait_for_child_retries(&owner, &task_manager_spawn, close_handoff)
+                        .await
+                {
+                    tracing::error!(thread_id = %child_thread_id_for_task, %error, "child terminal retries incomplete; delegation terminal withheld");
+                    cleanup_guard.deregister = None;
+                    cleanup_guard.disarm_stop();
+                    if let Some(permit) = permit.take() {
+                        permit.finish(Err(error));
+                    }
+                    return;
+                }
             }
             if let Some(permit) = permit.take() {
                 permit.finish(Ok(()));
@@ -625,7 +638,18 @@ pub(super) async fn spawn_background_subagent(
                 );
             }
         }
-        // 未确认的原子提交先交给原任务的补投器，不能把诊断作为第二份结果入队。
+        // 先登记回执再交给补投器，避免补投成功早于原执行收尾而丢失确认。
+        let pending_terminal = if !terminal_persisted && terminal_route.is_some() {
+            let receipt = on_bg_complete
+                .as_mut()
+                .map(super::resource_owner::TerminalRetry::track);
+            if let (Some(_), Some(permit)) = (&receipt, &permit) {
+                permit.mark_terminal_retry();
+            }
+            receipt
+        } else {
+            None
+        };
         settle_background_terminal(&task_manager_spawn, &registration, result, on_bg_complete)
             .await;
         let owner = session
@@ -636,7 +660,7 @@ pub(super) async fn spawn_background_subagent(
             Some(owner) => owner.has_unsettled_obligations().await,
             None => false,
         };
-        let permit_result = if !terminal_persisted {
+        let permit_result = if !terminal_persisted && pending_terminal.is_none() {
             Err("terminal_status_persist_failed".to_string())
         } else if let Some(error) = drain_failure.as_ref() {
             Err(format!("child event drain failed: {error}"))
@@ -661,12 +685,19 @@ pub(super) async fn spawn_background_subagent(
             );
         }
         if let Some(permit) = permit {
-            permit.finish(permit_result);
+            match (pending_terminal, permit_result) {
+                (Some(receipt), Ok(())) => {
+                    // 迟到的注销不能覆盖补投成功后立即 resume 的新运行。
+                    drop(cleanup_guard);
+                    receipt.lock().finish_after_delivery(permit);
+                }
+                (_, result) => permit.finish(result),
+            }
         }
         // deregister 由 cleanup_guard drop 统一执行（正常/abort/panic 三路）
     };
-    let join_handle = match peri_acp_types::tasks::TaskManager::spawn_owned(
-        task_manager.as_ref(),
+    let join_handle = match super::close::spawn_with_close_handoff(
+        &task_manager,
         Box::pin(async move {
             let started_at = peri_time::monotonic_now();
             if let Err(payload) = AssertUnwindSafe(execution).catch_unwind().await {
@@ -716,6 +747,7 @@ pub(super) async fn spawn_background_subagent(
             }
             // panic 已在边界内收敛；正常返回让 spawn_owned 确认执行已停止。
         }),
+        close_handoff_rx,
     ) {
         Ok(handle) => handle,
         Err(error) => {
@@ -821,6 +853,12 @@ async fn persist_background_terminal(
     if let Some(route) = terminal_route {
         let child = thread_id.to_owned();
         let message = super::terminal_settlement::settlement_message(result);
+        if let Some(notify) = delivery.take() {
+            *delivery = Some(super::terminal_settlement::atomic_result_notification(
+                notify,
+                result.success,
+            ));
+        }
         if let Err(error) = route.settle_message(&child, status, &message).await {
             tracing::error!(%thread_id, %error, "subagent terminal status write failed");
             *delivery = route.pending_delivery(child, status, message, &error, delivery.take());

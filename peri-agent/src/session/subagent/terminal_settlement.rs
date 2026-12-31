@@ -128,6 +128,19 @@ fn retryable(error: &SessionResourceError) -> bool {
     )
 }
 
+/// 任务目录对取消清理会把 success 改为 false。原子提交已冻结结果，
+/// 同一投递 ID 的通知必须重用该结论，取消投影仍由任务目录维护。
+pub(super) fn atomic_result_notification(notify: OnBgCompleteFn, success: bool) -> OnBgCompleteFn {
+    Arc::new(move |result, kind| {
+        if result.success == success {
+            return notify(result, kind);
+        }
+        let mut original = result.clone();
+        original.success = success;
+        notify(&original, kind)
+    })
+}
+
 /// 结果消息与常规投递共用同一条规范投影（稳定身份 = 重放幂等的依据）。
 pub(super) fn settlement_message(
     result: &BackgroundTaskResult,

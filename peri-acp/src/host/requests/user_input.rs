@@ -55,6 +55,12 @@ pub(super) async fn handle_prepared_user_input(
     transport: &Arc<dyn AcpTransport>,
 ) -> Result<Value, AcpError> {
     let session_id = negotiated_session_id(params, cfg)?;
+    // 已有回执仍交给邮箱按指纹回放，避免把已接纳的输入误报为新拒绝。
+    if super::super::user_input::starts_execution(method)
+        && !super::session_io::has_command_receipt(cfg, method, session_id, params)
+    {
+        super::super::recovery::wiring::ensure_execution_allowed(cfg, session_id)?;
+    }
     let mailbox = super::super::user_input::ensure_mailbox(session_id, cfg, transport).await?;
     let receipt = match method {
         "session/input/enqueue" => {

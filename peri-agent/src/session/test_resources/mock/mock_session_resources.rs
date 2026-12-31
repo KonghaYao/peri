@@ -373,6 +373,32 @@ impl MockSessionResources {
         Ok(())
     }
 
+    /// 关闭结算由上层写入整理后的提醒，MQ 只需删除水位仍一致的原行。
+    pub(super) fn retained_selection(
+        rows: &[peri_acp_types::session::MqEntry],
+    ) -> peri_acp_types::session::MqReceiveSelection {
+        use peri_acp_types::session::{
+            ExecutionBinding, MqReceiveDisposition, MqReceiveItem, MqReceivePurpose,
+            MqReceiveSelection,
+        };
+
+        MqReceiveSelection {
+            items: rows
+                .iter()
+                .cloned()
+                .map(|entry| MqReceiveItem {
+                    entry,
+                    disposition: MqReceiveDisposition::Suppress,
+                })
+                .collect(),
+            purpose: MqReceivePurpose::NonModelSettlement,
+            execution: ExecutionBinding {
+                turn_id: Default::default(),
+                attempt_id: Default::default(),
+            },
+        }
+    }
+
     /// 写侧数据区入口（写入即登记：替身不区分「先建 thread 再写」与直接写）。
     pub(super) fn with_region<R>(&self, id: &ThreadId, work: impl FnOnce(&mut Region) -> R) -> R {
         let mut regions = self

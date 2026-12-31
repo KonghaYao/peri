@@ -22,6 +22,10 @@
 
 ## 协议与不确定结果
 
+取回命令在等待存储确认前保存原稿、附件和插件选择。同一输入的取回按顺序处理。删除前等待 MQ 已接纳的写入完成，避免旧写入在取回之后又把原稿放回队列。若回执丢失，原命令重试时会重新核对 MQ 和历史。两处均无记录、且同一会话代次内没有其他命令先取得撤回回执时，即使快照已清理待发项，也能找回原稿。首次查询就不存在、已经交付或被另一命令取回的输入不会重复恢复。[取回重试测试](../../peri-agent/src/session/user_input_mailbox_withdraw_retry_test.rs)
+
+[恢复受阻的会话](17-session-durability.md)仍可查看队列、取回草稿和核对已有命令回执。新的入队、发送选择和标准 stdio `session/prompt` 在写入 MQ 或发布选择前返回 `-32017` 与 `data.reason = "recovery_execution_blocked"`。宿主在实际调度执行时再次核对恢复状态。
+
 邮箱在提交存储操作前绑定 command ID 和请求内容。相同命令的并发请求先核对首份回执。即使调用方取消等待或回执丢失，重试也不能改用其他输入。入队命令保留首次接纳时的输入类型和所属执行。同一代次的快照先读到未确认写入时，原命令确认前不把这条输入交给其他任务。运行中提交的 Steer 在执行结束后重试仍留在待发区，Stop 之前的 Prompt 即使迟到也不会自行启动。发送命令在查询 MQ 前固定选择序号，重试只核对该序号下仍有效的选择。入队或取回的写入结果无法确认、发送选择的存储查询失败时，队列 RPC 返回 `-32603` 和 `rejected = false`。客户端保留原命令和输入 ID 对账。身份冲突等确认未受理的错误仍返回 `-32602` 和 `rejected = true`。[错误映射](../../peri-acp/src/host/requests/user_input.rs) · [并发与存储测试](../../peri-agent/src/session/user_input_mailbox_store_test.rs)
 
 ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。会话关闭时 enqueue、dispatch、takeback 以 `-32010` 和 `data.reason = "session_input_closing"` 明确拒绝，客户端按确定未受理处理：复述原因、恢复原稿一次并停止自动重试；`session/input/snapshot` 仍可读取。未携带该标记的 `-32010`（如重载、过载）仍按未知回执保留与对账。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)

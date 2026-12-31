@@ -129,6 +129,33 @@ pub(crate) fn apply_recovery_execution_block(
     }
 }
 
+/// 在输入取得发送资格前拒绝不可执行的会话。异步调度仍须复查，以覆盖两次请求之间的恢复。
+pub(in crate::host) fn ensure_execution_allowed(
+    cfg: &AcpServerConfig,
+    session_id: &str,
+) -> Result<(), AcpError> {
+    let Some(block) = cfg
+        .session_manager
+        .get_session(session_id)
+        .and_then(|session| session.recovery_execution_block())
+    else {
+        return Ok(());
+    };
+    Err(AcpError::new(
+        -32017,
+        format!(
+            "Session execution is blocked by a failed recovery: {}: {}",
+            block.kind, block.detail
+        ),
+    )
+    .with_data(serde_json::json!({
+        "reason": "recovery_execution_blocked",
+        "kind": block.kind.as_str(),
+        "threadId": block.thread_id,
+        "detail": block.detail,
+    })))
+}
+
 /// 恢复成功后补齐每个已装配 thread 的 TaskManager 绑定与在线 endpoint。
 ///
 /// 放在响应发出之前：响应之后的 launch 启动 child 时，MCP 工具与审批必须已经可达。

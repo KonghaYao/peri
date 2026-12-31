@@ -394,6 +394,18 @@ impl peri_acp_types::goal::GoalController for GoalState {
         self.mark_recovery_acknowledged();
     }
 
+    fn stop_active_recovery(&self) {
+        let mut guard = self.inner.write();
+        // 不撤销用户或工具为下一次 Blocked 检查显式选择的提醒。
+        if guard
+            .goal
+            .as_ref()
+            .is_some_and(|goal| goal.status == GoalStatus::Active)
+        {
+            guard.recovery.cancel();
+        }
+    }
+
     async fn recover_after_error(&self, reason: &str) {
         self.arm_error_recovery(reason);
     }

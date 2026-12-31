@@ -38,6 +38,40 @@ pub(crate) fn checked_stop_reason(reason: crate::StopReason) -> ModelResult<crat
     }
 }
 
+fn hard_quota(error: &serde_json::Value) -> bool {
+    matches!(
+        error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| error.get("type").and_then(serde_json::Value::as_str)),
+        Some(
+            "subscription_sharing_usage_limit_exceeded"
+                | "usage_limit_exceeded"
+                | "usage_limit_reached"
+                | "insufficient_quota"
+                | "billing_hard_limit_reached"
+        )
+    )
+}
+
+/// HTTP 200 也能通过 SSE 返回配额终态。仅识别明确的结构化错误，
+/// 普通限流、临时不可用和模型生成的同名正文不能改变重试策略。
+pub(crate) fn provider_stream_error(
+    value: &serde_json::Value,
+    event: Option<&str>,
+) -> Option<ModelError> {
+    let error = value
+        .get("error")
+        .filter(|error| !error.is_null())
+        .or_else(|| (event == Some("error") || value["type"] == "error").then_some(value))?;
+    let kind = if hard_quota(error) {
+        crate::ProtocolErrorKind::ProviderTerminal
+    } else {
+        crate::ProtocolErrorKind::Provider
+    };
+    Some(ModelError::protocol(kind).with_message(error.to_string()))
+}
+
 /// 将 crate-private HTTP seam、SSE parser、provider decoder 与通用 retry 串为一条可取消的流。
 ///
 /// request factory 与 decoder 由后续 provider adapter 提供；本函数不认识 provider-native payload。
@@ -343,28 +377,10 @@ async fn read_http_error(
         return ModelError::cancelled();
     }
     let body = String::from_utf8_lossy(&bytes);
-    let hard_quota = matches!(response.status, 402 | 403 | 429)
+    let quota_exhausted = matches!(response.status, 402 | 403 | 429)
         && serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("error")
-                    .unwrap_or(&value)
-                    .get("code")?
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .is_some_and(|code| {
-                matches!(
-                    code.as_str(),
-                    "subscription_sharing_usage_limit_exceeded"
-                        | "usage_limit_exceeded"
-                        | "usage_limit_reached"
-                        | "insufficient_quota"
-                        | "billing_hard_limit_reached"
-                )
-            });
-    if hard_quota {
+            .is_ok_and(|value| hard_quota(value.get("error").unwrap_or(&value)));
+    if quota_exhausted {
         ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal)
             .with_message("Provider quota or plan allowance is exhausted")
             .with_body(body)

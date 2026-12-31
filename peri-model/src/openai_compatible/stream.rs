@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::runtime::stream::{checked_stop_reason, SseDecoderFactory};
+use crate::runtime::stream::{checked_stop_reason, provider_stream_error, SseDecoderFactory};
 use crate::transport::SseEvent;
 use crate::ContentBlock;
 use crate::JsonObject;
@@ -96,8 +96,8 @@ fn decode_event_inner(
     }
     let value: Value = serde_json::from_str(&event.data)
         .map_err(|error| response::provider_protocol_error().with_error(&error))?;
-    if value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(response::provider_protocol_error().with_message(value["error"].to_string()));
+    if let Some(error) = provider_stream_error(&value, event.event.as_deref()) {
+        return Err(error);
     }
     let mut state = state
         .lock()

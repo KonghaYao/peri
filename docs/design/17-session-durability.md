@@ -63,6 +63,10 @@
 
 提交应答丢失时，在本次写入屏障内以原身份复核，无法确认时保留未决状态。短暂故障重试后仍未确认且父任务已登记时，由会话的投递队列保留原结果，按同一身份重试原子提交。身份冲突时不另写 MQ。未持久化的补投内容只在当前进程有效。[结果投递](../../peri-agent/src/session/subagent/terminal_settlement.rs)
 
+后台 child 的补投与原执行收尾都确认后，才能释放该次执行的许可，允许同进程恢复和资源回收。补投成功不能解除历史写入、事件排空或交接失败造成的阻断。父任务在结果提交后被取消时，任务列表显示取消，原通知仍按已提交的正文核验。[补投与恢复](../../peri-agent/src/session/subagent/parked_inbox_test.rs) · [取消与结果核验](../../peri-agent/src/session/subagent/background_terminal_test.rs)
+
+取消 lead 时，如直属 worker 正在补投终态，原任务作用域继续负责收尾，最多等待 120 秒。补投结束后重新核验资源关闭，保留 worker 的原结果，再向上回报取消。超时、宿主关闭或清理失败时保留未结清状态。[取消收尾](../../peri-agent/src/session/subagent/subagent_close_state.rs)
+
 冷恢复的 child 成功结束且持久化一致时，结果通知在 `result` 中携带本轮最后一条非空 AI 正文。执行前记下有效历史中已有的 AI 消息 ID（含冻结的继承区），执行后在已提交的有效历史中倒序查找新增 ID，只拼接文本块并去除首尾空白。这样即使 Compact 移除了前缀，也不会把保留下来的旧回复当成本轮结果。收件人仍取已核验的 `completion_target`。
 
 取消、失败、达到上限或无新正文时，保留终止事实和子线程引用。完整结果超过提醒正文、持久化 JSON 或模型编码的限制时，通知标记 `result_omitted: too_large`，供父级按原线程回查。错误诊断超限时保留错误码并省略诊断正文。重复恢复可触发多次模型请求，验收比较的是同一份持久结果和父级对它的使用。[通知边界测试](../../peri-acp/src/host/recovery_result_test.rs) · [父子进程中断测试](../../peri-tui/tests/session_recovery_process/family.rs)
