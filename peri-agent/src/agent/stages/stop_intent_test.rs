@@ -65,6 +65,51 @@ fn new_session() -> Arc<Session> {
     )
 }
 
+#[tokio::test]
+async fn successful_submission_stop_beyond_a_full_page_prevents_another_reason() {
+    use crate::agent::stages::react_loop::{run_until_yield, LoopState};
+
+    for stale in [false, true] {
+        let session = new_session();
+        let turn = session.start_attempt();
+        let binding = if stale {
+            new_session().start_attempt().execution_binding()
+        } else {
+            turn.execution_binding()
+        };
+        for i in 0..64 {
+            session.queue().push_sync(QueuedMessage::info(
+                MessageSource::McpNotification,
+                BaseMessage::human(format!("notification {i}")),
+            ));
+        }
+        session.queue().push_sync(stop_message(binding));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ctx = context_with_turn(&session, turn, calls.clone());
+        ctx.async_ctx
+            .unprocessed_tool_calls
+            .lock()
+            .push("submit".into());
+        let mut state = LoopState {
+            has_tool_calls: true,
+            input_prepared: true,
+            ..Default::default()
+        };
+        let result = run_until_yield(ctx, 2, false, &mut state).await;
+        if stale {
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(result, LoopResult::Completed));
+        } else {
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            assert!(matches!(
+                result,
+                LoopResult::HookStopped { unprocessed_tool_calls } if unprocessed_tool_calls == ["submit"]
+            ));
+        }
+        assert_eq!(session.queue().len_sync(), 0);
+    }
+}
+
 /// 同一执行的 Stop 仍生效：不发起模型请求，返回 HookStopped。
 #[tokio::test]
 async fn stop_intent_for_current_execution_returns_hook_stopped() {

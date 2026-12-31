@@ -553,7 +553,17 @@ async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
     );
     filtered_tool.stop_reason = filtered.stop_reason.clone();
     let empty_tools = Reasoning::with_tools("", Vec::new());
-    for response in [filtered, filtered_tool, empty_tools] {
+    let mut hidden = Reasoning::with_answer("thinking", "");
+    hidden.source_message = Some(BaseMessage::ai(crate::messages::MessageContent::blocks(
+        vec![crate::messages::ContentBlock::reasoning("thinking")],
+    )));
+    for response in [
+        filtered,
+        filtered_tool,
+        empty_tools,
+        hidden,
+        Reasoning::with_answer("", "   \n"),
+    ] {
         let (ctx, model, completions) = make_context(vec![response], None);
         let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
         assert!(
@@ -570,6 +580,26 @@ async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
         assert_eq!(messages.len(), 1);
         assert!(history.compact_protected_ids().contains(&messages[0].id()));
     }
+}
+
+#[tokio::test]
+async fn media_only_answer_is_not_an_empty_end_turn() {
+    let mut response = Reasoning::with_answer("", "");
+    response.source_message = Some(BaseMessage::ai(crate::messages::MessageContent::blocks(
+        vec![crate::messages::ContentBlock::image_url(
+            "https://example.invalid/result.png",
+        )],
+    )));
+    let (ctx, _, completions) = make_context(vec![response], None);
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert!(ctx
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .is_empty());
 }
 
 #[tokio::test]

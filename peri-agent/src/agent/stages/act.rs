@@ -160,14 +160,7 @@ pub async fn run_act(input: ActInput) -> AgentResult<ActOutput> {
             // from a provider message or reuse it after an interrupted stream.
             input
                 .receipt
-                .filter(|_| {
-                    complete
-                        && input
-                            .reasoning
-                            .final_answer
-                            .as_deref()
-                            .is_some_and(|s| !s.trim().is_empty())
-                })
+                .filter(|_| complete && input.reasoning.has_visible_answer())
                 .unwrap_or_default()
                 .bind(&mut ai_msg);
             // Use the same ACK-before-publication transaction as a tool exchange.

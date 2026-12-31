@@ -109,6 +109,11 @@ pub fn register_global_handlers(hooks: &mut Hooks, mut exit: Handler<'static, ()
                     CtrlCAction::Cancel => {
                         *QUIT_PENDING_SINCE.state().write() = None;
                         if let Some(tx) = CANCEL_TX.get() {
+                            let session_id = super::atoms::ACTIVE_SESSION_ID.state().read().clone();
+                            super::steer_state::STEERS
+                                .state()
+                                .write()
+                                .stop_pending_auto_dispatch(&session_id);
                             let _ = tx.send(());
                             show_cancel_notification(now);
                         }

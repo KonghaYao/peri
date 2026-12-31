@@ -113,11 +113,11 @@ pub(crate) fn spawn_steer_consumer(
                     result = execute(&client, &mut command, &cwd) => result,
                 };
                 next = match result {
-                    Ok(AdmitOutcome::Submitted) => {
-                        // 主提交（Enter/点击发送）立即跟进发送选择，不等下一次
-                        // 工具边界；服务端按 loop 阶段决定打断模型还是只放行 MQ。
+                    // 外部执行可能在提交和收到回执之间启动，不能中断它。
+                    Ok(AdmitOutcome::Submitted) if !atoms::ACP_STATE.state().read().is_loading => {
                         STEERS.state().write().begin_auto_dispatch(&command)
                     }
+                    Ok(AdmitOutcome::Submitted) => None,
                     Ok(AdmitOutcome::AlreadySettled) => {
                         // 命令已被致命失败或会话边界结算：不重发、不提示成功，
                         // 完整输入仍保留在 recovered/unsettled 中。

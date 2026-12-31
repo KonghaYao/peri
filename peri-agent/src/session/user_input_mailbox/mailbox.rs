@@ -62,6 +62,25 @@ pub enum UserInputQueueError {
     IdentityConflict,
     #[error("Thread MQ storage failed: {0}")]
     Store(String),
+    #[error("Thread MQ mutation could not be confirmed: {0}")]
+    Unconfirmed(String),
+}
+
+impl UserInputQueueError {
+    pub(super) fn mutation(error: anyhow::Error) -> Self {
+        use peri_acp_types::session_resources::{MutationOutcome, SessionResourceError};
+
+        // 调用方只有在确定未写入时才能按拒绝恢复原稿。任务中断也可能丢失提交回执。
+        if error.is::<peri_acp_types::session::QueueClosed>()
+            || error
+                .downcast_ref::<SessionResourceError>()
+                .is_some_and(|cause| cause.effect() == MutationOutcome::NotApplied)
+        {
+            Self::Store(error.to_string())
+        } else {
+            Self::Unconfirmed(error.to_string())
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +88,14 @@ pub(super) enum InterruptReason {
     None,
     Steer,
     Stop,
+    /// 旧执行已 Stop，随后又接受了新的发送选择。
+    ResumedAfterStop,
+}
+
+impl InterruptReason {
+    pub(super) fn was_stopped(self) -> bool {
+        matches!(self, Self::Stop | Self::ResumedAfterStop)
+    }
 }
 
 pub(super) struct ActiveRun {
@@ -86,16 +113,25 @@ pub(super) enum InputAdmission {
     Steer,
     /// 仅有待发事实，须等用户重新选择。
     Draft,
+    /// 对账先见到本代次的在途入队。原命令确认前不能随独立任务执行。
+    Unconfirmed,
     /// 已收回发送许可。只有原 Prompt 可以在用户显式“继续”时恢复。
     Revoked {
         resume_prompt: bool,
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputDispatch {
+    Automatic,
+    Explicit,
+    DirectPrompt,
+}
+
 /// 运行期调度记录；正文与原稿是投影缓存，对账仍以 MQ 查询结果为准。
 pub(super) struct InputRecord {
-    /// 直接 ACP prompt 也会进入同一队列，来源只在本次派发有效。
-    pub(super) direct_prompt: bool,
+    /// 本次选择可能与最初的准入不同，例如手动重发被 Stop 的 Prompt。
+    pub(super) dispatch: InputDispatch,
     pub(super) admission: InputAdmission,
     /// Eligibility is bound at admission. A racing enqueue cannot jump attempts.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
@@ -147,7 +183,19 @@ impl InputRecord {
     }
 }
 
+pub(super) enum PendingCommand {
+    Enqueue {
+        input_fingerprint: u64,
+        admission: InputAdmission,
+        boundary_attempt: Option<UserInputRunTicket>,
+        stop_epoch: u64,
+    },
+    Withdraw,
+    Dispatch(u64),
+}
+
 pub(super) struct CommandReceipt {
+    pub(super) pending: Option<PendingCommand>,
     pub(super) fingerprint: u64,
     pub(super) results: Vec<UserInputItemResult>,
     pub(super) taken_back: Option<UserInput>,
@@ -171,9 +219,12 @@ pub(super) struct MailboxState {
     pub(super) terminal_display: Vec<TerminalDisplay>,
     pub(super) ready: Vec<String>,
     pub(super) commands: HashMap<String, CommandReceipt>,
+    command_locks: HashMap<String, std::sync::Weak<futures::lock::Mutex<()>>>,
     pub(super) active: Option<ActiveRun>,
     /// 等待 MQ 提交的接纳。按请求计容量，对账按 ID 避免抢先恢复其调度策略。
     pub(super) admissions_in_flight: Vec<uuid::Uuid>,
+    /// 已发生的 Stop 会撤销尚在等 MQ 回执的 Prompt，即使之后已有新的发送。
+    pub(super) stop_epoch: u64,
     pub(super) paused: bool,
     /// 实际 LLM 调用/流式窗口；只有此窗口内的立即发送才中断当前执行。
     ///
@@ -206,6 +257,99 @@ pub(super) struct SnapshotSeed {
 }
 
 impl MailboxState {
+    /// 入队重试可能跨过执行边界或 Stop。发送资格只取首次接纳时的事实。
+    pub(super) fn begin_enqueue(
+        &mut self,
+        command: &str,
+        fingerprint: u64,
+        input_fingerprint: u64,
+        tool_boundary: bool,
+        pending: usize,
+    ) {
+        if self.commands.contains_key(command) {
+            return;
+        }
+        let admission = if tool_boundary && self.active.is_some() {
+            InputAdmission::Steer
+        } else if tool_boundary && pending != 0 {
+            InputAdmission::Draft
+        } else {
+            InputAdmission::Prompt
+        };
+        self.begin_command(
+            command,
+            fingerprint,
+            PendingCommand::Enqueue {
+                input_fingerprint,
+                admission,
+                boundary_attempt: self.running_ticket().filter(|_| tool_boundary).cloned(),
+                stop_epoch: self.stop_epoch,
+            },
+        );
+    }
+
+    pub(super) fn unconfirmed_input(&self, fingerprint: u64) -> bool {
+        self.commands.values().any(|receipt| {
+            matches!(receipt.pending.as_ref(), Some(PendingCommand::Enqueue {
+                input_fingerprint, ..
+            }) if *input_fingerprint == fingerprint)
+        })
+    }
+
+    /// 正常写入和快照先到时的重试共用同一确认路径。只处理原命令的未确认行，
+    /// 不修改其他命令已选中、已撤销或冷恢复的输入。
+    pub(super) fn confirm_enqueue(&mut self, command: &str, index: usize) {
+        let Some(PendingCommand::Enqueue {
+            input_fingerprint,
+            admission,
+            boundary_attempt,
+            stop_epoch,
+        }) = self
+            .commands
+            .get(command)
+            .and_then(|cmd| cmd.pending.as_ref())
+        else {
+            return;
+        };
+        let record = &mut self.records[index];
+        if record.admission != InputAdmission::Unconfirmed
+            || record.state != UserInputState::Queued
+            || record.fingerprint != *input_fingerprint
+        {
+            return;
+        }
+        if *stop_epoch != self.stop_epoch && *admission == InputAdmission::Prompt {
+            record.admission = InputAdmission::Revoked {
+                resume_prompt: true,
+            };
+            return;
+        }
+        record.admission = *admission;
+        record.boundary_attempt.clone_from(boundary_attempt);
+        if *admission == InputAdmission::Prompt && (self.active.is_none() || self.paused) {
+            self.paused = false;
+            super::state::promote_next(self, false);
+        }
+    }
+
+    /// MQ 写入可在调用方取消后完成。发起前固定命令身份，迟到重试只能使用原请求。
+    pub(super) fn begin_command(
+        &mut self,
+        command: &str,
+        fingerprint: u64,
+        pending: PendingCommand,
+    ) {
+        self.commands.insert(
+            command.to_owned(),
+            CommandReceipt {
+                pending: Some(pending),
+                fingerprint,
+                results: Vec::new(),
+                taken_back: None,
+            },
+        );
+    }
+
     pub(super) fn interrupt_for_steer(&mut self, force: bool) {
         if self.paused {
             return;
@@ -219,7 +363,7 @@ impl MailboxState {
                 }
             } else if active.reason == InterruptReason::Stop {
                 // Stop 后重新发送是明确继续，不重复取消已结束的请求。
-                active.reason = InterruptReason::Steer;
+                active.reason = InterruptReason::ResumedAfterStop;
             }
         }
     }
@@ -270,8 +414,10 @@ impl UserInputMailbox {
                 terminal_display: Vec::new(),
                 ready: Vec::new(),
                 commands: HashMap::new(),
+                command_locks: HashMap::new(),
                 active: None,
                 admissions_in_flight: Vec::new(),
+                stop_epoch: 0,
                 paused: false,
                 model_request_in_flight: false,
                 valid: true,
@@ -288,13 +434,35 @@ impl UserInputMailbox {
         &self.generation
     }
 
+    /// 仅相同命令 ID 的并发请求等待彼此，保证先核对首份回执，再决定是否重试。
+    /// Stop 和不同命令都不等待持久化。同一命令的最后一个等待者退出后释放锁。
+    pub(super) async fn lock_command(&self, command: &str) -> futures::lock::OwnedMutexGuard<()> {
+        let lock = {
+            let mut state = self.state.lock();
+            state
+                .command_locks
+                .retain(|_, lock| lock.strong_count() != 0);
+            let entry = state.command_locks.entry(command.to_owned()).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(futures::lock::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
     /// 该命令是否已有可回放的受理回执。
     ///
     /// 关闭闸门据此让已受理请求的重试继续命中既有回执，
     /// 避免把可能已入队的输入改判为确定拒绝。
     #[must_use]
     pub fn has_command_receipt(&self, command_id: &str) -> bool {
-        self.state.lock().commands.contains_key(command_id)
+        self.state
+            .lock()
+            .commands
+            .get(command_id)
+            .is_some_and(|receipt| receipt.pending.is_none())
     }
 
     pub(crate) fn has_handed_off_inputs(&self) -> bool {
@@ -397,7 +565,7 @@ impl Drop for ModelRequestGuard {
         if !selected.is_empty()
             && state.records.iter().any(|record| {
                 record.live_dispatch()
-                    && !record.direct_prompt
+                    && record.dispatch != InputDispatch::DirectPrompt
                     && !record.handed_off
                     && super::state::matches_id(record, &selected)
             })

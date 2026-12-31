@@ -58,6 +58,21 @@ pub(super) async fn reserve(
     Ok(outcome.entry)
 }
 
+fn notice(entry: &MqEntry) -> Option<&SystemReminder> {
+    if entry.source != MessageSource::SystemInjected {
+        return None;
+    }
+    let PersistedPayload::SystemReminder { reminder, .. } = &entry.payload else {
+        return None;
+    };
+    let notice = reminder.as_reminder();
+    (notice.kind == KIND && notice.source.0 == SOURCE).then_some(notice)
+}
+
+pub(in crate::agent::stages) fn is_guard(entry: &MqEntry) -> bool {
+    notice(entry).is_some()
+}
+
 /// A lost cleanup ACK is harmless. Suppress the notice only if the original
 /// atomic batch is durable. Otherwise commit the warning and end this attempt.
 pub(in crate::agent::stages) async fn reconcile(
@@ -66,16 +81,9 @@ pub(in crate::agent::stages) async fn reconcile(
 ) -> Result<Option<String>> {
     let mut unknown = Vec::new();
     for item in items {
-        if item.entry.source != MessageSource::SystemInjected {
-            continue;
-        }
-        let PersistedPayload::SystemReminder { reminder, .. } = &item.entry.payload else {
+        let Some(notice) = notice(&item.entry) else {
             continue;
         };
-        let notice = reminder.as_reminder();
-        if notice.kind != KIND || notice.source.0 != SOURCE {
-            continue;
-        }
         let assistant = serde_json::from_value(notice.metadata["assistant_id"].clone())
             .context("invalid MCP dispatch guard")?;
         ensure!(
@@ -94,6 +102,72 @@ pub(in crate::agent::stages) async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovered_mcp_guard_beyond_first_page_blocks_reason_before_replay() {
+        use crate::agent::stages::{run_react_loop, LoopResult, StageContext};
+        use crate::messages::BaseMessage;
+        use crate::session::{store::FrozenContext, test_resources::TestSession};
+
+        let bound = TestSession::open().await;
+        let queue = bound.queue();
+        let draft = queue
+            .enqueue(QueuedMessage::prompt(
+                MessageSource::UserInput,
+                BaseMessage::human("pending"),
+            ))
+            .await
+            .unwrap()
+            .entry;
+        for i in 0..128 {
+            queue
+                .enqueue(QueuedMessage::defer(
+                    MessageSource::SubAgentComplete,
+                    BaseMessage::human(format!("result {i}")),
+                ))
+                .await
+                .unwrap();
+        }
+        let guard = reserve(
+            &queue,
+            MessageId::new(),
+            vec![("workspace", "write", "c42")],
+        )
+        .await
+        .unwrap();
+        let expected: Vec<_> = queue
+            .snapshot()
+            .await
+            .unwrap()
+            .iter()
+            .map(QueuedMessage::id)
+            .filter(|id| *id != draft.id)
+            .collect();
+        assert!(expected[64..].contains(&guard.id));
+        drop(queue);
+
+        let session = bound.session("/tmp", FrozenContext::builder().build());
+        let context = StageContext::new(
+            session.start_attempt(),
+            session.transcript(),
+            session.queue().clone(),
+        );
+        let result = run_react_loop(context.clone(), 2).await;
+        assert!(matches!(result, LoopResult::Error(error) if error.to_string().contains("c42")));
+        assert_eq!(context.session.turn.current_step(), 0);
+        let history = bound
+            .resources()
+            .load_session_history(&bound.thread_id())
+            .await
+            .unwrap();
+        assert_eq!(
+            history.iter().map(PersistedPayload::id).collect::<Vec<_>>(),
+            expected
+        );
+        let pending = session.queue().snapshot().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id(), draft.id);
+    }
 
     #[tokio::test]
     async fn crash_before_exchange_blocks_replay_and_does_not_activate() {

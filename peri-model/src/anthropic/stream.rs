@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::runtime::stream::SseDecoderFactory;
+use crate::runtime::stream::{checked_stop_reason, SseDecoderFactory};
 use crate::transport::SseEvent;
 use crate::ContentBlock;
 use crate::JsonObject;
@@ -31,7 +31,7 @@ struct StreamState {
     cache_creation_input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
     output_tokens: u32,
-    stop_reason: Option<String>,
+    stop_reason: Option<crate::StopReason>,
     request_id: Option<String>,
     last_emitted_usage: Option<TokenUsage>,
     message_started: bool,
@@ -143,10 +143,6 @@ fn decode_event_inner(
         }
         "message_delta" => {
             ensure_streaming(&state)?;
-            if state.active.is_some() || state.message_delta_seen {
-                return Err(response::provider_protocol_error());
-            }
-            state.message_delta_seen = true;
             let delta = value
                 .get("delta")
                 .filter(|delta| delta.is_object())
@@ -155,7 +151,13 @@ fn decode_event_inner(
                 .get("stop_reason")
                 .and_then(Value::as_str)
                 .ok_or_else(provider_protocol_error)?;
-            state.stop_reason = Some(stop_reason.into());
+            // 拒绝无需等待 message_stop 确认，尾帧丢失也不得再次请求。
+            let stop_reason = checked_stop_reason(response::stop_reason(Some(stop_reason)))?;
+            if state.active.is_some() || state.message_delta_seen {
+                return Err(response::provider_protocol_error());
+            }
+            state.message_delta_seen = true;
+            state.stop_reason = Some(stop_reason);
             update_input_usage(&mut state, value.get("usage"))?;
             update_output_usage(&mut state, value.get("usage"))?;
             Ok(usage_event_if_changed(&mut state)?.into_iter().collect())
@@ -431,7 +433,10 @@ fn completed_response(state: &StreamState) -> ModelResult<ModelResponse> {
     let usage = current_usage(state)?;
     ModelResponse::try_new(
         ModelMessage::assistant(state.content.clone(), tool_calls),
-        response::stop_reason(state.stop_reason.as_deref()),
+        state
+            .stop_reason
+            .clone()
+            .ok_or_else(provider_protocol_error)?,
         Some(usage),
         state.request_id.clone(),
     )

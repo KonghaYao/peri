@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::compact_v2::{
     generation,
-    selection::{Retention, Segment},
+    selection::{RejectedRanges, Retention, Segment},
     CompactConfig,
 };
 use crate::agent::model_call::ScopedModel;
@@ -28,7 +28,7 @@ pub struct PendingCompact {
 struct State {
     job: Option<Job>,
     epoch: u64,
-    rejected: Option<[u8; 32]>,
+    rejected: Arc<RejectedRanges>,
 }
 
 pub(super) struct Job {
@@ -99,7 +99,7 @@ impl PendingCompact {
         let mut state = self.state.lock();
         state.epoch = state.epoch.wrapping_add(1);
         state.job.take();
-        state.rejected = None;
+        state.rejected = Arc::default();
     }
 
     pub(super) fn validate(&self, job: &Job) -> AgentResult<()> {
@@ -114,7 +114,7 @@ impl PendingCompact {
     pub(super) fn reject(&self, job: &Job) {
         let mut state = self.state.lock();
         if state.epoch == job.epoch {
-            state.rejected = Some(job.selection.fingerprint());
+            Arc::make_mut(&mut state.rejected).insert(&job.selection);
         }
     }
 
@@ -146,7 +146,7 @@ impl PendingCompact {
         let Some(worker) = ctx.compact.compact_llm.clone() else {
             return Ok(false);
         };
-        let epoch = {
+        let (epoch, rejected) = {
             let state = self.state.lock();
             if state.job.is_some() {
                 return Ok(true);
@@ -154,14 +154,20 @@ impl PendingCompact {
             if self.publishing.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            state.epoch
+            (state.epoch, Arc::clone(&state.rejected))
         };
         let tools = retention(ctx);
         let limit = generation::input_limit(worker.as_ref(), config);
         let (session, selection, segment) = {
             let transcript = ctx.session.transcript.read();
-            let Some((selection, segment)) =
-                Segment::capture(&transcript, config, &tools, limit, required_saving)?
+            let Some((selection, segment)) = Segment::capture_excluding(
+                &transcript,
+                config,
+                &tools,
+                limit,
+                required_saving,
+                &rejected,
+            )?
             else {
                 return Ok(false);
             };
@@ -178,7 +184,7 @@ impl PendingCompact {
         if self.publishing.load(Ordering::Acquire)
             || epoch != state.epoch
             || ctx.session.turn.is_cancelled()
-            || state.rejected == Some(selection.fingerprint())
+            || !Arc::ptr_eq(&state.rejected, &rejected)
         {
             return Ok(false);
         }

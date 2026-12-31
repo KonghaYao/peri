@@ -146,6 +146,38 @@ fn config_without_protocol_retry() -> AnthropicConfig {
 }
 
 #[tokio::test]
+async fn stream_refusal_without_message_stop_is_terminal() {
+    let transport = Arc::new(FakeTransport::with_response(FakeResponse {
+        status: 200,
+        request_id: None,
+        body: FakeBody::Chunks(vec![Ok(concat!(
+            "event: message_start\ndata: {\"message\":{\"id\":\"body-id\"}}\n\n",
+            "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
+            "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            "event: content_block_stop\ndata: {\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"refusal\"}}\n\n",
+        ).as_bytes().to_vec())]),
+    }));
+    let events = AnthropicModel::with_transport(config(), transport)
+        .stream(
+            ModelRequest::new(vec![ModelMessage::user_text("go")]),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(events.iter().any(
+        |event| matches!(event, Ok(ModelStreamEvent::TextDelta { text }) if text == "partial")
+    ));
+    assert!(
+        matches!(events.last(), Some(Ok(ModelStreamEvent::Interrupted { error, .. }))
+        if error.is_terminal_provider_failure() && error.to_string().contains("refusal")),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
 async fn stream_response_roundtrip_serializes_tool_use_once() {
     let transport = Arc::new(FakeTransport::with_response(FakeResponse {
         status: 200,

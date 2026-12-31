@@ -157,7 +157,7 @@ fn start_listener(
                     return;
                 }
                 wake.borrow_and_update();
-                let pending = {
+                let (pending, recovery_cancel) = {
                     let sessions = tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => return,
@@ -173,7 +173,7 @@ fn start_listener(
                     if !Arc::ptr_eq(&runtime.activation, &listener_activation) {
                         return;
                     }
-                    PendingState::from_state(state)
+                    (PendingState::from_state(state), runtime.recovery_task_cancel())
                 };
                 let mut lookup_failure = None;
                 if dormant {
@@ -235,12 +235,33 @@ fn start_listener(
                         continue;
                     }
                 }
+                // 冷恢复 child 在两次 Loop 之间也能被父级取消。通知调度器复核，
+                // 随后只等新的 MQ 信号，已取消的令牌不能导致忙等。
+                let wait_for_wake = async {
+                    if let Some(token) = recovery_cancel.filter(|_| {
+                        !pending.cancel_active && !pending.continuation_in_flight && !pending.closing
+                    }) {
+                        tokio::select! {
+                            changed = wake.changed() => return changed.is_ok(),
+                            _ = token.cancelled() => {
+                                if sender.send(ContinuationRequest {
+                                    session_id: session_id.clone(),
+                                    recovery: false,
+                                }).is_err() {
+                                    tracing::error!(%session_id, "recovery cancellation channel closed");
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    wake.changed().await.is_ok()
+                };
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return,
                     _ = shutdown.cancelled() => return,
-                    changed = wake.changed() => {
-                        if changed.is_err() { return; }
+                    changed = wait_for_wake => {
+                        if !changed { return; }
                     }
                 }
             }

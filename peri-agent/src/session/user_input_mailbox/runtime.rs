@@ -6,7 +6,7 @@ use peri_acp_types::session::PluginSelection;
 use peri_acp_types::session::UserInputState;
 use tokio_util::sync::CancellationToken;
 
-use crate::session::user_input_mailbox::mailbox::InputAdmission;
+use crate::session::user_input_mailbox::mailbox::{InputAdmission, InputDispatch};
 use crate::session::user_input_mailbox::ActiveRun;
 use crate::session::user_input_mailbox::InterruptReason;
 use crate::session::user_input_mailbox::MailboxState;
@@ -21,7 +21,7 @@ impl MailboxState {
             .iter()
             .filter(|record| {
                 record.state == UserInputState::Dispatching
-                    && record.direct_prompt
+                    && record.dispatch == InputDispatch::DirectPrompt
                     && self.ready.contains(&record.input_id)
                     && super::state::matches_id(record, selected)
             })
@@ -29,13 +29,13 @@ impl MailboxState {
             .collect()
     }
 
-    /// An explicit Steer dispatch selects exactly the requested IDs. Other
-    /// queued Steers may join a later Prompt or task-driven attempt.
+    /// 只有独立激活的 Prompt 或任务可以带入普通 Steer。
+    /// 显式重发 Prompt 和 stdio 重试恢复行都只选定本次指定的 ID。
     fn bind_passive_inputs(&mut self, ticket: &UserInputRunTicket) {
         if self.records.iter().any(|record| {
-            record.admission != InputAdmission::Prompt
-                && !record.direct_prompt
-                && record.live_dispatch()
+            record.live_dispatch()
+                && (record.dispatch == InputDispatch::Explicit
+                    || record.admission != InputAdmission::Prompt)
         }) {
             return;
         }
@@ -55,10 +55,9 @@ impl UserInputMailbox {
             return None;
         }
         let mut ticket = crate::session::user_input_mailbox::state::new_ticket();
-        ticket.direct_prompt = state
-            .records
-            .iter()
-            .any(|record| record.direct_prompt && state.ready.contains(&record.input_id));
+        ticket.direct_prompt = state.records.iter().any(|record| {
+            record.dispatch == InputDispatch::DirectPrompt && state.ready.contains(&record.input_id)
+        });
         state.bind_passive_inputs(&ticket);
         state.active = Some(ActiveRun {
             ticket: ticket.clone(),
@@ -218,7 +217,11 @@ impl UserInputMailbox {
     #[must_use]
     pub fn is_steer_interruption(&self, ticket: &UserInputRunTicket) -> bool {
         self.state.lock().active.as_ref().is_some_and(|active| {
-            active.ticket == *ticket && active.reason == InterruptReason::Steer
+            active.ticket == *ticket
+                && matches!(
+                    active.reason,
+                    InterruptReason::Steer | InterruptReason::ResumedAfterStop
+                )
         })
     }
 
@@ -270,7 +273,9 @@ impl UserInputMailbox {
             if !state.valid {
                 return;
             }
-            let reclaim = outcome == UserInputAttemptOutcome::Failed
+            // Stop 已同步撤销旧选择。之后的发送即使还在等回执，也不属于旧执行。
+            let reclaim = (outcome == UserInputAttemptOutcome::Failed
+                && !active.reason.was_stopped())
                 || (outcome == UserInputAttemptOutcome::Interrupted
                     && active.reason == InterruptReason::None)
                 || state.paused;
@@ -278,8 +283,6 @@ impl UserInputMailbox {
                 && active.reason == InterruptReason::None
                 && outcome == UserInputAttemptOutcome::Completed;
             let pending = if reclaim {
-                // Stop 已在同锁内撤销旧选择。新 Prompt 可在确认回执前就已取得选择，
-                // 此时旧执行的 reason 仍是 Stop，不能据此撤销后来者。
                 let selected = if outcome == UserInputAttemptOutcome::Failed && !state.paused {
                     self.inbox.queue().selected_input_ids()
                 } else {
@@ -313,7 +316,7 @@ impl UserInputMailbox {
     pub fn fail_reserved(&self, ticket: &UserInputRunTicket) {
         let cancel = {
             let mut state = self.state.lock();
-            let cancel = {
+            let (cancel, stopped) = {
                 let Some(active) = state
                     .active
                     .as_ref()
@@ -321,13 +324,15 @@ impl UserInputMailbox {
                 else {
                     return;
                 };
-                active.cancel.clone()
+                (active.cancel.clone(), active.reason.was_stopped())
             };
             state.active = None;
             state.model_request_in_flight = false;
             state.revision += 1;
-            state.paused = true;
-            self.revoke_selections(&mut state, &[]);
+            if !stopped {
+                state.paused = true;
+                self.revoke_selections(&mut state, &[]);
+            }
             for record in &mut state.records {
                 record.confirm_pending();
             }
@@ -360,6 +365,7 @@ impl UserInputMailbox {
                     return false;
                 }
             }
+            state.stop_epoch += 1;
             state.paused = true;
             state.model_request_in_flight = false;
             let cancel = state.active.as_mut().and_then(|active| {

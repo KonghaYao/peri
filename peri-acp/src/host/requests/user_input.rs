@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use peri_acp_types::session::{
     DispatchUserInputsRequest, EnqueueUserInputRequest, TakeBackUserInputRequest,
-    UserInputQueueSnapshotRequest,
+    UserInputQueueSnapshot, UserInputQueueSnapshotRequest,
 };
+use peri_agent::session::user_input_mailbox::UserInputQueueError;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
@@ -101,17 +102,21 @@ pub(super) async fn handle_prepared_user_input(
     };
     match receipt {
         Ok(receipt) => encode(receipt),
-        Err(error) => {
-            // 错误响应只附加纯投影：不得查询、清理或推进 revision。
-            let snapshot = mailbox.snapshot().await;
-            Err(
-                AcpError::new(-32602, error.to_string()).with_data(serde_json::json!({
-                    "rejected": true,
-                    "snapshot": snapshot,
-                })),
-            )
-        }
+        // 错误响应只附加纯投影：不得查询、清理或推进 revision。
+        Err(error) => Err(input_error(method, error, mailbox.snapshot().await)),
     }
+}
+
+fn input_error(
+    method: &str,
+    error: UserInputQueueError,
+    snapshot: UserInputQueueSnapshot,
+) -> AcpError {
+    // 发送查询失败时，选择可能已经发布。-32602 会让客户端按未发送恢复原稿。
+    let uncertain = matches!(error, UserInputQueueError::Unconfirmed(_))
+        || (method == "session/input/dispatch" && matches!(error, UserInputQueueError::Store(_)));
+    AcpError::new(if uncertain { -32603 } else { -32602 }, error.to_string())
+        .with_data(serde_json::json!({ "rejected": !uncertain, "snapshot": snapshot }))
 }
 
 fn decode<T: DeserializeOwned>(params: &Value) -> Result<T, AcpError> {
@@ -123,3 +128,7 @@ fn encode<T: Serialize>(value: T) -> Result<Value, AcpError> {
     serde_json::to_value(value)
         .map_err(|_| AcpError::new(-32603, "user input response serialization failed"))
 }
+
+#[cfg(test)]
+#[path = "user_input_test.rs"]
+mod tests;

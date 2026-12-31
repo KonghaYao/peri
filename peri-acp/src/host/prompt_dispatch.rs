@@ -18,6 +18,16 @@ use admission::{
     PostCommitCancellation,
 };
 mod post_attempt;
+pub(super) use post_attempt::settle_cancelled_recovery;
+
+async fn prompt_lock_for(locks: &PromptLocks, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    locks
+        .lock()
+        .await
+        .entry(session_id.to_owned())
+        .or_default()
+        .clone()
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PromptOrigin {
@@ -147,13 +157,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
     }
 
-    let prompt_lock = {
-        let mut locks = prompt_locks.lock().await;
-        locks
-            .entry(prompt_session_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
+    let prompt_lock = prompt_lock_for(prompt_locks, &prompt_session_id).await;
 
     // Serialize prompts per session: wait for any in-flight prompt to finish so the next
     // turn sees the adopted effective history (or ReloadRequired) instead of a HandedOff
@@ -331,11 +335,8 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 state.continuation_in_flight = true;
                 // 冷恢复的委派可能跨多次执行。父级显式取消任务仍须能撤销后续尝试。
                 let token = runtime
-                    .recovery_parent
-                    .lock()
-                    .as_ref()
-                    .and_then(|route| route.task.as_ref())
-                    .map(|binding| binding.cancel_token.child_token())
+                    .recovery_task_cancel()
+                    .map(|cancel| cancel.child_token())
                     .unwrap_or_default();
                 state.cancel_token = Some(token.clone());
                 admitted_cancel = Some(token);
@@ -642,8 +643,8 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     {
         let mut sessions = sessions.lock().await;
         if let Some(state) = sessions.get_mut(&prompt_session_id) {
-            let recovery_settlement_pending =
-                std::mem::take(&mut state.recovery_settlement_pending);
+            // 保活探针仍需看到冷恢复的结算，直至结果提交或移交重试。
+            let recovery_settlement_pending = state.recovery_settlement_pending;
             state.continuation_in_flight = false;
             if result.is_err() {
                 // Early assembly/controller errors may precede finish_prompt_turn.
@@ -719,6 +720,10 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             .pending_continuation(&prompt_session_id)
             .await;
     let recovery_delivery = if follow_up {
+        // 监听器可能仍持有本轮执行中的快照，交接时重新订阅父任务的取消。
+        if let Some(queue) = cfg.session_manager.v2_queue_for(&prompt_session_id) {
+            queue.request_recheck();
+        }
         None
     } else {
         cfg.session_manager
@@ -729,6 +734,8 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         if recovery_early_failure {
             super::recovery::finish_recovered_child_without_result(cfg, &delivery);
         } else {
+            #[cfg(test)]
+            admission_gate::wait(&format!("{prompt_session_id}:before_delivery")).await;
             super::recovery::deliver_child_turn(
                 cfg,
                 sessions,

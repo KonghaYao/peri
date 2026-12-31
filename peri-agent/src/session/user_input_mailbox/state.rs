@@ -16,7 +16,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputState;
 use peri_acp_types::store::PersistedPayload;
 
-use crate::session::user_input_mailbox::mailbox::InputAdmission;
+use crate::session::user_input_mailbox::mailbox::{InputAdmission, InputDispatch};
 use crate::session::user_input_mailbox::CommandReceipt;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
@@ -50,7 +50,7 @@ impl InputRecord {
     ) -> Self {
         Self {
             input_id,
-            direct_prompt: false,
+            dispatch: InputDispatch::Automatic,
             // 仅靠 MQ 行恢复不出旧进程的执行授权。新接纳另行指定资格。
             admission: InputAdmission::Draft,
             boundary_attempt: None,
@@ -92,6 +92,7 @@ pub(super) fn remember_command(
         command.to_owned(),
         CommandReceipt {
             fingerprint,
+            pending: None,
             results,
             taken_back,
         },
@@ -182,24 +183,54 @@ pub(super) fn promote_next(state: &mut MailboxState, resume_pending: bool) -> bo
 }
 
 pub(super) fn promote_ids(state: &mut MailboxState, ids: &[String]) -> Vec<String> {
-    let mut promoted = Vec::new();
+    select_dispatch(state, ids, InputDispatch::Automatic).0
+}
+
+pub(super) fn select_dispatch(
+    state: &mut MailboxState,
+    ids: &[String],
+    mode: InputDispatch,
+) -> (Vec<String>, u64) {
     let seq = state.next_record_seq();
-    // 单次 ALL 按服务端原顺序；后续命令追加到 ready，保持 B 后 A 的接受顺序。
+    let mut promoted = Vec::new();
+    let mut changed = false;
+    // 单次 ALL 按服务端原顺序，后续命令追加到 ready。自动调度不能重选在途项。
     for record in &mut state.records {
-        if record.state == UserInputState::Queued && ids.contains(&record.input_id) {
-            record.reselect();
-            record.state = UserInputState::Dispatching;
-            record.seq = seq;
-            record.direct_prompt = false;
-            record.handed_off = false;
-            state.ready.push(record.input_id.clone());
-            promoted.push(record.input_id.clone());
+        if !ids.contains(&record.input_id) {
+            continue;
         }
+        match record.state {
+            UserInputState::Queued => {
+                record.state = UserInputState::Dispatching;
+                record.handed_off = false;
+                changed = true;
+            }
+            UserInputState::Dispatching if mode != InputDispatch::Automatic => {}
+            _ => continue,
+        }
+        record.reselect();
+        record.seq = seq;
+        record.dispatch = mode;
+        if !state.ready.contains(&record.input_id) {
+            state.ready.push(record.input_id.clone());
+        }
+        promoted.push(record.input_id.clone());
     }
-    if !promoted.is_empty() {
+    if changed {
         state.revision += 1;
     }
-    promoted
+    if !promoted.is_empty() && mode != InputDispatch::Automatic {
+        state.paused = false;
+        if mode == InputDispatch::Explicit {
+            // 单发和全发都只选择点击时的 ID，未选中的旧 Steer 不随本次发送。
+            for record in &mut state.records {
+                if record.state == UserInputState::Queued {
+                    record.boundary_attempt = None;
+                }
+            }
+        }
+    }
+    (promoted, seq)
 }
 
 pub(super) fn user_input_payload(entry: &MqEntry) -> Option<(MessageContent, String)> {

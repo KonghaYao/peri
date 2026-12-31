@@ -369,8 +369,12 @@ async fn settle_failed_close(
 #[path = "stdio_input_test.rs"]
 mod tests;
 
-fn mailbox_error(error: impl std::fmt::Display) -> AcpError {
-    errors::invalid_params(error.to_string())
+fn mailbox_error(error: peri_agent::session::user_input_mailbox::UserInputQueueError) -> AcpError {
+    use peri_agent::session::user_input_mailbox::UserInputQueueError;
+    match &error {
+        UserInputQueueError::Unconfirmed(_) => errors::internal(error.to_string()),
+        _ => errors::invalid_params(error.to_string()),
+    }
 }
 
 /// A confirmed withdrawal means the dispatch failure did not insert anything.
@@ -379,6 +383,6 @@ fn dispatch_error(error: peri_agent::session::user_input_mailbox::UserInputQueue
     use peri_agent::session::user_input_mailbox::UserInputQueueError;
     match &error {
         UserInputQueueError::Store(_) => errors::internal(error.to_string()),
-        _ => errors::invalid_params(error.to_string()),
+        _ => mailbox_error(error),
     }
 }

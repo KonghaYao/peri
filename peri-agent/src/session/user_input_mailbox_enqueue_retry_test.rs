@@ -1,0 +1,122 @@
+#[tokio::test]
+async fn retrying_enter_after_an_attempt_ends_cannot_turn_steer_into_prompt() {
+    for committed in [false, true] {
+        for stopped in [false, true] {
+            let resources = MockSessionResources::new();
+            let (mailbox, queue) = make_mock_mailbox(resources.clone());
+            let active = mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .unwrap();
+            let input = make_input(&mailbox, "queued while running");
+            if committed {
+                resources.fail_mq_enqueue_uncertain_after_write(0);
+            } else {
+                resources.fail_mq_enqueue_uncertain_without_write(0);
+            }
+            assert!(matches!(
+                mailbox.enqueue_at_tool_boundary(&input).await,
+                Err(UserInputQueueError::Unconfirmed(_))
+            ));
+            if stopped {
+                mailbox.stop().await;
+            }
+            mailbox
+                .finish_attempt(&active, UserInputAttemptOutcome::Completed)
+                .await;
+            let retry = mailbox.enqueue_at_tool_boundary(&input).await.unwrap();
+            assert_eq!(retry.results[0].state, UserInputState::Queued);
+            assert_eq!(queue.len().await.unwrap(), 1);
+            assert!(mailbox.reserve_run().is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stop_revokes_both_pending_and_retried_prompt_admissions() {
+    for abandoned in [false, true] {
+        let (mailbox, queue) = make_mock_mailbox(MockSessionResources::new());
+        let input = make_input(&mailbox, "late prompt");
+        let mut pending = Box::pin(mailbox.enqueue(&input));
+        assert!(futures::poll!(&mut pending).is_pending());
+        queue.await_pending_enqueues().await;
+        mailbox.stop().await;
+        let receipt = if abandoned {
+            drop(pending);
+            mailbox.enqueue(&input).await.unwrap()
+        } else {
+            pending.await.unwrap()
+        };
+        assert_eq!(receipt.results[0].state, UserInputState::Queued);
+        assert!(mailbox.reserve_run().is_none());
+        assert_eq!(queue.len().await.unwrap(), 1);
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&input]))
+            .await
+            .unwrap();
+        assert!(mailbox.reserve_run().is_some());
+    }
+}
+
+#[tokio::test]
+async fn retried_idle_prompt_keeps_its_original_admission_without_stop() {
+    for committed in [false, true] {
+        let resources = MockSessionResources::new();
+        let (mailbox, queue) = make_mock_mailbox(resources.clone());
+        let input = make_input(&mailbox, "idle prompt");
+        if committed {
+            resources.fail_mq_enqueue_uncertain_after_write(0);
+        } else {
+            resources.fail_mq_enqueue_uncertain_without_write(0);
+        }
+        assert!(matches!(
+            mailbox.enqueue_at_tool_boundary(&input).await,
+            Err(UserInputQueueError::Unconfirmed(_))
+        ));
+        let retry = mailbox.enqueue_at_tool_boundary(&input).await.unwrap();
+        assert_eq!(retry.results[0].state, UserInputState::Dispatching);
+        assert_eq!(queue.len().await.unwrap(), 1);
+        assert!(mailbox.reserve_run().is_some());
+        assert!(mailbox.reserve_run().is_none());
+    }
+}
+
+#[tokio::test]
+async fn snapshot_before_enqueue_retry_does_not_authorize_an_unrelated_task() {
+    for stop in [false, true] {
+        let resources = MockSessionResources::new();
+        let (mailbox, queue) = make_mock_mailbox(resources.clone());
+        let input = make_input(&mailbox, "lost acknowledgement");
+        resources.fail_mq_enqueue_uncertain_after_write(0);
+        assert!(matches!(
+            mailbox.enqueue_at_tool_boundary(&input).await,
+            Err(UserInputQueueError::Unconfirmed(_))
+        ));
+        if stop {
+            mailbox.stop().await;
+        }
+        mailbox.refresh_from_store().await.unwrap();
+        assert_eq!(
+            mailbox.snapshot().await.items[0].state,
+            UserInputState::Queued
+        );
+        assert!(mailbox.reserve_run().is_none());
+        let retry = mailbox.enqueue_at_tool_boundary(&input).await.unwrap();
+        if stop {
+            assert_eq!(retry.results[0].state, UserInputState::Queued);
+            mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .unwrap();
+            mailbox.select_tool_boundary_inputs().await.unwrap();
+            assert!(queue.producer().selected_input_ids().is_empty());
+            assert_eq!(
+                mailbox.snapshot().await.items[0].state,
+                UserInputState::Queued
+            );
+        } else {
+            assert_eq!(retry.results[0].state, UserInputState::Dispatching);
+            assert!(mailbox.reserve_run().is_some());
+        }
+    }
+}

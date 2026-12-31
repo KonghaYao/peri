@@ -53,9 +53,8 @@ pub(crate) async fn has_pending_child_results(
                 return true;
             }
         };
-        // 历史父链防止同根改投造成互等；已改投其他线程的结果不归本次恢复。
-        if meta.parent_thread_id.as_ref() != Some(&thread)
-            || meta.agent_status.is_terminal()
+        // 准入已排除回报环。显式 resume 的收件人可能不是历史父级。
+        if meta.agent_status.is_terminal()
             || (meta.work_state != WorkState::Working && !manager.thread_has_runtime(child))
         {
             continue;

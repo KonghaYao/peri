@@ -601,14 +601,15 @@ impl MessageQueue {
     pub(super) async fn select_for_receive(
         &self,
         permit: &ReceivePermit,
-    ) -> Result<Vec<MqReceiveItem>> {
+        lookahead: Option<fn(&MqEntry, &ExecutionBinding) -> bool>,
+    ) -> Result<(Vec<MqReceiveItem>, bool)> {
         let entries = self.query(MqFilter::default()).await?;
         let selection = self.inner.send_selection.lock().clone();
         let mut items = Vec::new();
-        for entry in entries {
-            if !is_eligible_for_receive(&entry, &selection) {
-                continue;
-            }
+        let mut eligible = entries
+            .into_iter()
+            .filter(|entry| is_eligible_for_receive(entry, &selection));
+        for entry in eligible.by_ref().take(RECEIVE_BATCH_LIMIT) {
             let disposition = match entry.policy.disposition(&permit.execution) {
                 MessageDisposition::Suppressed => MqReceiveDisposition::Suppress,
                 // 空 Prompt（keepgoing）只是唤醒信号：行必须消费，但不能制造空用户气泡。
@@ -618,11 +619,10 @@ impl MessageQueue {
                 }
             };
             items.push(MqReceiveItem { entry, disposition });
-            if items.len() >= RECEIVE_BATCH_LIMIT {
-                break;
-            }
         }
-        Ok(items)
+        let found = lookahead
+            .is_some_and(|matches| eligible.any(|entry| matches(&entry, &permit.execution)));
+        Ok((items, found))
     }
 
     /// 原子移交：成功后结清发送选择中已结算的 id，仍有可处理项时补一次唤醒。

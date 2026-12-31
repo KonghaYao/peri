@@ -62,7 +62,7 @@ async fn new_cancel_fixture() -> (
 
 #[tokio::test]
 async fn cancelled_shell_retains_host_until_cleanup_delivery_finishes() {
-    let (_tmp, cfg, _states, sid) = new_cancel_fixture().await;
+    let (_tmp, cfg, states, sid) = new_cancel_fixture().await;
     let manager = cfg
         .session_manager
         .get_session(&sid)
@@ -70,8 +70,12 @@ async fn cancelled_shell_retains_host_until_cleanup_delivery_finishes() {
         .task_manager
         .clone();
     let snapshot = || {
-        crate::host::requests::session_lifecycle::handle_bg_tasks(&json!({"sessionId": sid}), &cfg)
-            .unwrap()
+        crate::host::requests::session_lifecycle::handle_bg_tasks(
+            &json!({"sessionId": sid}),
+            &cfg,
+            &states,
+        )
+        .unwrap()
     };
     let ticket = manager
         .register(peri_acp_types::tasks::BgTaskRegistration {

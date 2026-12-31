@@ -228,14 +228,41 @@ async fn cancelled_recovery_keeps_failed_delivery_but_releases_finished_tickets(
     }
 }
 
-#[tokio::test]
-async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
+async fn run_child_turn(harness: &RecoveryHarness, id: &str, recovery: bool) {
+    let epoch = harness
+        .sessions
+        .lock()
+        .await
+        .get(id)
+        .unwrap()
+        .continuation_epoch;
+    let response = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": id, "message": {"role": "user", "content": []}}),
+        crate::host::PromptOrigin::Continuation { recovery },
+        Some(epoch),
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .unwrap();
+    assert_eq!(response["stopReason"], "end_turn");
+}
+
+async fn recovered_child_waiting_on_shell(
+    id: &str,
+) -> (
+    RecoveryHarness,
+    std::sync::Arc<dyn peri_acp_types::tasks::TaskManager>,
+    peri_acp_types::tasks::TaskRegistrationTicket,
+) {
     use peri_acp_types::recovery::SessionRecovery;
     use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration};
 
-    let mut harness = RecoveryHarness::new().await;
+    let harness = RecoveryHarness::new().await;
     let root = harness.thread_id.clone();
-    let id = "child-late-result";
     harness.add_child(&root, id, &root).await;
     harness.set_working(id).await;
     let recovery = harness.recovery();
@@ -258,35 +285,80 @@ async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
         })
         .unwrap();
 
-    async fn run(harness: &RecoveryHarness, id: &str, recovery: bool) {
-        let epoch = harness
-            .sessions
-            .lock()
-            .await
-            .get(id)
-            .unwrap()
-            .continuation_epoch;
-        let response = crate::host::dispatch_prompt_turn(
-            json!({"sessionId": id, "message": {"role": "user", "content": []}}),
-            crate::host::PromptOrigin::Continuation { recovery },
-            Some(epoch),
-            &harness.sessions,
-            &harness.locks,
-            &harness.transport,
-            &harness.cfg,
-            &harness.sender,
-        )
-        .await
-        .unwrap();
-        assert_eq!(response["stopReason"], "end_turn");
-    }
-
-    run(&harness, id, true).await;
+    run_child_turn(&harness, id, true).await;
     assert!(parent_notices(&harness, &root).await.is_empty());
     let meta = settled_meta(&harness, id).await;
     assert_eq!(meta.agent_status, AgentStatus::Active);
     assert_eq!(meta.work_state, WorkState::Working);
     harness._mock.assert_async().await;
+    (harness, tasks, ticket)
+}
+
+#[tokio::test]
+async fn cancelling_recovered_child_between_loops_settles_without_waiting_for_shell() {
+    let id = "child-cancel-between-loops";
+    let (mut harness, tasks, ticket) = recovered_child_waiting_on_shell(id).await;
+    let root = harness.thread_id.clone();
+    let parent = harness
+        .cfg
+        .session_manager
+        .get_session(&root)
+        .unwrap()
+        .task_manager
+        .clone();
+    assert_eq!(parent.active_count(), 1);
+    assert!(harness.queue(id).activation_ids().await.unwrap().is_empty());
+    // 另一宿主持有派发锁时首次结算失败。释放后即使没有新的 MQ 行也应结算。
+    let other = super::open_facade(&harness.db_path).await;
+    let held = crate::host::dispatch_lock::acquire(other.as_ref(), &id.into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(held.is_local());
+    let busy = crate::host::prompt_dispatch::admission_gate::install(&format!("{id}:cancel_busy"));
+    harness.spawn_continuation_scheduler();
+    crate::host::requests::session_lifecycle::handle_cancel_bg_task(
+        &json!({"sessionId": root, "taskId": id}),
+        &harness.cfg,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(super::WAIT_TIMEOUT, busy.entered.notified())
+        .await
+        .unwrap();
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    drop(held);
+    busy.release.notify_one();
+    super::wait_for("父任务取消后无须等待 shell 回报", || async {
+        !parent.requires_live_host() && !parent_notices(&harness, &root).await.is_empty()
+    })
+    .await;
+    let meta = settled_meta(&harness, id).await;
+    assert_eq!(meta.agent_status, AgentStatus::Cancelled);
+    assert_eq!(meta.work_state, WorkState::Stopped);
+    let notices = parent_notices(&harness, &root).await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("state: cancelled"));
+    assert_eq!(tasks.active_count(), 1);
+    tasks.confirm_external_execution_stopped(&ticket);
+    tasks.finalize_bg_shell(
+        None,
+        ticket,
+        "test".into(),
+        true,
+        "late output".into(),
+        0,
+        false,
+        None,
+    );
+    harness._mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
+    let id = "child-late-result";
+    let (mut harness, tasks, ticket) = recovered_child_waiting_on_shell(id).await;
+    let root = harness.thread_id.clone();
     harness._mock.remove_async().await;
     let second = harness._server.mock("POST", mockito::Matcher::Any)
         .with_status(200)
@@ -323,7 +395,7 @@ async fn recovered_child_reports_only_the_turn_that_consumes_its_late_result() {
         .await
         .unwrap();
     assert_eq!(harness.queue(id).activation_ids().await.unwrap().len(), 1);
-    run(&harness, id, false).await;
+    run_child_turn(&harness, id, false).await;
     second.assert_async().await;
     let notices = parent_notices(&harness, &root).await;
     assert_eq!(notices.len(), 1);

@@ -614,6 +614,7 @@ async fn long_committed_history_can_go_cold_without_disconnecting_the_inbox() {
     let snapshot = crate::host::requests::session_lifecycle::handle_bg_tasks(
         &json!({"sessionId": id}),
         &harness.cfg,
+        &*harness.sessions.lock().await,
     )
     .unwrap();
     assert_eq!(
@@ -775,6 +776,7 @@ async fn independent_monitor_keeps_its_route_without_holding_the_test_report_ope
     let snapshot = crate::host::requests::session_lifecycle::handle_bg_tasks(
         &json!({"sessionId": id}),
         &harness.cfg,
+        &*harness.sessions.lock().await,
     )
     .unwrap();
     assert_eq!(snapshot["unsettled"], 1);
