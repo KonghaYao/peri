@@ -512,6 +512,11 @@ async fn steer_dispatch_cancelled_turn_keeps_activation_and_consumes_input() {
 #[tokio::test]
 #[serial]
 async fn failed_attach_keeps_drop_fallback_and_allows_next_dispatch() {
+    verify_dispatch_after_failed_attach(false).await;
+    verify_dispatch_after_failed_attach(true).await;
+}
+
+async fn verify_dispatch_after_failed_attach(tool_boundary: bool) {
     let harness = ActivationHarness::new().await;
     let mailbox = crate::host::user_input::ensure_mailbox(
         &harness.session_id,
@@ -590,21 +595,29 @@ async fn failed_attach_keeps_drop_fallback_and_allows_next_dispatch() {
         "attach 失败必须走 Ok(Value::Null)，不应触发 Err 的 error done"
     );
 
-    // T1 失败后立即 dispatch B，再入队 C：B 必须能重新预留执行（C 仍在待发区）。
-    // A 仍是队首，入队只恢复其执行资格；B 需要显式发送才进入 ready。
-    let steered = mailbox
-        .enqueue(&EnqueueUserInputRequest {
-            session_id: harness.session_id.clone(),
-            generation: generation.clone(),
-            command_id: "enqueue-after-failure".into(),
-            input_id: ATTACH_FAILED_STEER_ID.into(),
-            content: MessageContent::text(STEER_TEXT),
-            original_draft: STEER_TEXT.into(),
-            plugin_selections: Vec::new(),
-        })
-        .await
-        .expect("失败后新输入应入队");
-    assert_eq!(steered.results[0].state, UserInputState::Queued);
+    // Stop 后 A 必须保持待发。普通 Prompt B 能自行启动，工具边界模式下
+    // 因为已有 A 而等待显式选择。两条路径都不能顺带重新激活 A。
+    let request = EnqueueUserInputRequest {
+        session_id: harness.session_id.clone(),
+        generation: generation.clone(),
+        command_id: "enqueue-after-failure".into(),
+        input_id: ATTACH_FAILED_STEER_ID.into(),
+        content: MessageContent::text(STEER_TEXT),
+        original_draft: STEER_TEXT.into(),
+        plugin_selections: Vec::new(),
+    };
+    let steered = if tool_boundary {
+        mailbox.enqueue_at_tool_boundary(&request).await
+    } else {
+        mailbox.enqueue(&request).await
+    }
+    .expect("失败后新输入应入队");
+    let expected = if tool_boundary {
+        UserInputState::Queued
+    } else {
+        UserInputState::Dispatching
+    };
+    assert_eq!(steered.results[0].state, expected);
     let dispatched = mailbox
         .dispatch(&DispatchUserInputsRequest {
             session_id: harness.session_id.clone(),
@@ -629,6 +642,12 @@ async fn failed_attach_keeps_drop_fallback_and_allows_next_dispatch() {
         .await
         .expect("后续普通输入应入队");
     assert_eq!(queued.results[0].state, UserInputState::Queued);
+    assert!(
+        queued.snapshot.items.iter().any(|item| {
+            item.input_id == ATTACH_FAILED_RUNNING_ID && item.state == UserInputState::Queued
+        }),
+        "停止的 A 不能随 B 再次发送"
+    );
 
     assert!(
         mailbox.reserve_run().is_some(),

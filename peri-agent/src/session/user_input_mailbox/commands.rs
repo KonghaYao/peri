@@ -1,7 +1,5 @@
 //! 入队、立即发送与取回命令，以及命令回执与发送选择。
 
-use std::collections::HashSet;
-
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::DispatchUserInputsRequest;
 use peri_acp_types::session::EnqueueUserInputRequest;
@@ -59,7 +57,7 @@ impl Drop for Admission<'_> {
 
 /// 并发 enqueue 的既有行裁决。
 ///
-/// 前置指纹检查与 MQ 提交之间存在窗口；存储对 `Existing` 只比较正文/原稿，
+/// 前置指纹检查与 MQ 提交之间存在窗口。兼容旧后端时复核 `Existing` 行的插件选择，
 /// 选择不同的请求不能借用先到者的成功回执。
 pub(super) fn existing_selection_match(
     disposition: MqEnqueueDisposition,
@@ -260,8 +258,7 @@ impl UserInputMailbox {
         let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
             reservation.release(&mut state);
-            // 并发 enqueue 都可能通过前置指纹检查：MQ 的 Existing 只比较正文/原稿，
-            // 选择不同时存储行属于先到者，本次请求必须按身份冲突拒绝。
+            // 并发 enqueue 都可能通过前置指纹检查，等待期间产生的冲突仍要拒绝。
             let conflict = existing_selection_match(
                 outcome.disposition,
                 &outcome.entry,
@@ -327,7 +324,7 @@ impl UserInputMailbox {
                                 {
                                     state.paused = false;
                                     crate::session::user_input_mailbox::state::promote_next(
-                                        &mut state,
+                                        &mut state, false,
                                     );
                                 }
                             }
@@ -421,7 +418,7 @@ impl UserInputMailbox {
         } else {
             Some(self.direct_selection.lock().await)
         };
-        let promoted = {
+        let (promoted, seq) = {
             let mut state = self.state.lock();
             self.validate(
                 &state,
@@ -441,13 +438,14 @@ impl UserInputMailbox {
                     promoted.push(record.input_id.clone());
                 }
             }
+            let seq = state.next_record_seq();
             if !promoted.is_empty() {
-                // 同一个 ID 的新命令也可以在 Stop 对账期间重新取得发送资格。
-                let seq = state.next_record_seq();
                 // 只有标准 ACP prompt 使用 non-interrupting 派发。不能按连接推断，
                 // 同一 stdio 连接也可以派发普通队列输入。
                 for record in &mut state.records {
                     if promoted.contains(&record.input_id) {
+                        // 只有同 ID 的新命令能重新取得已撤销的发送资格。
+                        record.reselect();
                         record.seq = seq;
                         record.direct_prompt = !may_interrupt;
                     } else if may_interrupt && record.state == UserInputState::Queued {
@@ -463,7 +461,7 @@ impl UserInputMailbox {
                 }
                 state.paused = false;
             }
-            promoted
+            (promoted, seq)
         };
         let ids: Vec<MessageId> = promoted
             .iter()
@@ -473,10 +471,20 @@ impl UserInputMailbox {
             None
         } else {
             let queue = self.inbox.queue();
-            let selection = queue
-                .send_inputs(ids)
+            let prepared = queue
+                .prepare_send(ids)
                 .await
                 .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
+            let selection = {
+                let state = self.state.lock();
+                prepared.publish_if(|id| {
+                    state.records.iter().any(|record| {
+                        record.seq == seq
+                            && record.live_dispatch()
+                            && super::state::matches_id(record, &[id])
+                    })
+                })
+            };
             drop(direct_selection);
             // Keep the managed attempt alive until its dispatch can return.
             // ModelRequestGuard rejects a stale decision if Reason finishes first.
@@ -486,81 +494,34 @@ impl UserInputMailbox {
                     .await,
             )
         };
-        let statuses: Vec<(String, MqSendStatus)> = promoted
-            .iter()
-            .map(|id| {
-                let status = send.as_ref().and_then(|outcome| {
-                    uuid::Uuid::parse_str(id)
-                        .ok()
-                        .and_then(|uuid| outcome.status_of(&MessageId::from(uuid)))
-                });
-                // 没有结论时按未知处理：不能把它当作「不存在」而删掉待发记录。
-                (id.clone(), status.unwrap_or(MqSendStatus::Unknown))
-            })
-            .collect();
-        let accepted: HashSet<MessageId> = statuses
-            .iter()
-            .filter(|(_, status)| {
-                matches!(status, MqSendStatus::Accepted | MqSendStatus::HandedOff)
-            })
-            .filter_map(|(id, _)| uuid::Uuid::parse_str(id).ok().map(MessageId::from))
-            .collect();
         let mut unknown = Vec::new();
         let results = {
             let mut state = self.state.lock();
-            // 已摄取（Claimed/Delivered）的输入已进入当次请求的上下文，不能再触发
-            // 打断；仍在 Dispatching 的接纳才需要中断。Stop/失败收尾把记录放回
-            // Queued 时，本次接纳已不属于当前执行：不记录移交，并在同一临界区
-            // 撤回选择，避免留下「Queued 且已挑选」的不可领取记录。
+            // 查询与确认都可能跨过 Stop、Receive 或同 ID 的新派发。只裁决仍属于本命令的选择。
             let mut unconsumed_handoff = false;
-            let mut stale = Vec::new();
-            if !accepted.is_empty() {
-                for record in &mut state.records {
-                    if !promoted.contains(&record.input_id)
-                        || !accepted
-                            .iter()
-                            .any(|id| id.as_uuid().to_string() == record.input_id)
-                    {
-                        continue;
-                    }
-                    match record.state {
-                        UserInputState::Dispatching => {
-                            record.handed_off = true;
-                            unconsumed_handoff = true;
-                        }
-                        UserInputState::Claimed | UserInputState::Delivered => {
-                            record.handed_off = true;
-                        }
-                        UserInputState::Queued => stale.push(record.input_id.clone()),
-                        _ => {}
-                    }
-                }
-                if !stale.is_empty() {
-                    let stale_ids: Vec<MessageId> = stale
-                        .iter()
-                        .filter_map(|id| uuid::Uuid::parse_str(id).ok().map(MessageId::from))
-                        .collect();
-                    self.inbox.queue().withdraw_send_inputs(&stale_ids);
-                }
-                if unconsumed_handoff {
-                    state.interrupt_for_steer(may_interrupt);
-                }
-            }
-            // 只有存储给出确定结论的 ID 才能离开待发投影；Unknown 保留记录等待重试。
-            for (id, status) in &statuses {
+            for id in &promoted {
+                let Some(index) = state.records.iter().position(|record| {
+                    record.input_id == *id && record.seq == seq && record.live_dispatch()
+                }) else {
+                    continue;
+                };
+                let uuid = uuid::Uuid::parse_str(id).expect("validated input id");
+                let status = send
+                    .as_ref()
+                    .and_then(|outcome| outcome.status_of(&MessageId::from(uuid)))
+                    .unwrap_or(MqSendStatus::Unknown);
                 match status {
-                    MqSendStatus::Accepted | MqSendStatus::HandedOff => {}
+                    MqSendStatus::Accepted | MqSendStatus::HandedOff => {
+                        state.records[index].handed_off = true;
+                        unconsumed_handoff = true;
+                    }
                     MqSendStatus::AlreadyInHistory | MqSendStatus::NotFound => {
-                        let Some(index) = state
-                            .records
-                            .iter()
-                            .position(|record| record.input_id == *id)
-                        else {
-                            continue;
-                        };
-                        let terminal = uuid::Uuid::parse_str(id)
-                            .ok()
-                            .and_then(|uuid| state.terminal_identities.get(&uuid))
+                        self.inbox
+                            .queue()
+                            .withdraw_send_inputs(&[MessageId::from(uuid)]);
+                        let terminal = state
+                            .terminal_identities
+                            .get(&uuid)
                             .map(|identity| identity.state);
                         match terminal {
                             Some(terminal) => {
@@ -568,7 +529,7 @@ impl UserInputMailbox {
                                 state.records[index].handed_off = true;
                             }
                             // 同 ID 重试可能先于已提交的 Receive 回来，保留记录供发布交付。
-                            None if *status == MqSendStatus::AlreadyInHistory
+                            None if status == MqSendStatus::AlreadyInHistory
                                 && state.unfinished_attempt_token().is_some() =>
                             {
                                 state.records[index].state = UserInputState::Claimed;
@@ -582,6 +543,9 @@ impl UserInputMailbox {
                     }
                     MqSendStatus::Unknown => unknown.push(id.clone()),
                 }
+            }
+            if unconsumed_handoff {
+                state.interrupt_for_steer(may_interrupt);
             }
             state.retain_dispatching();
             if unknown.is_empty() {
@@ -697,6 +661,9 @@ impl UserInputMailbox {
         let (results, taken_back) = {
             let mut state = self.state.lock();
             let mut taken_back = None;
+            // 取消已确认行不在 MQ。与 publish_if 同锁撤销可能在等待期间补写的选择，
+            // 否则已删除的 ID 会一直阻止宿主休眠。
+            self.inbox.queue().withdraw_send_inputs(&[id]);
             match cancel_outcome {
                 MqCancelOutcome::Cancelled(entry) => {
                     // 撤回回执必须带上原输入的选择：选择随 input_id 走。
@@ -738,7 +705,10 @@ impl UserInputMailbox {
                         .find(|record| record.input_id == request.input_id)
                     {
                         record.handed_off = true;
-                        if record.state == UserInputState::Queued {
+                        if matches!(
+                            record.state,
+                            UserInputState::Queued | UserInputState::Dispatching
+                        ) {
                             record.state = UserInputState::Claimed;
                             state.revision += 1;
                         }
@@ -823,40 +793,42 @@ impl UserInputMailbox {
         if message_ids.is_empty() {
             return Ok(());
         }
-        let outcome = self
+        let boundary = self.state.lock().next_seq;
+        let prepared = self
             .inbox
             .queue()
-            .send_inputs(message_ids)
+            .prepare_send(message_ids)
             .await
             .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
-
         let mut state = self.state.lock();
+        let outcome = prepared.publish_if(|id| {
+            state.records.iter().any(|record| {
+                record.seq < boundary
+                    && record.live_dispatch()
+                    && super::state::matches_id(record, &[id])
+            })
+        });
         let mut unknown = Vec::new();
-        let mut stale = Vec::new();
         let mut removed = Vec::new();
+        let mut confirmed = Vec::new();
         for index in 0..state.records.len() {
-            let input_id = state.records[index].input_id.clone();
-            if !ids.contains(&input_id) {
+            let record = &state.records[index];
+            if !ids.contains(&record.input_id) || record.seq >= boundary || !record.live_dispatch()
+            {
                 continue;
             }
-            let status = uuid::Uuid::parse_str(&input_id)
-                .ok()
-                .and_then(|uuid| outcome.status_of(&MessageId::from(uuid)));
+            let input_id = record.input_id.clone();
+            let uuid = uuid::Uuid::parse_str(&input_id).expect("validated input id");
+            let message_id = MessageId::from(uuid);
+            let status = outcome.status_of(&message_id);
             match status {
-                // Unknown 不是结论：不宣称已移交，留在 ready 里等下一次重试。
-                Some(MqSendStatus::Unknown) | None => {
-                    // 复位期间回到 Queued 的记录与确定状态同样撤回选择；
-                    // Unknown 仍保留重试资格。
-                    if state.records[index].state == UserInputState::Queued {
-                        stale.push(input_id.clone());
-                    }
-                    unknown.push(input_id);
-                }
+                Some(MqSendStatus::Unknown) | None => unknown.push(input_id),
                 // NotFound：MQ 与历史都没有该 ID，按 dispatch 的对账口径收敛。
                 Some(MqSendStatus::NotFound) => {
-                    let terminal = uuid::Uuid::parse_str(&input_id)
-                        .ok()
-                        .and_then(|uuid| state.terminal_identities.get(&uuid))
+                    self.inbox.queue().withdraw_send_inputs(&[message_id]);
+                    let terminal = state
+                        .terminal_identities
+                        .get(&uuid)
                         .map(|identity| identity.state);
                     match terminal {
                         Some(terminal) => {
@@ -866,12 +838,10 @@ impl UserInputMailbox {
                         None => removed.push(input_id),
                     }
                 }
-                // Stop/失败收尾已把记录放回 Queued：本次接纳不再属于当前
-                // 执行，与 reset 同一临界区撤回选择。
-                Some(_) if state.records[index].state == UserInputState::Queued => {
-                    stale.push(input_id);
+                Some(_) => {
+                    state.records[index].handed_off = true;
+                    confirmed.push(input_id);
                 }
-                Some(_) => state.records[index].handed_off = true,
             }
         }
         if !removed.is_empty() {
@@ -881,17 +851,8 @@ impl UserInputMailbox {
             state.ready.retain(|id| !removed.contains(id));
             state.revision += 1;
         }
-        if !stale.is_empty() {
-            let stale_ids: Vec<MessageId> = stale
-                .iter()
-                .filter_map(|id| uuid::Uuid::parse_str(id).ok().map(MessageId::from))
-                .collect();
-            self.inbox.queue().withdraw_send_inputs(&stale_ids);
-        }
         if clear_ready {
-            state
-                .ready
-                .retain(|id| !ids.contains(id) || unknown.contains(id));
+            state.ready.retain(|id| !confirmed.contains(id));
         }
         if !unknown.is_empty() {
             return Err(UserInputQueueError::Store(

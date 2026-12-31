@@ -531,6 +531,14 @@ impl MessageQueue {
 
     /// 只写入发送选择并报告当下事实，不做移交等待（`enqueue_sent` 的同步语义）。
     pub(super) async fn accept_for_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
+        Ok(self
+            .producer()
+            .prepare_send(ids)
+            .await?
+            .publish_if(|_| true))
+    }
+
+    pub(super) async fn lookup_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
         let entries = self
             .query(MqFilter {
                 user_input_only: true,
@@ -538,13 +546,9 @@ impl MessageQueue {
             })
             .await?;
         let mut items = Vec::with_capacity(ids.len());
-        let mut accepted_ids = Vec::new();
         for id in ids {
             match entries.iter().find(|entry| entry.id == id) {
                 Some(entry) => {
-                    if !accepted_ids.contains(&id) {
-                        accepted_ids.push(id);
-                    }
                     items.push(MqSendItemOutcome {
                         id,
                         status: MqSendStatus::Accepted,
@@ -571,16 +575,6 @@ impl MessageQueue {
                     });
                 }
             }
-        }
-        if !accepted_ids.is_empty() {
-            let mut selection = self.inner.send_selection.lock();
-            for id in accepted_ids {
-                if !selection.contains(&id) {
-                    selection.push(id);
-                }
-            }
-            drop(selection);
-            self.notify_wake();
         }
         Ok(MqSendOutcome { items })
     }

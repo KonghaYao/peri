@@ -7,6 +7,7 @@ use super::{
 use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputQueueError;
 use peri_acp_types::messages::MessageContent;
+use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::EnqueueUserInputRequest;
 use peri_acp_types::session::MessageQueue;
 use peri_acp_types::session::SessionInbox;
@@ -38,6 +39,78 @@ async fn force_steer_stops_the_old_decision_before_act_without_early_reschedulin
     assert!(cancel.is_cancelled(), "the old Reason can still enter Act");
     assert!(mailbox.is_steer_interruption(&ticket));
     dispatch.await.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawal_before_receive_releases_only_the_cancelled_selection() {
+    for already_gone in [false, true] {
+        let (mailbox, inbox) = make_mailbox();
+        let queue = inbox.queue_for_test();
+        let cancel = make_input(&mailbox, "cancel before Receive");
+        let keep = make_input(&mailbox, "keep this prompt");
+        mailbox.enqueue(&cancel).await.unwrap();
+        mailbox.enqueue(&keep).await.unwrap();
+        mailbox
+            .dispatch_non_interrupting(&make_dispatch(&mailbox, &[&cancel, &keep]))
+            .await
+            .unwrap();
+        let cancelled = MessageId::from(uuid::Uuid::parse_str(&cancel.input_id).unwrap());
+        let kept = MessageId::from(uuid::Uuid::parse_str(&keep.input_id).unwrap());
+        assert!(inbox.queue().selected_input_ids().contains(&cancelled));
+        if already_gone {
+            // 先从存储删除，让 withdraw 拿到 NotFound。
+            queue.cancel_user_input(&cancelled).await.unwrap();
+        }
+        let receipt = mailbox
+            .withdraw_uncommitted(&TakeBackUserInputRequest {
+                session_id: cancel.session_id,
+                generation: cancel.generation,
+                command_id: uuid::Uuid::now_v7().to_string(),
+                input_id: cancel.input_id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(receipt.taken_back.is_some(), !already_gone);
+        assert_eq!(inbox.queue().selected_input_ids(), [kept]);
+        let received = queue.drain_all_async().await;
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].message().unwrap().id(), kept);
+        assert!(!queue.history_contains(cancelled).await.unwrap());
+        assert!(!queue.has_online_obligations());
+    }
+}
+
+#[tokio::test]
+async fn claim_releases_a_retry_published_after_receive_commit() {
+    let (mailbox, inbox) = make_mailbox();
+    let input = make_input(&mailbox, "retry concurrent with Receive");
+    mailbox.enqueue(&input).await.unwrap();
+    let ticket = mailbox.reserve_run().unwrap();
+    assert!(
+        mailbox
+            .attach_attempt(&ticket, CancellationToken::new())
+            .await
+    );
+    let queue = inbox.queue_for_test();
+    let id = inbox.queue().selected_input_ids()[0];
+    // 确定重发的读写分界：读取时还在 MQ，发布时 Receive 已提交，尚未登记 Claimed。
+    let retry = inbox.queue().prepare_send(vec![id]).await.unwrap();
+    let received = queue.drain_all_async().await;
+    assert_eq!(received[0].message().unwrap().id(), id);
+    assert!(!queue.has_online_obligations());
+    retry.publish_if(|_| {
+        record_state(&mailbox, &input.input_id) == Some((UserInputState::Dispatching, true))
+    });
+    assert_eq!(inbox.queue().selected_input_ids(), [id]);
+    mailbox.mark_claimed(&[id]).await;
+    assert!(!queue.has_online_obligations());
+    let inputs = [(id, input.content)];
+    assert_eq!(mailbox.mark_delivered(&inputs).await, [input.input_id]);
+    assert!(mailbox.mark_delivered(&inputs).await.is_empty());
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
 }
 
 #[tokio::test]
@@ -159,6 +232,39 @@ async fn stop_during_receive_follows_commit_or_takeback_exactly_once() {
 }
 
 #[tokio::test]
+async fn failure_after_stop_cannot_revoke_a_prompt_sent_during_shutdown() {
+    let (mailbox, inbox) = make_mailbox();
+    let old = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    mailbox.stop().await;
+
+    let later = make_input(&mailbox, "independent prompt");
+    mailbox.enqueue(&later).await.unwrap();
+    let request = make_dispatch(&mailbox, &[&later]);
+    let mut sending = Box::pin(mailbox.dispatch_non_interrupting(&request));
+    assert!(futures::poll!(&mut sending).is_pending());
+    assert_eq!(inbox.queue().selected_input_ids().len(), 1);
+    mailbox
+        .finish_attempt(&old, UserInputAttemptOutcome::Failed)
+        .await;
+    assert_eq!(
+        sending.await.unwrap().results[0].state,
+        UserInputState::Dispatching
+    );
+
+    let next = mailbox.reserve_run().expect("prompt survived late failure");
+    assert!(next.is_direct_prompt());
+    assert!(
+        mailbox
+            .attach_attempt(&next, CancellationToken::new())
+            .await
+    );
+    deliver_only_input(&mailbox, &inbox, &later).await;
+}
+
+#[tokio::test]
 async fn failed_attempt_waits_for_stdio_selection_but_stop_can_revoke_it() {
     for stop in [false, true] {
         let (mailbox, inbox) = make_mailbox();
@@ -277,6 +383,194 @@ async fn failed_attempt_preserves_later_stdio_selection_but_stop_revokes_it() {
             .await;
         assert!(mailbox.reserve_run().is_none(), "A must not auto-retry");
     }
+}
+
+#[tokio::test]
+async fn failed_reclaim_never_sends_the_old_input_with_a_later_stdio_prompt() {
+    for retry in [true, false] {
+        let resources = MockSessionResources::new();
+        let (mailbox, queue) = make_mock_mailbox(Arc::clone(&resources));
+        let a = make_input(&mailbox, "A");
+        mailbox.enqueue(&a).await.unwrap();
+        let current = mailbox.reserve_run().unwrap();
+        assert!(
+            mailbox
+                .attach_attempt(&current, CancellationToken::new())
+                .await
+        );
+        let old_id = queue.producer().selected_input_ids()[0];
+        let b = make_input(&mailbox, "B");
+        mailbox.enqueue(&b).await.unwrap();
+        mailbox
+            .dispatch_non_interrupting(&make_dispatch(&mailbox, &[&b]))
+            .await
+            .unwrap();
+
+        // 只让收尾的查询失败。存储恢复后，B 的真实 Receive 必须只移交 B。
+        resources.fail_next_mq_queries(1);
+        mailbox
+            .finish_attempt(&current, UserInputAttemptOutcome::Failed)
+            .await;
+        let next = mailbox.reserve_run().expect("B still has authority");
+        assert!(
+            mailbox
+                .attach_attempt(&next, CancellationToken::new())
+                .await
+        );
+        let batch = queue.drain_all_async().await;
+        assert_eq!(batch.len(), 1);
+        let id = batch[0].message().unwrap().id();
+        assert_eq!(id.as_uuid().to_string(), b.input_id);
+        assert!(!queue.history_contains(old_id).await.unwrap());
+        mailbox.mark_claimed(&[id]).await;
+        mailbox.mark_delivered(&[(id, b.content)]).await;
+        mailbox
+            .finish_attempt(&next, UserInputAttemptOutcome::Completed)
+            .await;
+        assert!(mailbox.reserve_run().is_none());
+
+        if retry {
+            mailbox
+                .dispatch(&make_dispatch(&mailbox, &[&a]))
+                .await
+                .unwrap();
+            let batch = queue.drain_all_async().await;
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].message().unwrap().id(), old_id);
+            assert!(queue.history_contains(old_id).await.unwrap());
+        } else {
+            mailbox.refresh_from_store().await.unwrap();
+            assert_eq!(
+                record_state(&mailbox, &a.input_id),
+                Some((UserInputState::Queued, false))
+            );
+            let receipt = mailbox
+                .take_back(&TakeBackUserInputRequest {
+                    session_id: a.session_id,
+                    generation: a.generation,
+                    command_id: uuid::Uuid::now_v7().to_string(),
+                    input_id: a.input_id,
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt.taken_back.unwrap().content, a.content);
+            assert!(!queue.history_contains(old_id).await.unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_explicit_keepgoing_resumes_a_stopped_prompt() {
+    let (mailbox, inbox) = make_mailbox();
+    let original = make_input(&mailbox, "paused");
+    mailbox.enqueue(&original).await.unwrap();
+    mailbox.stop().await;
+    mailbox.stop().await;
+
+    let task = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    assert!(inbox.queue().selected_input_ids().is_empty());
+    mailbox
+        .finish_attempt(&task, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
+
+    let later = make_input(&mailbox, "new prompt");
+    mailbox.enqueue(&later).await.unwrap();
+    let next = mailbox.reserve_run().unwrap();
+    assert!(
+        mailbox
+            .attach_attempt(&next, CancellationToken::new())
+            .await
+    );
+    deliver_only_input(&mailbox, &inbox, &later).await;
+    mailbox
+        .finish_attempt(&next, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
+
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), true)
+        .await
+        .unwrap();
+    deliver_only_input(&mailbox, &inbox, &original).await;
+}
+
+#[tokio::test]
+async fn stopped_selection_is_not_eligible_when_an_independent_task_wakes() {
+    let (mailbox, inbox) = make_mailbox();
+    let ticket = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    let a = make_input(&mailbox, "stopped selection");
+    let b = make_input(&mailbox, "unselected Steer");
+    for input in [&a, &b] {
+        mailbox.enqueue_at_tool_boundary(input).await.unwrap();
+    }
+    mailbox
+        .dispatch(&make_dispatch(&mailbox, &[&a]))
+        .await
+        .unwrap();
+    let old_id = inbox.queue().selected_input_ids()[0];
+    mailbox.stop().await;
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+        .await;
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    mailbox.select_tool_boundary_inputs().await.unwrap();
+    deliver_only_input(&mailbox, &inbox, &b).await;
+    assert!(!inbox
+        .queue_for_test()
+        .history_contains(old_id)
+        .await
+        .unwrap());
+    assert_eq!(
+        record_state(&mailbox, &a.input_id),
+        Some((UserInputState::Queued, false))
+    );
+}
+
+#[tokio::test]
+async fn dispatch_query_finishing_after_stop_never_republishes_the_selection() {
+    let (mailbox, inbox) = make_mailbox();
+    let ticket = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    let input = make_input(&mailbox, "old command");
+    mailbox.enqueue_at_tool_boundary(&input).await.unwrap();
+    let request = make_dispatch(&mailbox, &[&input]);
+    let queue = inbox.queue_for_test();
+    let (entered, release) = queue.gate_next_query();
+    let mut dispatch = Box::pin(mailbox.dispatch(&request));
+    assert!(futures::poll!(&mut dispatch).is_pending());
+    entered.await.unwrap();
+    mailbox.stop().await;
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+        .await;
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+
+    release.send(()).unwrap();
+    let result = futures::poll!(&mut dispatch);
+    assert!(
+        queue.drain_all_async().await.is_empty(),
+        "the old send cannot reach Receive"
+    );
+    let receipt = match result {
+        std::task::Poll::Ready(result) => result.unwrap(),
+        std::task::Poll::Pending => dispatch.await.unwrap(),
+    };
+    assert_eq!(receipt.results[0].state, UserInputState::Queued);
 }
 
 #[tokio::test]

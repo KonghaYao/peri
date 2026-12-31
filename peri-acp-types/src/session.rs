@@ -40,7 +40,7 @@ pub use mq::{
 #[doc(hidden)]
 pub use mq_memory::InMemoryMqStore;
 pub use queue::{
-    MessageKind, MessageQueue, MessageSource, ProducerQueue, QueueClosed, QueueOwner,
+    MessageKind, MessageQueue, MessageSource, PreparedSend, ProducerQueue, QueueClosed, QueueOwner,
     QueuedMessage, QueuedPayload, ReceivePermit,
 };
 pub use queue_policy::{

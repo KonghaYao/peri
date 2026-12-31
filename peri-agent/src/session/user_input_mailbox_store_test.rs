@@ -1,5 +1,5 @@
-/// [回归] 同一 input_id 的并发 enqueue 都通过前置指纹检查时，MQ 的 Existing
-/// 只比较正文/原稿；选择不同必须按身份冲突拒绝，不能返回先到者的成功回执。
+/// 并发 enqueue 都通过前置指纹检查时，即使旧后端误报 Existing，
+/// 选择不同也必须拒绝，不能返回先到者的成功回执。
 #[tokio::test]
 async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
     let (mailbox, inbox) = make_mailbox();

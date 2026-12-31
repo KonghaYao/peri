@@ -145,12 +145,15 @@ fn merge_store_entries(
             );
             continue;
         };
-        if state
+        if let Some(record) = state
             .records
-            .iter()
-            .any(|record| record.input_id == input_id)
-            || state.terminal_identities.contains_key(&entry.id.as_uuid())
+            .iter_mut()
+            .find(|record| record.input_id == input_id)
         {
+            changed |= record.confirm_pending();
+            continue;
+        }
+        if state.terminal_identities.contains_key(&entry.id.as_uuid()) {
             continue;
         }
         let seq = state.next_record_seq();

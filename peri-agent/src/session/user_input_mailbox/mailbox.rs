@@ -86,6 +86,10 @@ pub(super) enum InputAdmission {
     Steer,
     /// 仅有待发事实，须等用户重新选择。
     Draft,
+    /// 已收回发送许可。只有原 Prompt 可以在用户显式“继续”时恢复。
+    Revoked {
+        resume_prompt: bool,
+    },
 }
 
 /// 运行期调度记录；正文与原稿是投影缓存，对账仍以 MQ 查询结果为准。
@@ -111,6 +115,31 @@ pub(super) struct InputRecord {
 }
 
 impl InputRecord {
+    pub(super) fn live_dispatch(&self) -> bool {
+        self.state == UserInputState::Dispatching
+            && !matches!(self.admission, InputAdmission::Revoked { .. })
+    }
+
+    pub(super) fn confirm_pending(&mut self) -> bool {
+        if self.state != UserInputState::Dispatching
+            || !matches!(self.admission, InputAdmission::Revoked { .. })
+        {
+            return false;
+        }
+        self.state = UserInputState::Queued;
+        true
+    }
+
+    pub(super) fn reselect(&mut self) {
+        if let InputAdmission::Revoked { resume_prompt } = self.admission {
+            self.admission = if resume_prompt {
+                InputAdmission::Prompt
+            } else {
+                InputAdmission::Draft
+            };
+        }
+    }
+
     pub(super) fn awaiting_tool_boundary(&self, ticket: Option<&UserInputRunTicket>) -> bool {
         self.state == UserInputState::Queued
             && ticket.is_some()
@@ -273,7 +302,7 @@ impl UserInputMailbox {
             .lock()
             .records
             .iter()
-            .any(|record| record.state == UserInputState::Dispatching && record.handed_off)
+            .any(|record| record.live_dispatch() && record.handed_off)
     }
 
     pub(crate) fn is_managed_attempt(&self) -> bool {
@@ -315,9 +344,11 @@ impl UserInputMailbox {
 
     fn selected_steer_ids(&self, state: &MailboxState, missing: &[MessageId]) -> Vec<MessageId> {
         let ticket = state.running_ticket();
-        if !state.records.iter().any(|record| {
-            record.state == UserInputState::Dispatching || record.awaiting_tool_boundary(ticket)
-        }) {
+        if !state
+            .records
+            .iter()
+            .any(|record| record.live_dispatch() || record.awaiting_tool_boundary(ticket))
+        {
             return Vec::new();
         }
         let selected = self.inbox.queue().selected_input_ids();
@@ -327,7 +358,7 @@ impl UserInputMailbox {
             .filter_map(|record| {
                 let id = MessageId::from(uuid::Uuid::parse_str(&record.input_id).ok()?);
                 let pending = record.awaiting_tool_boundary(ticket)
-                    || (record.state == UserInputState::Dispatching && selected.contains(&id));
+                    || (record.live_dispatch() && selected.contains(&id));
                 (pending && !missing.contains(&id)).then_some(id)
             })
             .collect()
@@ -365,7 +396,7 @@ impl Drop for ModelRequestGuard {
         let selected = self.mailbox.inbox.queue().selected_input_ids();
         if !selected.is_empty()
             && state.records.iter().any(|record| {
-                record.state == UserInputState::Dispatching
+                record.live_dispatch()
                     && !record.direct_prompt
                     && !record.handed_off
                     && super::state::matches_id(record, &selected)
