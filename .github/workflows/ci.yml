@@ -64,7 +64,9 @@ jobs:
               run: python3 scripts/ci-verified-pr.py ci
 
             - name: Test developer launchers
-              run: python scripts/test-mise-dev.py
+              run: |
+                  python scripts/test-mise-dev.py
+                  python scripts/test-mise-quick.py
 
             - name: Test Cargo patch cache helper
               run: python3 scripts/test-prepare-patch-cache.py
