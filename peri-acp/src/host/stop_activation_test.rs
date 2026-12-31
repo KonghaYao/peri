@@ -541,7 +541,29 @@ async fn stopped_shell_stays_live_without_holding_the_next_answer_open() {
     .await
     .unwrap();
     assert_eq!(reply["stopReason"], "end_turn");
-    harness._mock.assert_async().await;
+    // 模型端点也接受辅助请求。按本轮写入的回答和发给客户端的终态核对交付。
+    let history = harness
+        .cfg
+        .session_resources
+        .load_session_history(id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter_map(|payload| payload.as_message())
+            .filter(|msg| matches!(msg, BaseMessage::Ai { .. }) && msg.content() == "done")
+            .count(),
+        1,
+        "新一轮只能提交一次回答"
+    );
+    let events = harness.recorded.notifications();
+    let mut ends = events.iter().filter(|(method, params)| {
+        method == "session/update" && params["update"]["stopReason"] == "end_turn"
+    });
+    let (_, end) = ends.next().expect("新一轮必须发布终态");
+    assert_eq!(end["_meta"]["peri.pendingContinuation"], false);
+    assert!(ends.next().is_none(), "同一轮不得重复发布终态");
     assert!(manager.requires_live_host());
     assert!(manager.expects_delivery());
     assert!(!probe.pending_continuation(id).await);
