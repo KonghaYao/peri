@@ -42,7 +42,7 @@ V4 增加 builtin 装配模式，V5 另存启用段落键；V1–V4 继续可读
 
 段落来源、ID 和 `(zone, order)` 必须确定且唯一。Cached 段只接受静态正文。覆盖文本在冻结准入点检查单段及总量、空内容、模板占位符和保留控制字。非法覆盖保留内置段并记录来源。恢复旧覆盖时用同样的渲染校验，不改变已保存快照。摘要提交后的整份刷新例外：任何 `sanitize_section_overrides` 拒绝项都使整份刷新失败并保留旧快照，不采用准入时的逐段降级。
 
-`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 只用于 Peri 内部跨字符串传递缓存分界。Anthropic 在合法单分界上拆分静态/动态 system 块；重复分界剥离并禁用显式 breakpoint。其他 adapter 保持字节顺序并剥离控制字。外部指令、逐请求贡献和 env 均位于分界之后。已发布摘要的刷新改变 base system 与环境、形成新的提示词代次，可能使 provider 缓存前缀失效；实际命中缓存由 provider 决定。
+`SYSTEM_PROMPT_DYNAMIC_BOUNDARY` 只用于 Peri 内部跨字符串传递缓存分界。Anthropic 在合法单分界上拆分静态/动态 system 块；重复分界剥离并禁用显式 breakpoint。其他 adapter 保持字节顺序并剥离控制字。外部指令、逐请求贡献和 env 均位于分界之后。已发布摘要的刷新形成新的提示词代次；内容未变时重建的 base system 与环境字节不变，不会更换 provider 缓存前缀；内容实际变化时才会改变并可能使前缀缓存失效。实际命中缓存由 provider 决定。
 
 核对时可以从真实请求确认工具关闭后段落与绑定均撤下、外部正文仅出现一次、派生 ID 正确、wire 不含控制字。[缓存边界测试](../../peri-acp/tests/prompt_cache_boundary.rs) · [模型协议](06-model-adapters.md)
 

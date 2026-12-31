@@ -549,6 +549,54 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
     assert!(!next.system_prompt().contains("OLD_ROLE"));
 }
 
+/// [回归测试] 摘要后的冻结刷新在输入不变时必须保持字节不变，避免打断 provider 前缀缓存。
+#[tokio::test]
+#[serial]
+async fn full_compact_rebuild_keeps_bytes_when_sources_are_unchanged() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mgr = make_manager(&tmp).await;
+    let base = crate::session::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                enabled_sections: ["persona".to_owned()].into(),
+                ..Default::default()
+            })
+            .build(),
+        None,
+    );
+    let instructions = peri_acp_types::workspace_resources::ProjectInstructionSnapshot {
+        main: Some("STABLE_MAIN".to_owned()),
+        local: Some("STABLE_LOCAL".to_owned()),
+    };
+    let docs: std::collections::HashMap<String, String> =
+        [("persona".to_owned(), "STABLE_PERSONA".to_owned())].into();
+    let skills = [rebuild_skill("stable-skill")];
+    let first = mgr
+        .rebuild_after_full(
+            &base,
+            "/tmp/frozen-stable",
+            Some("zh-CN".to_owned()),
+            instructions.clone(),
+            docs.clone(),
+            &skills,
+        )
+        .unwrap();
+    let second = mgr
+        .rebuild_after_full(
+            &first,
+            "/tmp/frozen-stable",
+            Some("zh-CN".to_owned()),
+            instructions,
+            docs,
+            &skills,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::session::frozen_snapshot::encode_frozen_snapshot(&first).unwrap(),
+        crate::session::frozen_snapshot::encode_frozen_snapshot(&second).unwrap()
+    );
+}
+
 /// [回归测试] legacy 派生环境重建必须保留刷新句柄，真实 stage 触发后产 V5 并清 legacy 标记。
 #[tokio::test]
 #[serial]

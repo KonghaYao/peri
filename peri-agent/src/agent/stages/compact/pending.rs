@@ -142,6 +142,7 @@ impl PendingCompact {
         ctx: &StageContext,
         config: &CompactConfig,
         required_saving: u64,
+        min_window_gain: u64,
     ) -> AgentResult<bool> {
         let Some(worker) = ctx.compact.compact_llm.clone() else {
             return Ok(false);
@@ -167,6 +168,7 @@ impl PendingCompact {
                 limit,
                 required_saving,
                 &rejected,
+                min_window_gain,
             )?
             else {
                 return Ok(false);

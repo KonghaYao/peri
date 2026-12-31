@@ -6,6 +6,10 @@ use crate::agent::stages::{CompactInput, CompactOutput, StageContext};
 use crate::error::{AgentError, AgentResult};
 use crate::session::MessageTranscript;
 
+/// A proactive summary must reclaim at least a tenth of the window. Smaller
+/// rewrites would break the provider prompt cache without buying real headroom.
+const MIN_PROACTIVE_GAIN_DIVISOR: u64 = 10;
+
 pub async fn run_compact(input: CompactInput) -> AgentResult<CompactOutput> {
     run_compact_core(input).await
 }
@@ -69,7 +73,7 @@ pub(crate) fn guard_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
         if ctx
             .compact
             .pending_compact
-            .start(ctx, config, estimate.saturating_sub(available))?
+            .start(ctx, config, estimate.saturating_sub(available), 0)?
         {
             return Err(AgentError::CompactPending);
         }
@@ -149,10 +153,20 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
                 .unwrap_or(0)
                 .saturating_sub(available)
         };
-        let scheduled = ctx
-            .compact
-            .pending_compact
-            .start(ctx, config, required_saving)?;
+        let min_window_gain = if over {
+            0
+        } else {
+            ctx.compact
+                .context_budget
+                .as_ref()
+                .filter(|budget| budget.context_window > 0)
+                .map(|budget| u64::from(budget.context_window).div_ceil(MIN_PROACTIVE_GAIN_DIVISOR))
+                .unwrap_or(0)
+        };
+        let scheduled =
+            ctx.compact
+                .pending_compact
+                .start(ctx, config, required_saving, min_window_gain)?;
         if over {
             if ctx.session.turn.is_cancelled() {
                 return Err(AgentError::Interrupted);
@@ -160,7 +174,10 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
             if scheduled {
                 return Err(AgentError::CompactPending);
             }
-            return Err(blocked(ctx,"No safe, smaller history segment is available. Pending inputs and protected evidence cannot be removed."));
+            return Err(blocked(
+                ctx,
+                "No safe, smaller history segment is available. Pending inputs and protected evidence cannot be removed.",
+            ));
         }
     }
     Ok(CompactOutput { compacted: false })
@@ -182,7 +199,7 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
                 if ctx
                     .compact
                     .pending_compact
-                    .start(ctx, config, tokens - available)?
+                    .start(ctx, config, tokens - available, 0)?
                 {
                     return Err(AgentError::CompactPending);
                 }

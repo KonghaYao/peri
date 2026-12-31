@@ -110,9 +110,11 @@ pub(super) const WORKSPACE_CAPABILITY_TOOLS: &[CapabilityTool] = &[
             "List a directory / check structure → `{{name}}` (atomic, cross-platform, structured). Prefer `{{name}}` when entries are needed as data, `Bash ls -la` for quick one-shot human-readable output; avoid `mkdir`/`test -d` via `Bash`.",
         )
     ),
+    // Bash reports its own typed terminal execution evidence; completed
+    // exchanges are receipts, not recomputable output.
     direct!(
         "Bash",
-        ContextRetention::PreviewOnly,
+        ContextRetention::SideEffectReceipt,
         false,
         Some(
             "Run a shell command → `{{name}}` ({{title}}). Prefer the purpose-built tools above when applicable: they give structured output and enforce permission rules.",

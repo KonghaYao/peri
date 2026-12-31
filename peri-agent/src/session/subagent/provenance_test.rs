@@ -161,6 +161,7 @@ async fn compact(session: &Arc<Session>, _cwd: &str) {
         &tools,
         u64::MAX,
         0,
+        0,
     )
     .unwrap()
     .unwrap();

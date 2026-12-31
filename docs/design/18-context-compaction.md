@@ -16,15 +16,17 @@
 
 配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。自动阈值 `auto_compact_threshold` 默认为窗口的 95%。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值统计 transcript 自有与继承区的 reserved bytes，不能推断进程 RSS。关闭自动触发仍恢复已提交的摘要和旧投影。
 
+尚未超窗的主动摘要还要求候选选段在扣除最小摘要行后至少回收完整窗口的十分之一；不足时不启动任务并沿用当前视图，避免为很小的收益频繁替换历史、打断 provider 前缀缓存。已超窗的压缩不受该门槛约束，只要求能关闭超窗缺口或取得可继续迭代的进展。
+
 ## 选区、首次处理与工具配对
 
-[选段器](../../peri-agent/src/agent/compact_v2/selection.rs) 读取当前会话已提交且有效的自有历史。继承区只读。仍生效的要求、用户原话、提醒、未确认输入、错误、不可替代的证据和跨消息依赖形成边界。含未知工具、不可复算结果、重复调用身份、不完整调用或原生回放状态的交换留在原处。可复算工具的一批调用必须和所有成功结果一并入选。显式排除工具或更严的保留策略优先。
+[选段器](../../peri-agent/src/agent/compact_v2/selection.rs) 读取当前会话已提交且有效的自有历史。继承区只读。仍生效的要求、用户原话、提醒、未确认输入、错误、不可替代的证据和跨消息依赖形成边界。含未知工具、无执行证据或未终态的副作用结果、重复调用身份、不完整调用或原生回放状态的交换留在原处。可复算工具的一批调用必须和所有成功结果一并入选；成功的副作用收据在携带 typed 终态（`Completed`、`Failed`、`Cancelled`、`TimedOut`）时也可入选，运行中、状态未知或缺少执行证据的结果不得入选。显式排除工具或更严的保留策略优先。
 
 `folder_operations` 支持创建目录。审批可以改写参数，仅凭历史中的原始请求无法证明执行时只读，因此完整保留该工具的回执。内置 `monitor_read` 成功读取后会推进恢复游标，事件可能过期，已读页面按任务状态保留。
 
 一次只选择一个连续区间。开头的约束可跳过，段内遇到保护边界即分开计算。例如只读要求后有两批可复算交换，第二批还没被主模型处理，随后有新补充。此时只能替换第一批。摘要期间收到的后续输入按原顺序留在第二批和补充之后。
 
-相邻的两批交换都可替换、但摘要模型一次只能容纳一批时，先处理能节省空间的前一批。否则后一批的摘要会把前一批的末条回执固定为位置依据，后续无法再压缩这批交换。不同保护边界之间仍分别比较可节省的空间。
+相邻的两批交换都可替换、但摘要模型一次只能容纳一批时，先处理能节省空间的前一批。否则后一批的摘要会把前一批的末条回执固定为位置依据，后续无法再压缩这批交换。不同保护边界之间仍分别比较可节省的空间；净收益相同的候选优先更靠后的区间，使选段之前的历史保持原字节，尽量保留 provider 前缀缓存。
 
 [请求回执](../../peri-agent/src/session/transcript/coverage.rs) 由最终请求的来源 ID 和实际内容版本产生，随有效模型响应一起提交。替换一条回复时，原先已经确认的段外输入回执随摘要保存。摘要本身不签发新的确认。回退和恢复重新核对版本。
 
@@ -48,7 +50,7 @@ SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/
 
 刷新绑定要求项目指令面（`AgentsMdMiddleware`）未关闭且不是上述冷恢复隐藏子线程；读取只接受 Unix 本地已连接的可信 builtin workspace，非 Unix、远端 Workspace 或不可用的 builtin workspace 都使整份刷新失败。项目指令经 `index`、`main`、`local` 无缓存读取并验证来源与摘要；启用的 MetaHarness 段落只按 `enabled_sections` 重读正文，技能目录重新发现。刷新当天、当前配置语言、当前 cwd 和本地探测结果用于重渲染 `system_prompt` 与环境块。内容域重建 `system_prompt`、`environment_prompt`、`claude_md`/`claude_local_md`、`skill_summary`、日期、语言、`runtime_env` 与已启用段落正文；策略域沿用 `external_instructions`、`disabled_middlewares`、`beta_flags`、`builtin_assembly_mode` 与 MetaHarness 行为开关/`enabled_sections`。确认删除或空项目文档清空对应贡献，缺失段落回落内置；读取、来源、摘要、覆盖准入、编解码任一失败均放弃整份候选，任何 `sanitize_section_overrides` 拒绝项也使整份刷新失败。
 
-快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已发布摘要后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；attempt 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。新快照在同一 attempt 的下一次请求通过 `LiveFrozenSnapshot` 生效；当前 attempt 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次，可能使 provider 缓存前缀失效；压缩预估只读取静态部分。Reason 构造请求时固定一次项目指令、技能摘要等动态内容，最终预算检查与发送使用同一份内容。已有用量基线时仅计入新的增长。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
+快照分三层：持久基线 `threads.frozen_context` 字节在准入时 write-once，只有已发布摘要后的刷新按原字节 CAS 替换整份 V5 快照且不改 `updated_at`；宿主热态 `SessionState.frozen` 可叠加部署运行态收紧，不落盘；attempt 级 `LiveFrozenSnapshot` 只在进程内传播当前已发布结果，不持久化，也不被已有子线程继承。候选构建、校验或 CAS 冲突保留旧持久快照并仅告警，不撤销历史，也不发布局部结果；CAS 成功后若热态目标已关闭、正在关闭或代次变化而拒绝热替换，持久新值保留、不回滚并告警。新快照在同一 attempt 的下一次请求通过 `LiveFrozenSnapshot` 生效；当前 attempt 的请求与估算读取同一份快照，不设项目指令 overlay。刷新形成新的提示词代次；内容未变时重渲染得到的 system 前缀字节不变，不会更换 provider 缓存前缀，只有内容实际变化时才可能使 provider 缓存前缀失效。压缩预估只读取静态部分。Reason 构造请求时固定一次项目指令、技能摘要等动态内容，最终预算检查与发送使用同一份内容。已有用量基线时仅计入新的增长。冷恢复和之后的 fork 取最新持久值。父会话刷新后新建的 child / workflow 取直接父线程最新已保存（本宿主 live 已发布）快照，workflow 每次 run 启动读取本宿主最新 live 已发布快照（冷恢复时读当前已保存字节）并在 run 内定格；已有子线程、运行中 Workflow、旧 fork 独立保留旧值，新 child 继承直接父线程已保存的字节并保持根归属校验；恢复时的运行态限制不写入 V5。V1–V4 可解码；成功刷新统一写出 V5，V4 只以已有 `section_overrides` 键作为兼容启用集合，不猜测新启用段落；V5 的 `enabled_sections` 保存准入时全部启用的 `SECTION_IDS`（含当时无文档的段落）。
 
 ## 旧投影与归档兼容
 

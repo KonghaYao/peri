@@ -391,6 +391,40 @@ async fn over_window_yields_then_resumes_without_another_prompt() {
 }
 
 #[tokio::test]
+async fn over_window_reasoning_turns_yield_to_compaction_instead_of_blocking() {
+    use crate::messages::{ContentBlock, MessageContent, ToolCallRequest};
+    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
+    {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::ai_with_tool_calls(
+            MessageContent::Blocks(vec![ContentBlock::Reasoning {
+                text: "inspect the generated data before summarizing".into(),
+                signature: None,
+            }]),
+            vec![ToolCallRequest::new("call", "Work", serde_json::json!({}))],
+        ));
+        history.append(BaseMessage::tool_result(
+            "call",
+            "background ".repeat(2_000),
+        ));
+        let receipt = history
+            .request_receipt(&history.visible_model_messages().unwrap())
+            .unwrap();
+        let mut consumer = BaseMessage::ai("inspected");
+        receipt.bind(&mut consumer);
+        history.append(consumer);
+    }
+    let result = crate::agent::stages::run_react_loop(ctx, 8).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert!(worker.calls.load(Ordering::SeqCst) >= 1);
+    assert!(main
+        .requests
+        .lock()
+        .first()
+        .is_some_and(|request| request.iter().any(|m| m.content().contains("RECOVERED"))));
+}
+
+#[tokio::test]
 async fn stop_during_yield_never_restarts_the_request_or_cancels_the_job() {
     let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
     ctx.session
@@ -498,7 +532,7 @@ fn only_completed_builtin_exchanges_can_leave_the_active_view() {
         let mut ai = BaseMessage::ai("inspected");
         receipt.bind(&mut ai);
         history.append(ai);
-        let candidate = Segment::capture(&history, &config, &tools, u64::MAX, 0).unwrap();
+        let candidate = Segment::capture(&history, &config, &tools, u64::MAX, 0, 0).unwrap();
         assert_eq!(
             candidate.is_some(),
             status == ToolExecutionStatus::Completed,
@@ -547,7 +581,7 @@ fn folder_creation_receipt_protects_the_whole_read_batch() {
     history.append(ai);
     let protected = history.compact_protected_ids();
     assert!(!protected.contains(&folder) && !protected.contains(&read));
-    assert!(Segment::capture(&history, &config, &tools, u64::MAX, 0)
+    assert!(Segment::capture(&history, &config, &tools, u64::MAX, 0, 0)
         .unwrap()
         .is_none());
 }
@@ -561,7 +595,7 @@ fn summary_must_shrink_the_exact_segment_and_cannot_cross_a_barrier() {
     let first = history.append(BaseMessage::ai("x".repeat(8000)));
     let barrier = history.append(BaseMessage::human("active constraint"));
     history.append(BaseMessage::ai("y".repeat(5000)));
-    let (segment, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 0)
+    let (segment, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 0, 0)
         .unwrap()
         .unwrap();
     assert_eq!(messages.len(), 1);
@@ -579,6 +613,189 @@ fn summary_must_shrink_the_exact_segment_and_cannot_cross_a_barrier() {
     assert_eq!(history.visible_messages().len(), 3);
 }
 
+#[test]
+fn reasoning_blocks_do_not_exclude_a_recomputable_exchange_from_selection() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    use crate::messages::{ContentBlock, MessageContent, ToolCallRequest};
+    let mut history = crate::session::transcript::MessageTranscript::new();
+    let config = CompactConfig::default();
+    let mut tools = Retention::new();
+    tools.insert("work".into(), crate::tools::ContextRetention::Recomputable);
+    let ai = history.append(BaseMessage::ai_with_tool_calls(
+        MessageContent::Blocks(vec![ContentBlock::Reasoning {
+            text: "consider the workspace before calling the tool".into(),
+            signature: Some("signed-thinking".into()),
+        }]),
+        vec![ToolCallRequest::new("call", "Work", serde_json::json!({}))],
+    ));
+    let result = history.append(BaseMessage::tool_result(
+        "call",
+        "historical data ".repeat(500),
+    ));
+    let receipt = history
+        .request_receipt(&history.visible_model_messages().unwrap())
+        .unwrap();
+    let mut consumer = BaseMessage::ai_with_tool_calls(
+        "inspected",
+        vec![ToolCallRequest::new(
+            "pending",
+            "Work",
+            serde_json::json!({}),
+        )],
+    );
+    receipt.bind(&mut consumer);
+    history.append(consumer);
+    let (_, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 0, 0)
+        .unwrap()
+        .expect("a completed recomputable exchange with thinking content is selectable");
+    assert_eq!(
+        messages.iter().map(BaseMessage::id).collect::<Vec<_>>(),
+        [ai, result]
+    );
+}
+
+#[test]
+fn side_effect_receipts_require_typed_terminal_evidence() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    use crate::messages::ToolCallRequest;
+    use crate::tools::{ContextRetention, ToolExecutionEvidence, ToolExecutionStatus};
+    for (execution, selectable) in [
+        (None, false),
+        (Some(ToolExecutionStatus::Running), false),
+        (Some(ToolExecutionStatus::RunningAfterTimeout), false),
+        (Some(ToolExecutionStatus::Completed), true),
+        (Some(ToolExecutionStatus::Failed), true),
+    ] {
+        let mut history = crate::session::transcript::MessageTranscript::new();
+        let config = CompactConfig::default();
+        let tools = Retention::from([("bash".into(), ContextRetention::SideEffectReceipt)]);
+        history.append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![ToolCallRequest::new("call", "Bash", serde_json::json!({}))],
+        ));
+        let evidence = execution.map(|status| ToolExecutionEvidence {
+            status,
+            exit_code: None,
+            output_ref: None,
+            output_truncated: false,
+            task_id: None,
+        });
+        history.append(BaseMessage::tool_result_with_execution(
+            "call",
+            "historical output ".repeat(500),
+            false,
+            evidence,
+        ));
+        let receipt = history
+            .request_receipt(&history.visible_model_messages().unwrap())
+            .unwrap();
+        let mut consumer = BaseMessage::ai_with_tool_calls(
+            "inspected",
+            vec![ToolCallRequest::new(
+                "pending",
+                "Bash",
+                serde_json::json!({}),
+            )],
+        );
+        receipt.bind(&mut consumer);
+        history.append(consumer);
+        let captured = Segment::capture(&history, &config, &tools, u64::MAX, 0, 0).unwrap();
+        assert_eq!(
+            captured.is_some(),
+            selectable,
+            "execution status {execution:?}"
+        );
+    }
+}
+
+#[test]
+fn configured_retention_only_adds_protection() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    use crate::messages::ToolCallRequest;
+    use crate::tools::{ContextRetention, ToolExecutionEvidence, ToolExecutionStatus};
+    let mut history = crate::session::transcript::MessageTranscript::new();
+    let tools = Retention::from([("bash".into(), ContextRetention::SideEffectReceipt)]);
+    history.append(BaseMessage::ai_with_tool_calls(
+        "",
+        vec![ToolCallRequest::new("call", "Bash", serde_json::json!({}))],
+    ));
+    history.append(BaseMessage::tool_result_with_execution(
+        "call",
+        "historical output ".repeat(500),
+        false,
+        Some(ToolExecutionEvidence {
+            status: ToolExecutionStatus::Completed,
+            exit_code: Some(0),
+            output_ref: None,
+            output_truncated: false,
+            task_id: None,
+        }),
+    ));
+    let receipt = history
+        .request_receipt(&history.visible_model_messages().unwrap())
+        .unwrap();
+    let mut consumer = BaseMessage::ai_with_tool_calls(
+        "inspected",
+        vec![ToolCallRequest::new(
+            "pending",
+            "Bash",
+            serde_json::json!({}),
+        )],
+    );
+    receipt.bind(&mut consumer);
+    history.append(consumer);
+    let retained = |config: CompactConfig| {
+        Segment::capture(&history, &config, &tools, u64::MAX, 0, 0)
+            .unwrap()
+            .is_some()
+    };
+    assert!(retained(CompactConfig::default()));
+    let excluded = CompactConfig {
+        excluded_tools: vec!["bash".into()],
+        ..CompactConfig::default()
+    };
+    assert!(!retained(excluded));
+    for policy in [
+        ContextRetention::PreviewOnly,
+        ContextRetention::Preserve,
+        ContextRetention::Recomputable,
+    ] {
+        let mut configured = CompactConfig::default();
+        configured.tool_retention_map.insert("bash".into(), policy);
+        assert!(!retained(configured), "{policy:?}");
+    }
+    let mut same = CompactConfig::default();
+    same.tool_retention_map
+        .insert("bash".into(), ContextRetention::SideEffectReceipt);
+    assert!(retained(same));
+}
+
+#[test]
+fn proactive_gain_gate_and_later_window_protect_the_prompt_prefix() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    let config = CompactConfig::default();
+    let tools = Retention::new();
+    let mut history = crate::session::transcript::MessageTranscript::new();
+    let early = history.append(BaseMessage::ai("a".repeat(4_000)));
+    let barrier = history.append(BaseMessage::human("active constraint"));
+    let late = history.append(BaseMessage::ai("b".repeat(4_000)));
+    let (_, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 0, 0)
+        .unwrap()
+        .unwrap();
+    // Equal candidates keep the longer prefix byte-identical.
+    assert_eq!(
+        messages.iter().map(BaseMessage::id).collect::<Vec<_>>(),
+        [late]
+    );
+    assert!(
+        Segment::capture(&history, &config, &tools, u64::MAX, 0, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert!(history.get(early).is_some());
+    assert!(history.get(barrier).is_some());
+}
+
 #[tokio::test]
 async fn an_append_at_the_commit_ack_boundary_survives_publication() {
     use crate::agent::compact_v2::selection::{Retention, Segment};
@@ -594,7 +811,7 @@ async fn an_append_at_the_commit_ack_boundary_survives_publication() {
     let old = transcript.append(BaseMessage::ai("working notes ".repeat(300)));
     let config = CompactConfig::default();
     let tools = Retention::new();
-    let (segment, _) = Segment::capture(&transcript, &config, &tools, u64::MAX, 0)
+    let (segment, _) = Segment::capture(&transcript, &config, &tools, u64::MAX, 0, 0)
         .unwrap()
         .unwrap();
     let shared = Arc::new(parking_lot::RwLock::new(transcript));
@@ -651,8 +868,11 @@ async fn over_window_can_make_progress_on_distinct_ranges_without_spending_anoth
     assert_eq!(inputs.len(), 2);
     let a = serde_json::to_string(&inputs[0]).unwrap();
     let b = serde_json::to_string(&inputs[1]).unwrap();
-    assert!(a.contains("xxxxxxxxx") && !a.contains("yyyyyyyyy"));
-    assert!(b.contains("yyyyyyyyy") && !b.contains("xxxxxxxxx"));
+    let (x, y) = (
+        |s: &str| s.contains("xxxxxxxxx") && !s.contains("yyyyyyyyy"),
+        |s: &str| s.contains("yyyyyyyyy") && !s.contains("xxxxxxxxx"),
+    );
+    assert!((x(&a) && y(&b)) || (y(&a) && x(&b)));
 }
 
 #[tokio::test]
@@ -765,7 +985,7 @@ fn failed_ranges_are_versioned_and_never_count_toward_required_savings() {
     let config = CompactConfig::default();
     let tools = Retention::new();
     let select = |history: &MessageTranscript, rejected: &RejectedRanges, saving| {
-        Segment::capture_excluding(history, &config, &tools, u64::MAX, saving, rejected).unwrap()
+        Segment::capture_excluding(history, &config, &tools, u64::MAX, saving, rejected, 0).unwrap()
     };
     let (segment, messages) = select(&history, &rejected, 0).unwrap();
     assert_eq!(messages[0].id(), first);

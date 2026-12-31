@@ -694,6 +694,7 @@ async fn archived_skill_body_is_absent_and_the_first_request_requires_reload() {
         &retention,
         u64::MAX,
         0,
+        0,
     )
     .unwrap()
     .unwrap();

@@ -50,7 +50,9 @@ fn eligible_message(
             let mut embedded = false;
             for block in blocks {
                 match block {
-                    ContentBlock::Text { .. } => {}
+                    // Reasoning stays inside its own assistant message, so it
+                    // travels with the exchange instead of blocking selection.
+                    ContentBlock::Text { .. } | ContentBlock::Reasoning { .. } => {}
                     ContentBlock::ToolUse { id, name, input } => {
                         embedded = true;
                         if !canonical.next().is_some_and(|call| {
@@ -121,20 +123,19 @@ fn units(
             continue;
         }
         let mut remaining = HashSet::new();
+        let mut policies = HashMap::new();
         if !tool_calls.iter().all(|call| {
             let name = call.name.to_lowercase();
+            let Some(policy) = selectable_retention(&name, config, tools) else {
+                return false;
+            };
             !call.id.is_empty()
                 && !ambiguous.contains(call.id.as_str())
                 && remaining.insert(call.id.as_str())
-                && matches!(tools.get(&name), Some(ContextRetention::Recomputable))
-                && config
-                    .tool_retention_map
-                    .get(&name)
-                    .is_none_or(|r| matches!(r, ContextRetention::Recomputable))
-                && !config
-                    .excluded_tools
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&name))
+                && {
+                    policies.insert(call.id.as_str(), policy);
+                    true
+                }
         }) {
             continue;
         }
@@ -152,10 +153,19 @@ fn units(
             else {
                 return false;
             };
-            // A successful tool response can still acknowledge a running or failed task.
-            execution
-                .as_ref()
-                .is_none_or(|e| e.status == ToolExecutionStatus::Completed)
+            let Some(policy) = policies.get(tool_call_id.as_str()) else {
+                return false;
+            };
+            // A successful tool response can still acknowledge a running or
+            // failed task; receipts also need a typed terminal state.
+            let finished = match policy {
+                ContextRetention::Recomputable => execution
+                    .as_ref()
+                    .is_none_or(|e| e.status == ToolExecutionStatus::Completed),
+                ContextRetention::SideEffectReceipt => terminal_evidence(execution.as_ref()),
+                _ => false,
+            };
+            finished
                 && remaining.remove(tool_call_id.as_str())
                 && eligible_message(t, m, &protected)
         }) && remaining.is_empty()
@@ -164,6 +174,51 @@ fn units(
         }
     }
     ranges
+}
+
+/// A configured retention may only add protection. The catalog remains
+/// authoritative for which body may leave the active view.
+fn selectable_retention(
+    name: &str,
+    config: &CompactConfig,
+    tools: &Retention,
+) -> Option<ContextRetention> {
+    if config
+        .excluded_tools
+        .iter()
+        .any(|excluded| excluded.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
+    let retention = *tools.get(name)?;
+    // Restating the catalog value is allowed; any other configured policy
+    // blocks selection instead of relaxing the catalog's protection.
+    if config
+        .tool_retention_map
+        .get(name)
+        .is_some_and(|configured| *configured != retention)
+    {
+        return None;
+    }
+    matches!(
+        retention,
+        ContextRetention::Recomputable | ContextRetention::SideEffectReceipt
+    )
+    .then_some(retention)
+}
+
+/// Side-effect receipts need typed terminal evidence; text and unknown
+/// states never prove that the invocation cannot still mutate state.
+fn terminal_evidence(execution: Option<&peri_acp_types::tools::ToolExecutionEvidence>) -> bool {
+    execution.is_some_and(|evidence| {
+        matches!(
+            evidence.status,
+            ToolExecutionStatus::Completed
+                | ToolExecutionStatus::Failed
+                | ToolExecutionStatus::Cancelled
+                | ToolExecutionStatus::TimedOut
+        )
+    })
 }
 
 fn active_ids(t: &MessageTranscript) -> Vec<MessageId> {
@@ -241,6 +296,7 @@ impl Segment {
         tools: &Retention,
         summary_limit: u64,
         required_saving: u64,
+        min_window_gain: u64,
     ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
         Self::capture_excluding(
             t,
@@ -249,6 +305,7 @@ impl Segment {
             summary_limit,
             required_saving,
             &RejectedRanges::default(),
+            min_window_gain,
         )
     }
 
@@ -261,6 +318,7 @@ impl Segment {
         summary_limit: u64,
         required_saving: u64,
         rejected: &RejectedRanges,
+        min_window_gain: u64,
     ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
         if t.has_staged() {
             return Ok(None);
@@ -326,14 +384,21 @@ impl Segment {
                 };
                 cost = cost.saturating_sub(size);
             }
-            if cost > best.0 {
-                best = (cost, window.front().unwrap().0.start..unit.end);
+            let range = window.front().unwrap().0.start..unit.end;
+            // On equal gain the later window keeps a longer unchanged prefix,
+            // so the provider can reuse more of its cached prompt.
+            if cost > best.0 || (cost == best.0 && !best.1.is_empty() && range.start > best.1.start)
+            {
+                best = (cost, range);
             }
         }
         let (_, range) = best;
         // Even removing *all* eligible bodies cannot rescue a request whose
         // protected inputs alone exceed the budget. Leave its history intact.
-        if range.is_empty() || reclaimable.saturating_sub(floor) < required_saving {
+        if range.is_empty()
+            || reclaimable.saturating_sub(floor) < required_saving
+            || best.0.saturating_sub(floor) < min_window_gain
+        {
             return Ok(None);
         }
         let messages: Vec<_> = ids[range.clone()]

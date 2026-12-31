@@ -142,6 +142,17 @@ fn capability_table_is_frozen_and_matches_v5_names() {
     );
 }
 
+/// Bash 自带 typed 终态执行证据，压缩按副作用收据处理，不按可复算输出。
+#[test]
+fn bash_retains_typed_side_effect_receipt() {
+    let (_, bash) = all_tools()
+        .into_iter()
+        .find(|(_, tool)| tool.original_name == "Bash")
+        .expect("Bash must be declared");
+    assert_eq!(bash.context_retention, ContextRetention::SideEffectReceipt);
+    assert!(!bash.completes_on_response);
+}
+
 /// 迁移期 v4 视图必须只是能力表的投影：不允许另存工具、开关键或任务归属。
 #[test]
 fn v4_compat_view_is_derived_from_capability_table() {
