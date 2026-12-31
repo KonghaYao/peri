@@ -1,5 +1,5 @@
-/// [回归] 同一 input_id 的并发 enqueue 都通过前置指纹检查时，MQ 的 Existing
-/// 只比较正文/原稿；选择不同必须按身份冲突拒绝，不能返回先到者的成功回执。
+/// 并发 enqueue 都通过前置指纹检查时，即使旧后端误报 Existing，
+/// 选择不同也必须拒绝，不能返回先到者的成功回执。
 #[tokio::test]
 async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
     let (mailbox, inbox) = make_mailbox();
@@ -466,6 +466,20 @@ async fn send_ready_ids_does_not_claim_handoff_for_unknown() {
         mailbox.state.lock().ready.contains(&input.input_id),
         "Unknown 必须保留重试资格"
     );
+}
+
+async fn deliver_only_input(
+    mailbox: &UserInputMailbox,
+    inbox: &SessionInbox,
+    input: &EnqueueUserInputRequest,
+) {
+    let inputs = inbox.queue_for_test().drain_all_async().await;
+    assert_eq!(inputs.len(), 1);
+    let id = inputs[0].message().unwrap().id();
+    assert_eq!(id.as_uuid().to_string(), input.input_id);
+    mailbox.mark_claimed(&[id]).await;
+    let delivered = mailbox.mark_delivered(&[(id, input.content.clone())]).await;
+    assert_eq!(delivered, std::slice::from_ref(&input.input_id));
 }
 
 #[tokio::test]

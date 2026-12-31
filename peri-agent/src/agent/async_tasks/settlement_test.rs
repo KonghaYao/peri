@@ -103,6 +103,7 @@ async fn all_owned_kinds_publish_before_terminal_and_wake_idle_consumer() {
 #[test]
 fn rejected_delivery_is_visible_retained_and_retried_once() {
     let (registry, ticket) = registered(BgTaskKind::Agent);
+    assert!(registry.expects_delivery(), "直属 Agent 仍需向父会话回报");
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |result, kind| {
@@ -120,6 +121,7 @@ fn rejected_delivery_is_visible_retained_and_retried_once() {
     ));
     assert_eq!(registry.active_count(), 1);
     assert_eq!(registry.snapshot().tasks[0].status, "delivery_pending");
+    assert!(registry.expects_delivery());
     assert!(matches!(
         registry.cancel("task"),
         Err(BackgroundRegistryError::TaskCompleting(_))
@@ -127,6 +129,7 @@ fn rejected_delivery_is_visible_retained_and_retried_once() {
     assert_eq!(registry.retry_pending_deliveries(), 1);
     assert_eq!(registry.active_count(), 0);
     assert_eq!(registry.snapshot().tasks[0].status, "completed");
+    assert!(!registry.expects_delivery());
     assert!(!registry
         .settle_completed(&ticket, result(), delivery)
         .expect("the settle completed fixture result is required for this assertion"));
@@ -199,10 +202,14 @@ fn cancelled_cleanup_retry_cannot_report_idle_while_delivery_is_in_flight() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |_, _| {
-        assert!(!owner
+        let registry = owner
             .upgrade()
-            .expect("the upgrade fixture result is required for this assertion")
-            .external_settled());
+            .expect("the upgrade fixture result is required for this assertion");
+        assert!(!registry.external_settled());
+        assert!(
+            registry.expects_delivery(),
+            "原投递和重试中的结果都尚未提交"
+        );
         if called.fetch_add(1, Ordering::SeqCst) == 0 {
             Err("temporarily unavailable".into())
         } else {
@@ -213,8 +220,10 @@ fn cancelled_cleanup_retry_cannot_report_idle_while_delivery_is_in_flight() {
         .settle_completed(&ticket, result(), delivery)
         .is_err());
     assert!(!registry.external_settled());
+    assert!(registry.expects_delivery(), "取消后的清理结果仍待重投");
     assert_eq!(registry.retry_pending_deliveries(), 1);
     assert!(registry.external_settled());
+    assert!(!registry.expects_delivery());
 }
 
 /// [回归测试] 当前进程的暂时投递失败不能依赖下一次用户输入才能恢复。

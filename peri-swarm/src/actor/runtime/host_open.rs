@@ -217,6 +217,7 @@ impl AcpChild {
         if let Some(handoff) = handoff {
             handoff.mark_opening();
         }
+        let sessions = host_config.session_manager.clone();
         let host = spawn_acp_server(Arc::new(server_transport), host_config);
 
         let reader_client = Arc::clone(&client);
@@ -239,6 +240,7 @@ impl AcpChild {
                 session_id: String::new(),
                 cwd: cwd.to_owned(),
                 session_resources: child_session_resources,
+                tasks: None,
                 #[cfg(test)]
                 cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
             },
@@ -252,6 +254,9 @@ impl AcpChild {
         let mut recovery_error: Option<String> = None;
         match setup {
             Ok(recovery) => {
+                child.tasks = sessions
+                    .get_session(&child.session_id)
+                    .map(|session| Arc::downgrade(&session.task_manager));
                 let verdict = classify_attach_recovery(
                     dedicated,
                     recovery.as_ref(),

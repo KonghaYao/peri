@@ -46,6 +46,7 @@ pub(super) async fn expand(
     // A frozen prefix has already been placed in model order. Its summary
     // carries prior receipts, but grants no access to the parent's originals.
     let mut inherited_tail = None;
+    let mut inherited_sources = HashSet::new();
     for payload in &snapshot.inherited.payloads {
         let id = payload.id();
         if let Some(range) = flags
@@ -55,9 +56,16 @@ pub(super) async fn expand(
         {
             range.source = None;
             range.after = inherited_tail;
+            // A child can inherit the summary without the parent's task
+            // reminders. Only earlier sources copied into this prefix can
+            // carry first-use evidence into the independent fork.
+            range
+                .prior_receipts
+                .retain(|(source, _)| inherited_sources.contains(source));
         }
         if !flags.get(&id).is_some_and(|f| f.excluded) {
             inherited_tail = Some(id);
+            inherited_sources.insert(id);
         }
     }
     for range in snapshot

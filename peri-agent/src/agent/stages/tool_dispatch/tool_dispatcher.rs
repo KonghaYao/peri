@@ -175,6 +175,63 @@ pub(crate) async fn dispatch_with_receipt(
     dispatch_indexed(ctx, reasoning, catalog, cancel, receipt, positions).await
 }
 
+// The ID index is already unique. Verify that the assistant exchange we
+// commit can actually replay the same calls before any sibling is approved.
+fn validate_exchange(
+    ctx: &StageContext,
+    assistant: &BaseMessage,
+    calls: &[ToolCall],
+) -> AgentResult<()> {
+    use crate::agent::model_bridge::AgentModelBridge;
+    use crate::messages::{ContentBlock, MessageContent};
+
+    if ctx.session.transcript.read().get(assistant.id()).is_some() {
+        return Err(AgentError::LlmError(
+            "assistant message was already committed".into(),
+        ));
+    }
+    if matches!(assistant.message_content(), MessageContent::Raw(_))
+        || calls.iter().any(|call| !call.input.is_object())
+        || !assistant
+            .tool_calls()
+            .iter()
+            .map(|c| (&c.id, &c.name, &c.arguments))
+            .eq(calls.iter().map(|c| (&c.id, &c.name, &c.input)))
+    {
+        return Err(AgentError::LlmError(
+            "assistant tool calls cannot be replayed as requested".into(),
+        ));
+    }
+    if let MessageContent::Blocks(blocks) = assistant.message_content() {
+        // Responses accepts a separate call list, but an inline projection, if
+        // present, must cover the whole batch in the same order on replay.
+        let mut embedded = blocks
+            .iter()
+            .filter_map(ContentBlock::as_tool_use)
+            .peekable();
+        if embedded.peek().is_some()
+            && !embedded.eq(calls
+                .iter()
+                .map(|call| (call.id.as_str(), call.name.as_str(), &call.input)))
+        {
+            return Err(AgentError::LlmError(
+                "assistant tool_use blocks do not match the requested batch".into(),
+            ));
+        }
+        if blocks.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Unknown(_) | ContentBlock::ToolResult { .. }
+            )
+        }) {
+            // Reuse the bridge's rules for opaque and nested blocks, including
+            // redacted reasoning. Ordinary calls need no extra request copy.
+            AgentModelBridge::convert_messages(std::slice::from_ref(assistant))?;
+        }
+    }
+    Ok(())
+}
+
 async fn dispatch_indexed(
     ctx: &StageContext,
     reasoning: &Reasoning,
@@ -195,6 +252,7 @@ async fn dispatch_indexed(
         .source_message
         .clone()
         .unwrap_or_else(|| BaseMessage::ai_with_tool_calls(reasoning.thought.clone(), tc_reqs));
+    validate_exchange(ctx, &ai_msg, &reasoning.tool_calls)?;
     let ai_msg_id = ai_msg.id();
 
     // emit AI 工具前文本（非流式；流式由 LLM 适配器通过 StreamingContext emit）

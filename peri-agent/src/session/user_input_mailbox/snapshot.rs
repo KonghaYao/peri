@@ -13,6 +13,7 @@ use peri_acp_types::session::UserInputQueueSnapshot;
 use peri_acp_types::session::UserInputQueueTerminalItem;
 use peri_acp_types::session::UserInputState;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::SnapshotSeed;
@@ -144,12 +145,15 @@ fn merge_store_entries(
             );
             continue;
         };
-        if state
+        if let Some(record) = state
             .records
-            .iter()
-            .any(|record| record.input_id == input_id)
-            || state.terminal_identities.contains_key(&entry.id.as_uuid())
+            .iter_mut()
+            .find(|record| record.input_id == input_id)
         {
+            changed |= record.confirm_pending();
+            continue;
+        }
+        if state.terminal_identities.contains_key(&entry.id.as_uuid()) {
             continue;
         }
         let seq = state.next_record_seq();
@@ -169,12 +173,18 @@ fn merge_store_entries(
             original_draft,
             plugin_selections,
         );
-        // 发送选择随进程失效。重建只能恢复正文，不能为旧 Steer 新增启动资格。
-        record.passive = true;
+        // 恢复的待发项只可随独立执行摄取，不能自动启动，也不能跟随其他项的单发。
+        record.admission = InputAdmission::Steer;
         state.records.push(record);
         changed = true;
     }
-    if prune {
+    // Stop 可能将一个仍在提交的输入恢复为 Queued。交付日志依赖原记录，
+    // 等旧执行确认交付或退出后再清理未命中的记录。
+    if prune
+        && !state
+            .unfinished_attempt_token()
+            .is_some_and(|token| token.is_cancelled())
+    {
         // MQ 行消失说明已被 Receive 消费或取消。只清理查询开始前已存在、
         // 且查询结果确定不存在的 Queued；查询期间新增的记录必须保留。
         let before = state.records.len();

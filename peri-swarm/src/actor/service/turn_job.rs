@@ -73,6 +73,7 @@ pub(crate) struct TurnJob {
     input_id: Option<String>,
     vault_hold: Option<Arc<VaultHold>>,
     completion: Option<oneshot::Sender<Result<(), SwarmError>>>,
+    host_lease: Option<Arc<dyn Send + Sync>>,
 }
 
 /// Identity and behavior of one accepted turn.
@@ -99,7 +100,14 @@ impl TurnJob {
             input_id: spec.input_id,
             vault_hold: spec.vault_hold,
             completion: None,
+            host_lease: None,
         }
+    }
+
+    #[cfg(feature = "rivet")]
+    pub(crate) fn with_host_lease(mut self, lease: impl Send + Sync + 'static) -> Self {
+        self.host_lease = Some(Arc::new(lease));
+        self
     }
 
     pub(crate) fn with_completion(
@@ -147,6 +155,7 @@ impl TurnJob {
             turn_id,
             input_id,
             vault_hold,
+            host_lease,
             ..
         } = self;
         if !runtime.owns_vault_hold(vault_hold.as_deref()) {
@@ -308,6 +317,12 @@ impl TurnJob {
                 result
             } => result,
         };
+        if let Some(awake) = host_lease {
+            // A waiting Turn releases its slot, and cancelling a Turn can leave
+            // independent children running. Both can outlive the action.
+            runtime.child.retain_task_host(&awake);
+            runtime.log.retain_open_turn(&turn_id, awake);
+        }
         lease.finished = true;
         result
     }

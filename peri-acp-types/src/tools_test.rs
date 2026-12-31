@@ -419,7 +419,8 @@ fn test_tool_output_exact_summary_is_not_appended_twice() {
 #[test]
 fn test_retention_uses_bound_builtin_identity_not_public_name() {
     struct DeclaredTool {
-        builtin: bool,
+        instance: Option<&'static str>,
+        original: &'static str,
     }
     #[async_trait::async_trait]
     impl super::BaseTool for DeclaredTool {
@@ -433,10 +434,10 @@ fn test_retention_uses_bound_builtin_identity_not_public_name() {
             serde_json::json!({})
         }
         fn builtin_mcp_instance(&self) -> Option<&str> {
-            self.builtin.then_some("workspace")
+            self.instance
         }
         fn mcp_tool_name(&self) -> Option<&str> {
-            Some("Write")
+            Some(self.original)
         }
         async fn invoke(
             &self,
@@ -446,13 +447,34 @@ fn test_retention_uses_bound_builtin_identity_not_public_name() {
             Ok(String::new())
         }
     }
-    use super::BaseTool;
-    assert_eq!(
-        DeclaredTool { builtin: true }.context_retention(),
-        super::ContextRetention::SideEffectReceipt
-    );
-    assert_eq!(
-        DeclaredTool { builtin: false }.context_retention(),
-        super::ContextRetention::PreviewOnly
-    );
+    use super::{BaseTool, ContextRetention};
+    let retention = |instance, original| DeclaredTool { instance, original }.context_retention();
+    for instance in ["workspace", crate::builtin_mcp::BUILTIN_V5_SERVER_NAME] {
+        assert_eq!(
+            retention(Some(instance), "Read"),
+            ContextRetention::Recomputable
+        );
+        assert_eq!(
+            retention(Some(instance), "Write"),
+            ContextRetention::SideEffectReceipt
+        );
+        assert_eq!(
+            retention(Some(instance), "folder_operations"),
+            ContextRetention::SideEffectReceipt
+        );
+        assert_eq!(
+            retention(Some(instance), "Unknown"),
+            ContextRetention::PreviewOnly
+        );
+    }
+    for instance in ["monitor", crate::builtin_mcp::BUILTIN_V5_SERVER_NAME] {
+        assert_eq!(
+            retention(Some(instance), "monitor_read"),
+            ContextRetention::StateBearing
+        );
+    }
+    for instance in [None, Some("web"), Some("external")] {
+        assert_eq!(retention(instance, "Read"), ContextRetention::PreviewOnly);
+        assert_eq!(retention(instance, "Write"), ContextRetention::PreviewOnly);
+    }
 }

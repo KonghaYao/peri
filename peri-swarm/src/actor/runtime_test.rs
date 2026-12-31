@@ -764,6 +764,7 @@ async fn wait_for_recovery_retry_classifies_blocked_as_failure_without_store_det
         session_id: "sess-recovery".to_owned(),
         cwd: "/tmp".to_owned(),
         session_resources: None,
+        tasks: None,
         cancel_gates: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
     };
     let wait = child.wait_for_recovery().await.expect("classified");
@@ -823,6 +824,7 @@ async fn wait_for_recovery_retry_keeps_waiting_when_root_is_recovered() {
         session_id: "sess-recovery".to_owned(),
         cwd: "/tmp".to_owned(),
         session_resources: None,
+        tasks: None,
         cancel_gates: tokio::sync::Mutex::new(std::collections::VecDeque::new()),
     };
     assert_eq!(

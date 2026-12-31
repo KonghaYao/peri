@@ -16,6 +16,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputState;
 use peri_acp_types::store::PersistedPayload;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::CommandReceipt;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
@@ -33,7 +34,7 @@ impl MailboxState {
         self.ready.retain(|id| {
             self.records
                 .iter()
-                .any(|record| record.state == UserInputState::Dispatching && record.input_id == *id)
+                .any(|record| record.live_dispatch() && record.input_id == *id)
         });
     }
 }
@@ -50,7 +51,8 @@ impl InputRecord {
         Self {
             input_id,
             direct_prompt: false,
-            passive: false,
+            // 仅靠 MQ 行恢复不出旧进程的执行授权。新接纳另行指定资格。
+            admission: InputAdmission::Draft,
             boundary_attempt: None,
             fingerprint,
             seq,
@@ -152,21 +154,29 @@ pub(super) fn ready_ids(state: &MailboxState) -> Vec<String> {
     state.ready.clone()
 }
 
-pub(super) fn promote_next(state: &mut MailboxState) -> bool {
+pub(super) fn promote_next(state: &mut MailboxState, resume_pending: bool) -> bool {
     if !state.ready.is_empty()
-        || state.records.iter().any(|record| {
-            matches!(
-                record.state,
-                UserInputState::Dispatching | UserInputState::Claimed
-            )
-        })
+        || state
+            .records
+            .iter()
+            .any(|record| record.live_dispatch() || record.state == UserInputState::Claimed)
     {
         return false;
     }
     let next = state
         .records
         .iter()
-        .find(|record| record.state == UserInputState::Queued && !record.passive)
+        .find(|record| {
+            record.state == UserInputState::Queued
+                && (record.admission == InputAdmission::Prompt
+                    || (resume_pending
+                        && matches!(
+                            record.admission,
+                            InputAdmission::Revoked {
+                                resume_prompt: true
+                            }
+                        )))
+        })
         .map(|record| record.input_id.clone());
     next.is_some_and(|id| !promote_ids(state, &[id]).is_empty())
 }
@@ -177,6 +187,7 @@ pub(super) fn promote_ids(state: &mut MailboxState, ids: &[String]) -> Vec<Strin
     // 单次 ALL 按服务端原顺序；后续命令追加到 ready，保持 B 后 A 的接受顺序。
     for record in &mut state.records {
         if record.state == UserInputState::Queued && ids.contains(&record.input_id) {
+            record.reselect();
             record.state = UserInputState::Dispatching;
             record.seq = seq;
             record.direct_prompt = false;

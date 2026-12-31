@@ -15,7 +15,7 @@ use super::super::{AcpServerConfig, SharedSessions};
 use crate::session::RecoveryDelivery;
 
 /// 恢复 child 的父级任务终态；`None`（早失败/结算未提交）按取消收尾。
-pub(super) enum RecoveryTaskTerminal {
+pub(in crate::host) enum RecoveryTaskTerminal {
     Completed { success: bool, output: String },
     Cancelled,
 }
@@ -263,53 +263,45 @@ pub(crate) fn finish_recovered_child(
     // 否则父级 `shutdown()` 会因 unsettled external 永远报 Incomplete。
     task_manager.confirm_external_execution_stopped(&binding.ticket);
 
-    let terminal = if retry.is_some() && matches!(terminal, Some(RecoveryTaskTerminal::Cancelled)) {
-        // 取消只结束执行；仍要保留发送给父会话的取消事实。
-        let _ = task_manager.cancel(&binding.task_id);
-        Some(RecoveryTaskTerminal::Completed {
-            success: false,
-            output: "cancelled".to_owned(),
-        })
-    } else {
-        terminal
-    };
-    match terminal {
-        Some(RecoveryTaskTerminal::Completed { success, output }) => {
-            let result = BackgroundTaskResult {
-                task_id: binding.task_id.clone(),
-                agent_name: "subagent".to_owned(),
-                prompt_summary: "recovered subagent".to_owned(),
-                success,
-                output,
-                tool_calls_count: 0,
-                duration_ms: 0,
-                timed_out: false,
-                child_thread_id: Some(binding.child.to_string()),
-                subagent_failure: None,
-                shell_output: None,
-            };
-            if let Some(retry) = retry {
-                if let Err(error) = task_manager.settle_completed(&binding.ticket, result, retry) {
-                    tracing::warn!(task_id = %binding.task_id, %error, "recovered child delivery pending");
-                }
-            } else if !task_manager.complete(&binding.ticket, result) {
-                // 父级 Stop/close 已取消同一条登记：终态已成立，不重复写。
-                tracing::debug!(
-                    task_id = %binding.task_id,
-                    "recovery task was already settled by its parent"
-                );
-            }
-        }
+    if binding.ticket.is_settled() {
+        return;
+    }
+    let (success, output) = match terminal {
+        Some(RecoveryTaskTerminal::Completed { success, output }) => (success, output),
         Some(RecoveryTaskTerminal::Cancelled) | None => {
+            // Cancel settles the projection, not delivery. An earlier parent
+            // cancellation may already have moved this ticket to cleanup.
             if let Err(error) = task_manager.cancel(&binding.task_id) {
-                // 已由父级 Stop/close 结算：取消是幂等收尾。
                 tracing::debug!(
                     task_id = %binding.task_id,
                     %error,
-                    "recovery task cancellation was already settled"
+                    "recovery task cancellation was already requested"
                 );
             }
+            (false, "cancelled".to_owned())
         }
+    };
+    let result = BackgroundTaskResult {
+        task_id: binding.task_id.clone(),
+        agent_name: "subagent".to_owned(),
+        prompt_summary: "recovered subagent".to_owned(),
+        success,
+        output,
+        tool_calls_count: 0,
+        duration_ms: 0,
+        timed_out: false,
+        child_thread_id: Some(binding.child.to_string()),
+        subagent_failure: None,
+        shell_output: None,
+    };
+    if let Some(retry) = retry {
+        if let Err(error) = task_manager.settle_completed(&binding.ticket, result, retry) {
+            tracing::warn!(task_id = %binding.task_id, %error, "recovered child delivery pending");
+        }
+    } else {
+        // Already committed, or no result on early failure. For cancelled
+        // tasks complete only releases cleanup, without a second UI event.
+        task_manager.complete(&binding.ticket, result);
     }
 }
 

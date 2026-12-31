@@ -228,6 +228,47 @@ async fn enqueue_is_conditional_and_conflicts_on_identity() {
     assert_eq!(mq_rows(&fixture, &other).await, 0);
 }
 
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn plugin_selection_is_part_of_input_identity_before_and_after_handoff() {
+    use peri_acp_types::session::PluginSelection;
+
+    let fixture = fixture().await;
+    let thread = thread("mq-thread");
+    let store = &fixture.data;
+    let mut original = input(MessageId::new(), "same prompt");
+    original.source = MessageSource::UserInput;
+    original.plugin_selections = vec![PluginSelection::new("alpha")];
+    let mut changed = original.clone();
+    changed.plugin_selections = vec![PluginSelection::new("beta")];
+    let first = store.mq_enqueue(&thread, original.clone()).await.unwrap();
+    let pending = store.mq_enqueue(&thread, changed.clone()).await;
+    assert!(matches!(
+        pending.unwrap_err().kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    let received = store
+        .mq_receive(
+            &thread,
+            selection(&first.entry, MqReceiveDisposition::Commit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(received.items[0].status, MqReceiveStatus::Committed);
+    let retry = store.mq_enqueue(&thread, original).await.unwrap();
+    assert_eq!(retry.disposition, MqEnqueueDisposition::AlreadyHandedOff);
+    let error = store.mq_enqueue(&thread, changed).await.unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    assert!(store
+        .mq_query(&thread, MqFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// 移交的状态判定完全由批次影响行数给出：Committed / Missing / Suppressed。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]

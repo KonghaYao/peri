@@ -450,6 +450,8 @@ pub struct AcpChild {
     /// Clone of the handle moved into the host assembly. Kept so the actor can
     /// read child-thread metadata without reopening the store.
     session_resources: Option<Arc<dyn SessionResources>>,
+    // Never extend a retired session's lifetime to hand off an activity lease.
+    tasks: Option<std::sync::Weak<dyn peri_acp_types::tasks::TaskManager>>,
     #[cfg(test)]
     cancel_gates: AsyncMutex<std::collections::VecDeque<Arc<CancelSendGate>>>,
 }
@@ -484,6 +486,7 @@ impl AcpChild {
             session_id: session_id.into(),
             cwd: String::new(),
             session_resources: None,
+            tasks: None,
             #[cfg(test)]
             cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }
@@ -511,6 +514,7 @@ impl AcpChild {
             session_id,
             cwd: String::new(),
             session_resources: None,
+            tasks: None,
             #[cfg(test)]
             cancel_gates: AsyncMutex::new(std::collections::VecDeque::new()),
         }

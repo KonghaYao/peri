@@ -79,12 +79,24 @@ pub(super) struct ActiveRun {
     pub(super) managed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputAdmission {
+    Prompt,
+    /// 可搭乘已有推理机会，不能自行激活。
+    Steer,
+    /// 仅有待发事实，须等用户重新选择。
+    Draft,
+    /// 已收回发送许可。只有原 Prompt 可以在用户显式“继续”时恢复。
+    Revoked {
+        resume_prompt: bool,
+    },
+}
+
 /// 运行期调度记录；正文与原稿是投影缓存，对账仍以 MQ 查询结果为准。
 pub(super) struct InputRecord {
     /// 直接 ACP prompt 也会进入同一队列，来源只在本次派发有效。
     pub(super) direct_prompt: bool,
-    /// Passive input can join an admitted request but never starts one.
-    pub(super) passive: bool,
+    pub(super) admission: InputAdmission,
     /// Eligibility is bound at admission. A racing enqueue cannot jump attempts.
     pub(super) boundary_attempt: Option<UserInputRunTicket>,
     pub(super) input_id: String,
@@ -103,6 +115,31 @@ pub(super) struct InputRecord {
 }
 
 impl InputRecord {
+    pub(super) fn live_dispatch(&self) -> bool {
+        self.state == UserInputState::Dispatching
+            && !matches!(self.admission, InputAdmission::Revoked { .. })
+    }
+
+    pub(super) fn confirm_pending(&mut self) -> bool {
+        if self.state != UserInputState::Dispatching
+            || !matches!(self.admission, InputAdmission::Revoked { .. })
+        {
+            return false;
+        }
+        self.state = UserInputState::Queued;
+        true
+    }
+
+    pub(super) fn reselect(&mut self) {
+        if let InputAdmission::Revoked { resume_prompt } = self.admission {
+            self.admission = if resume_prompt {
+                InputAdmission::Prompt
+            } else {
+                InputAdmission::Draft
+            };
+        }
+    }
+
     pub(super) fn awaiting_tool_boundary(&self, ticket: Option<&UserInputRunTicket>) -> bool {
         self.state == UserInputState::Queued
             && ticket.is_some()
@@ -154,6 +191,9 @@ pub struct UserInputMailbox {
     pub(super) generation: String,
     pub(super) inbox: Arc<SessionInbox>,
     pub(super) state: Mutex<MailboxState>,
+    /// stdio Prompt 从加入 ready 到 MQ 发布选择期间，旧 attempt 不能提前结算它。
+    /// 只保护选择发布，不覆盖移交确认；Stop 无须等待此锁。
+    pub(super) direct_selection: tokio::sync::Mutex<()>,
     pub(super) emit: Arc<dyn Fn(StateEvent) + Send + Sync>,
     pub(super) control_agent: AgentId,
 }
@@ -182,6 +222,14 @@ impl MailboxState {
                 active.reason = InterruptReason::Steer;
             }
         }
+    }
+
+    /// 已绑定且尚未结算的执行仍可发布 Receive 交付，即使 Stop 已取消它。
+    pub(super) fn unfinished_attempt_token(&self) -> Option<&CancellationToken> {
+        self.active
+            .as_ref()
+            .filter(|active| active.outcome.is_none())
+            .and_then(|active| active.cancel.as_ref())
     }
 
     pub(super) fn running_ticket(&self) -> Option<&UserInputRunTicket> {
@@ -213,6 +261,7 @@ impl UserInputMailbox {
             session_id,
             generation: uuid::Uuid::now_v7().to_string(),
             inbox,
+            direct_selection: tokio::sync::Mutex::new(()),
             state: Mutex::new(MailboxState {
                 revision: 0,
                 next_seq: 0,
@@ -253,7 +302,7 @@ impl UserInputMailbox {
             .lock()
             .records
             .iter()
-            .any(|record| record.state == UserInputState::Dispatching && record.handed_off)
+            .any(|record| record.live_dispatch() && record.handed_off)
     }
 
     pub(crate) fn is_managed_attempt(&self) -> bool {
@@ -295,9 +344,11 @@ impl UserInputMailbox {
 
     fn selected_steer_ids(&self, state: &MailboxState, missing: &[MessageId]) -> Vec<MessageId> {
         let ticket = state.running_ticket();
-        if !state.records.iter().any(|record| {
-            record.state == UserInputState::Dispatching || record.awaiting_tool_boundary(ticket)
-        }) {
+        if !state
+            .records
+            .iter()
+            .any(|record| record.live_dispatch() || record.awaiting_tool_boundary(ticket))
+        {
             return Vec::new();
         }
         let selected = self.inbox.queue().selected_input_ids();
@@ -307,7 +358,7 @@ impl UserInputMailbox {
             .filter_map(|record| {
                 let id = MessageId::from(uuid::Uuid::parse_str(&record.input_id).ok()?);
                 let pending = record.awaiting_tool_boundary(ticket)
-                    || (record.state == UserInputState::Dispatching && selected.contains(&id));
+                    || (record.live_dispatch() && selected.contains(&id));
                 (pending && !missing.contains(&id)).then_some(id)
             })
             .collect()
@@ -345,7 +396,7 @@ impl Drop for ModelRequestGuard {
         let selected = self.mailbox.inbox.queue().selected_input_ids();
         if !selected.is_empty()
             && state.records.iter().any(|record| {
-                record.state == UserInputState::Dispatching
+                record.live_dispatch()
                     && !record.direct_prompt
                     && !record.handed_off
                     && super::state::matches_id(record, &selected)

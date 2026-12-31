@@ -12,9 +12,9 @@
 | --- | --- |
 | 空闲时提交，队列此前为空 | 服务端确认入队，且该项仍是唯一待发时，TUI 以同一 input ID 追加发送选择；等待交付期间显示提交反馈 |
 | 工作中按 Enter，或已有其他项待发 | 输入按稳定 ID 保存。支持工具边界的入口将运行中的普通 Steer 留待下一次已有的推理机会。错过最后一次推理仍留在队列，不自动变成 Prompt。普通主动输入由 Runtime 依接纳结果调度。 |
-| 对选中项立即发送 | Force Steer 复用选中项的 ID。尚未摄取且 Reason 在途时令该请求失效。在 Receive 或 Compact 期间接纳时，发送前回到 Receive 补取。执行工具期间只记下选择，等整批完成后再摄取。 |
+| 对选中项立即发送 | Force Steer 复用选中项的 ID。尚未摄取且 Reason 在途时令该请求失效。若模型在移交确认前返回，丢弃旧决定，禁止进入 Act。在 Receive 或 Compact 期间接纳时，发送前回到 Receive 补取。执行工具期间只记下选择，等整批完成后再摄取。 |
 | 单发、全发、取回 | 单发 B 可越过尚未选中的 A；全发用点击时的 ID 集合，含折叠项。取回只允许仍为 Queued 的项，返回完整原稿；正在编辑的新草稿不被覆盖 |
-| Stop | 取消匹配的当前执行，收回未摄取的选择并保留 MQ 正文。独立 Task 和迟到的新接纳仍按各自身份处理。 |
+| Stop | 取消匹配的当前执行，同步收回未摄取的选择并保留 MQ 正文。旧查询晚到也不能恢复发送资格。当前邮箱再次确认行仍在 MQ 后转为待发。可以重新选择发送，普通 Prompt 也可通过显式“继续”按顺序恢复一条。独立 Task 不能携带已撤销的输入，未选中的 Steer 和后到的 Prompt 仍按各自规则处理。 |
 
 工具完成与下一次模型请求之间存在竞态。若新选择已被接纳而将发出的请求快照尚未包含输入，执行器回到 Receive，沿同一 attempt 重新准备；已被摄取的输入不会再通过取消重复运行。未协商工具边界的客户端仍按自身能力执行。[TUI 选择逻辑](../../peri-tui/src/kit/steer_state.rs) · [控制与竞态测试](../../peri-agent/src/session/user_input_mailbox_control_test.rs)
 
@@ -24,6 +24,6 @@
 
 ACP 协商 `peri.userInputQueue` 后，使用 `session/input/enqueue`、`session/input/dispatch`、`session/input/takeback` 和 `session/input/snapshot`。变更绑定会话、generation、command ID 和输入身份；回复和事件按 revision 合并。低于当前 revision 的旧快照不能覆盖新状态，同版本须与已知投影一致。会话准备失败且请求确定未发出时恢复原稿；已经发出但缺回执时保留原内容与 input ID 并对账。容量满时拒绝新输入并保留当前草稿。会话关闭时 enqueue、dispatch、takeback 以 `-32010` 和 `data.reason = "session_input_closing"` 明确拒绝，客户端按确定未受理处理：复述原因、恢复原稿一次并停止自动重试；`session/input/snapshot` 仍可读取。未携带该标记的 `-32010`（如重载、过载）仍按未知回执保留与对账。[请求与状态类型](../../peri-acp-types/src/session/user_input.rs)
 
-Queued 表示已持久接纳。选择提交后可进入 Dispatching，Receive 领取后进入 Claimed，写入历史后才发布 Delivered。取回与 Receive 的竞争只有一种终态。客户端依照稳定 input ID 去重，由可靠的交付事件生成气泡；终态快照只清理提交反馈。事件重试按至少一次投递处理，重试耗尽报告执行失败，不能以普通完成掩盖缺失。重启后从 MQ 恢复尚未移交的草稿，旧选择与运行票据留在原进程。[Thread MQ](14-thread-mq.md) · [幂等性测试](../../peri-agent/src/session/user_input_mailbox_idempotency_test.rs)
+Queued 表示已持久接纳。选择提交后可进入 Dispatching，Receive 领取后进入 Claimed，写入历史后才发布 Delivered。取回与 Receive 的竞争只有一种终态。客户端依照稳定 input ID 去重，由可靠的交付事件生成气泡；终态快照只清理提交反馈。事件重试按至少一次投递处理，重试耗尽报告执行失败，不能以普通完成掩盖缺失。重启后从 MQ 恢复的待发项仍可随之后独立启动的执行摄取。旧选择与运行票据留在原进程。已有执行失败时，保留该执行开始后另行选中的标准 stdio Prompt。[Thread MQ](14-thread-mq.md) · [幂等性测试](../../peri-agent/src/session/user_input_mailbox_idempotency_test.rs)
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

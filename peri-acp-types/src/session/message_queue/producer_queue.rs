@@ -2,7 +2,7 @@
 
 use super::super::mq::{
     MqCancelOutcome, MqEnqueueOutcome, MqEntry, MqFilter, MqReceiveItem, MqReceiveOutcome,
-    MqReceivePurpose, MqSendOutcome,
+    MqReceivePurpose, MqSendOutcome, MqSendStatus,
 };
 use super::super::ExecutionBinding;
 use super::{DetachedEnqueue, MessageQueue, QueuedMessage, ReceivePermit};
@@ -21,6 +21,37 @@ use std::time::Duration;
 #[derive(Clone, Copy, Debug)]
 pub struct ProducerQueue<'queue> {
     pub(super) queue: &'queue MessageQueue,
+}
+
+/// 只读核对后的候选项。生产者在自己的准入锁内同步发布，避免旧查询恢复已撤销的选择。
+#[must_use]
+pub struct PreparedSend<'queue> {
+    queue: &'queue MessageQueue,
+    outcome: MqSendOutcome,
+}
+
+impl PreparedSend<'_> {
+    /// 只为仍有资格的 ID 返回回执。先复核资格，再一次性把仍在 MQ 的项交给 Receive。
+    pub fn publish_if(mut self, eligible: impl Fn(MessageId) -> bool) -> MqSendOutcome {
+        self.outcome.items.retain(|item| eligible(item.id));
+        let mut accepted = self
+            .outcome
+            .items
+            .iter()
+            .filter(|item| item.status == MqSendStatus::Accepted)
+            .peekable();
+        if accepted.peek().is_some() {
+            let mut selection = self.queue.inner.send_selection.lock();
+            for item in accepted {
+                if !selection.contains(&item.id) {
+                    selection.push(item.id);
+                }
+            }
+            drop(selection);
+            self.queue.notify_wake();
+        }
+        self.outcome
+    }
 }
 
 /// 生命周期 owner 视图：Receive 许可、原子移交与 thread 级清空。
@@ -44,7 +75,7 @@ impl MessageQueue {
     }
 }
 
-impl ProducerQueue<'_> {
+impl<'queue> ProducerQueue<'queue> {
     /// 同一 mailbox 的底层门面；只在 crate 内用于构造可 `'static` 的窄句柄。
     pub(crate) fn queue_ref(&self) -> &MessageQueue {
         self.queue
@@ -93,6 +124,13 @@ impl ProducerQueue<'_> {
         self.queue.cancel_user_input(id).await
     }
 
+    pub async fn prepare_send(&self, ids: Vec<MessageId>) -> Result<PreparedSend<'queue>> {
+        Ok(PreparedSend {
+            queue: self.queue,
+            outcome: self.queue.lookup_send(ids).await?,
+        })
+    }
+
     pub async fn send_inputs(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
         self.queue.send_inputs(ids).await
     }
@@ -103,6 +141,15 @@ impl ProducerQueue<'_> {
         timeout: Duration,
     ) -> Result<MqSendOutcome> {
         self.queue.send_inputs_within(ids, timeout).await
+    }
+
+    /// 仅核对本次发送是否已移交，不重新发布选择。
+    pub async fn confirm_send_within(
+        &self,
+        outcome: MqSendOutcome,
+        timeout: Duration,
+    ) -> MqSendOutcome {
+        self.queue.confirm_send_within(outcome, timeout).await
     }
 
     /// Snapshot of accepted send IDs. Inspecting it never withdraws a selection.

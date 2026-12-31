@@ -461,7 +461,15 @@ impl MessageQueue {
         ids: Vec<MessageId>,
         handoff_timeout: std::time::Duration,
     ) -> Result<MqSendOutcome> {
-        let mut outcome = self.accept_for_send(ids).await?;
+        let outcome = self.accept_for_send(ids).await?;
+        Ok(self.confirm_send_within(outcome, handoff_timeout).await)
+    }
+
+    pub(super) async fn confirm_send_within(
+        &self,
+        mut outcome: MqSendOutcome,
+        handoff_timeout: Duration,
+    ) -> MqSendOutcome {
         // 没有 Tokio 运行时就没有并发的 Receive：不进入周期性查询（也无法 sleep），
         // 如实报告「已接纳未移交」。
         let handoff_timeout = if tokio::runtime::Handle::try_current().is_err() {
@@ -470,7 +478,7 @@ impl MessageQueue {
             handoff_timeout
         };
         if handoff_timeout.is_zero() {
-            return Ok(outcome);
+            return outcome;
         }
         let deadline = std::time::Instant::now() + handoff_timeout;
         // 只等待仍记作 Accepted 的项：其余结论已经由存储事实给出。
@@ -482,7 +490,7 @@ impl MessageQueue {
                 .map(|item| item.id)
                 .collect::<Vec<_>>();
             if pending.is_empty() {
-                return Ok(outcome);
+                return outcome;
             }
             let entries = match self.query(MqFilter::default()).await {
                 Ok(entries) => entries,
@@ -493,7 +501,7 @@ impl MessageQueue {
                         %error,
                         "hand-off confirmation query failed; keeping accepted status"
                     );
-                    return Ok(outcome);
+                    return outcome;
                 }
             };
             for item in &mut outcome.items {
@@ -514,7 +522,7 @@ impl MessageQueue {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Ok(outcome);
+                return outcome;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             tokio::time::sleep(remaining.min(SEND_HANDOFF_POLL_INTERVAL)).await;
@@ -523,6 +531,14 @@ impl MessageQueue {
 
     /// 只写入发送选择并报告当下事实，不做移交等待（`enqueue_sent` 的同步语义）。
     pub(super) async fn accept_for_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
+        Ok(self
+            .producer()
+            .prepare_send(ids)
+            .await?
+            .publish_if(|_| true))
+    }
+
+    pub(super) async fn lookup_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
         let entries = self
             .query(MqFilter {
                 user_input_only: true,
@@ -530,13 +546,9 @@ impl MessageQueue {
             })
             .await?;
         let mut items = Vec::with_capacity(ids.len());
-        let mut accepted_ids = Vec::new();
         for id in ids {
             match entries.iter().find(|entry| entry.id == id) {
                 Some(entry) => {
-                    if !accepted_ids.contains(&id) {
-                        accepted_ids.push(id);
-                    }
                     items.push(MqSendItemOutcome {
                         id,
                         status: MqSendStatus::Accepted,
@@ -563,16 +575,6 @@ impl MessageQueue {
                     });
                 }
             }
-        }
-        if !accepted_ids.is_empty() {
-            let mut selection = self.inner.send_selection.lock();
-            for id in accepted_ids {
-                if !selection.contains(&id) {
-                    selection.push(id);
-                }
-            }
-            drop(selection);
-            self.notify_wake();
         }
         Ok(MqSendOutcome { items })
     }

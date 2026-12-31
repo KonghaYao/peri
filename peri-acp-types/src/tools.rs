@@ -884,15 +884,20 @@ pub trait BaseTool: Send + Sync {
     ///
     /// 默认只允许有回查保证的结果预览；未知副作用禁止整组退场。
     fn context_retention(&self) -> ContextRetention {
-        self.builtin_mcp_instance()
-            .and_then(crate::builtin_mcp::find)
-            .and_then(|instance| {
-                instance
-                    .tools
-                    .iter()
-                    .find(|tool| Some(tool.original_name) == self.mcp_tool_name())
+        let Some((instance, original)) = self.builtin_mcp_instance().zip(self.mcp_tool_name())
+        else {
+            return ContextRetention::PreviewOnly;
+        };
+        // 单出口共享工具表，旧实例只信任自己声明的工具。
+        crate::builtin_mcp::capability_of_original_tool(original)
+            .filter(|(capability, _)| {
+                crate::builtin_mcp::is_v5_server_name(instance)
+                    || instance == capability.legacy_instance
+                    || instance == capability.name
             })
-            .map_or(ContextRetention::PreviewOnly, |tool| tool.context_retention)
+            .map_or(ContextRetention::PreviewOnly, |(_, tool)| {
+                tool.context_retention
+            })
     }
 
     /// 是否直接出现在 LLM 的 tools 参数中（无需经过 SearchExtraTools 发现）。

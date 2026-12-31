@@ -92,8 +92,7 @@ pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<V
     // An observer, retry or accepted online selection can outlive its Turn.
     // None is safely reconstructed just by knowing the external task ID.
     snapshot["retained"] = json!(
-        manager.has_unsettled_external()
-            || manager.has_pending_deliveries()
+        manager.requires_live_host()
             || session.pending_compact.is_running()
             || session.v2_message_queue.has_online_obligations()
             || session

@@ -55,6 +55,7 @@ impl ItemLog {
                         Ok(None) => {
                             let mut state = self.state.lock();
                             state.turn_id = None;
+                            state.turn_lease = None;
                             state.waiting_continuation = false;
                             state.outstanding_steers.clear();
                             state.steer_holds.clear();
@@ -62,6 +63,7 @@ impl ItemLog {
                         Ok(Some(row)) if !row.status.is_open() => {
                             let mut state = self.state.lock();
                             state.turn_id = None;
+                            state.turn_lease = None;
                             state.waiting_continuation = false;
                             state.outstanding_steers.clear();
                             state.steer_holds.clear();
@@ -339,6 +341,7 @@ impl ItemLog {
             state.steer_holds.clear();
             if !waiting {
                 state.turn_id = None;
+                state.turn_lease = None;
                 state.turn_created_at = None;
                 state.turn_started_at = None;
                 state.turn_usage = TurnUsage::default();
@@ -387,6 +390,7 @@ impl ItemLog {
         {
             let mut state = self.state.lock();
             state.turn_id = None;
+            state.turn_lease = None;
             state.turn_created_at = None;
             state.turn_started_at = None;
             state.turn_usage = TurnUsage::default();

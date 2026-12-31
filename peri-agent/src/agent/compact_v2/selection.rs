@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use peri_acp_types::projection::CompactRange;
 use peri_acp_types::store::{CompactionChange, MessageFlags};
-use peri_acp_types::tools::ContextRetention;
+use peri_acp_types::tools::{ContextRetention, ToolExecutionStatus};
 use sha2::{Digest, Sha256};
 
 use super::{generation, CompactConfig, MessageProjectionDirective, PROJECTION_POLICY_VERSION};
@@ -144,13 +144,20 @@ fn units(
                 m @ BaseMessage::Tool {
                     tool_call_id,
                     is_error: false,
+                    execution,
+                    subagent_failure: None,
                     ..
                 },
             ) = message(j)
             else {
                 return false;
             };
-            remaining.remove(tool_call_id.as_str()) && eligible_message(t, m, &protected)
+            // A successful tool response can still acknowledge a running or failed task.
+            execution
+                .as_ref()
+                .is_none_or(|e| e.status == ToolExecutionStatus::Completed)
+                && remaining.remove(tool_call_id.as_str())
+                && eligible_message(t, m, &protected)
         }) && remaining.is_empty()
         {
             ranges.push(i..end);

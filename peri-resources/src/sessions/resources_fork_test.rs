@@ -5,6 +5,67 @@ use peri_acp_types::session_resources::SessionResources;
 // ─── fork 的收敛与撤销边界 ───────────────────────────────────────────────────
 
 #[tokio::test]
+async fn fork_of_frozen_summary_remaps_only_inherited_receipts() {
+    use peri_acp_types::messages::MessageId;
+    use peri_acp_types::projection::{CompactRange, MessageProjectionDirective};
+    use peri_acp_types::store::{history, MessageFlags};
+
+    let fixture = Fixture::new().await;
+    fixture.create("parent").await;
+    let mut child = fixture.child_snapshot("child", "parent").await;
+    let prompt = super::payload("question");
+    let summary = super::payload("summary");
+    let summary_id = summary.id();
+    let reminder = MessageId::new();
+    let answer = MessageId::new();
+    // The agent inherits visible messages with their flags, omitting the
+    // task reminder and the original answer replaced by this summary.
+    let range = CompactRange {
+        source: Some((answer, answer)),
+        after: Some(reminder),
+        prior_receipts: vec![(prompt.id(), "question".into()), (reminder, "task".into())],
+    };
+    child.target.meta.snapshot_at_message_id = Some(summary_id);
+    child.inherited.payloads = vec![prompt, summary];
+    child.inherited.flags.insert(
+        summary_id,
+        MessageFlags {
+            projection: Some(MessageProjectionDirective {
+                policy_version: 3,
+                compact_range: Some(Box::new(range)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    fixture.facade.save_child(&child).await.unwrap();
+    let source = fixture
+        .facade
+        .load_fork_snapshot(&child.target.thread_id)
+        .await
+        .unwrap();
+    let fork = history::remap_fork_history(
+        &"fork".to_owned(),
+        &source.payloads,
+        &source.flags,
+        MessageId::new,
+    )
+    .unwrap();
+    let active = fork.active_payloads().unwrap();
+    assert_eq!(active.len(), 2);
+    let range = fork.flags[&active[1].id()]
+        .projection
+        .as_ref()
+        .unwrap()
+        .compact_range
+        .as_ref()
+        .unwrap();
+    assert_eq!(range.source, None);
+    assert_eq!(range.after, Some(active[0].id()));
+    assert_eq!(range.prior_receipts, [(active[0].id(), "question".into())]);
+}
+
+#[tokio::test]
 async fn test_save_fork_converges_when_the_target_was_saved_without_admission() {
     let fixture = Fixture::new().await;
     fixture.create("s-fork-source").await;
