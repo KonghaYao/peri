@@ -664,6 +664,21 @@ async fn unplayable_or_mismatched_assistant_cannot_authorize_a_write() {
         (json!({}), MessageContent::Raw(vec![])),
         (
             json!({}),
+            MessageContent::Blocks(vec![ContentBlock::Unknown(json!({"type":"unsupported"}))]),
+        ),
+        (
+            json!({}),
+            MessageContent::Blocks(vec![ContentBlock::tool_result(
+                "id",
+                vec![ContentBlock::ProviderState {
+                    provider: "openai_responses".into(),
+                    data: json!({}),
+                }],
+                false,
+            )]),
+        ),
+        (
+            json!({}),
             MessageContent::Blocks(vec![ContentBlock::tool_use(
                 "id",
                 "Write",
@@ -682,5 +697,67 @@ async fn unplayable_or_mismatched_assistant_cannot_authorize_a_write() {
             Err(AgentError::LlmError(_))
         ));
         assert!(ctx.session.transcript.read().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn embedded_calls_must_match_the_whole_batch_in_replay_order() {
+    use crate::messages::{ContentBlock, MessageContent, ToolCallRequest};
+
+    let first = ContentBlock::tool_use("a", "Read", json!({}));
+    let second = ContentBlock::tool_use("b", "Read", json!({}));
+    let redacted = ContentBlock::Unknown(json!({"type":"redacted_reasoning", "data":"opaque"}));
+    for (blocks, valid) in [
+        (vec![first.clone()], false),
+        (vec![second.clone(), first.clone()], false),
+        (vec![first.clone(), first.clone()], false),
+        (
+            vec![
+                ContentBlock::reasoning_with_signature("checking", "signature"),
+                redacted,
+                first,
+                ContentBlock::text("then"),
+                second,
+            ],
+            true,
+        ),
+        (
+            vec![ContentBlock::ProviderState {
+                provider: "other".into(),
+                data: json!({}),
+            }],
+            true,
+        ),
+    ] {
+        let ctx = make_test_ctx();
+        ctx.runtime
+            .tools
+            .write()
+            .insert("Read".into(), Arc::new(read_schema_tool()));
+        let catalog = ctx
+            .runtime
+            .tool_catalog
+            .pin_working_tools(&ctx.runtime.tools.read())
+            .unwrap();
+        let ids = ["a", "b"];
+        let mut batch = Reasoning::with_tools(
+            "",
+            ids.map(|id| ToolCall::new(id, "Read", json!({}))).into(),
+        );
+        batch.source_message = Some(BaseMessage::ai_with_tool_calls(
+            MessageContent::Blocks(blocks),
+            ids.map(|id| ToolCallRequest::new(id, "Read", json!({})))
+                .into(),
+        ));
+        let outcome =
+            super::dispatch_tools(&ctx, &batch, &catalog, &CancellationToken::new()).await;
+        if valid {
+            let results = outcome.unwrap().results;
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|(_, result)| !result.is_error));
+        } else {
+            assert!(matches!(outcome, Err(AgentError::LlmError(_))));
+            assert!(ctx.session.transcript.read().is_empty());
+        }
     }
 }

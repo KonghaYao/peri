@@ -459,8 +459,18 @@ fn test_retention_uses_bound_builtin_identity_not_public_name() {
             ContextRetention::SideEffectReceipt
         );
         assert_eq!(
+            retention(Some(instance), "folder_operations"),
+            ContextRetention::SideEffectReceipt
+        );
+        assert_eq!(
             retention(Some(instance), "Unknown"),
             ContextRetention::PreviewOnly
+        );
+    }
+    for instance in ["monitor", crate::builtin_mcp::BUILTIN_V5_SERVER_NAME] {
+        assert_eq!(
+            retention(Some(instance), "monitor_read"),
+            ContextRetention::StateBearing
         );
     }
     for instance in [None, Some("web"), Some("external")] {
