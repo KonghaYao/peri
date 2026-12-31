@@ -109,6 +109,8 @@ BUILD_INPUT_FILES = (
     "mise.toml",
     "mise.lock",
     "scripts/cargo-rmcp-patched.sh",
+    "scripts/prepare-peri-srt-patch.sh",
+    "scripts/prepare-patch-cache.py",
 )
 BUILD_INPUT_DIRS = ("patches/", ".cargo/")
 
