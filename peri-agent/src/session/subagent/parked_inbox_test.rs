@@ -61,6 +61,11 @@ impl McpPoolPort for RecordingPool {
         self.registered.lock().remove(session_id);
     }
 
+    async fn close_agent_session_scope(self: Arc<Self>, session_id: &str) -> Result<(), String> {
+        self.registered.lock().remove(session_id);
+        Ok(())
+    }
+
     async fn shutdown(&self) -> McpPoolShutdownReport {
         panic!("subagent parking must not shutdown the shared pool")
     }
@@ -76,10 +81,12 @@ fn parent_session(
     pool: &Arc<RecordingPool>,
 ) -> Arc<Session> {
     store.register_bound_session("parent-thread", "/tmp/work");
-    let parent = Session::new(
+    let parent = Session::new_with_cancel_and_queue(
         Arc::from("/tmp/work"),
         FrozenContext::builder().build(),
         Some("parent-thread".into()),
+        Arc::default(),
+        MessageQueue::bind(store.clone(), "parent-thread".into()),
     );
     parent.set_subagent_host(SubagentHost {
         task_manager: Some(manager.clone()),
@@ -88,6 +95,157 @@ fn parent_session(
         ..Default::default()
     });
     parent
+}
+
+async fn wait_for_settlement(manager: &TaskManager) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.is_execution_idle() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("执行、投递与重试 worker 均须退出");
+}
+
+#[tokio::test]
+async fn terminal_retry_releases_only_the_original_child_and_allows_resume_and_close() {
+    let store = MockSessionResources::new();
+    let manager = Arc::new(TaskManager::new());
+    let pool = Arc::new(RecordingPool::default());
+    let parent = parent_session(&store, &manager, &pool);
+    store.fail_next_finalizations(usize::MAX);
+    let spawned =
+        SessionFactory::spawn_subagent(Some(&parent), spawn_config(&store, &manager, None, None))
+            .await
+            .expect("start child");
+    let child = spawned.child_thread_id.clone();
+    let owner = manager.child_owner(&child).expect("child owner");
+    let old_session = Arc::downgrade(&spawned.session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !manager.has_pending_delivery(&spawned.task_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(spawned);
+        while old_session.upgrade().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("补投只保留轻量资源，不得保留计算会话");
+    assert!(owner.check_resume().is_err());
+    assert!(manager.requires_live_host());
+    assert!(parent.queue().snapshot().await.unwrap().is_empty());
+
+    store.fail_next_finalizations(0);
+    wait_for_settlement(&manager).await;
+    let messages = parent.queue().snapshot().await.unwrap();
+    assert_eq!(messages.len(), 1);
+    let attempts = store.finalized_message_ids();
+    assert!(attempts.len() >= 3);
+    assert!(attempts
+        .iter()
+        .all(|id| Some(*id) == messages[0].delivery_id));
+    assert!(!manager.requires_live_host());
+    assert_eq!(pool.count("park", &child), 1);
+    owner.check_resume().expect("确认补投后须解除旧执行的阻断");
+
+    let mut resume = crate::session::subagent::tests::resume_config(store.clone(), child.clone());
+    resume.task_manager = Some(manager.clone());
+    resume.prompt = Some("continue".into());
+    let resumed = SessionFactory::resume_subagent(Some(&parent), resume)
+        .await
+        .expect("same-process resume");
+    assert_eq!(resumed.child_thread_id, child);
+    wait_for_settlement(&manager).await;
+    assert_eq!(pool.count("park", &child), 2);
+    manager.close_child_resources().await.expect("close child");
+    assert!(manager.child_owner(&child).is_none());
+    assert!(!manager.requires_live_host());
+}
+
+#[tokio::test]
+async fn cancelled_lead_finishes_after_a_worker_retries_beyond_the_abort_grace() {
+    use peri_acp_types::thread::AgentStatus;
+
+    let store = MockSessionResources::new();
+    let root = Arc::new(TaskManager::new());
+    let pool = Arc::new(RecordingPool::default());
+    let parent = parent_session(&store, &root, &pool);
+    let mut config = spawn_config(&store, &root, None, None);
+    let (model, entered) = super::CancelGateLLM::new();
+    config.llm = crate::session::test_resources::mock::model::fixture_source(
+        Arc::new(model),
+        "fixture-scripted",
+    );
+    let lead = SessionFactory::spawn_subagent(Some(&parent), config)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let lead_owner = root.child_owner(&lead.child_thread_id).unwrap();
+    let mut worker_config = spawn_config(&store, &lead_owner.manager, None, None);
+    worker_config.cancel_policy = SubagentCancelPolicy::Cascade;
+    store.fail_next_finalizations(usize::MAX);
+    let worker = SessionFactory::spawn_subagent(Some(&lead.session), worker_config)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lead_owner.manager.has_pending_delivery(&worker.task_id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker must enter delivery retry");
+    let result_id = store.finalized_message_ids()[0];
+    root.cancel(&lead.task_id).expect("cancel lead");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !lead_owner
+            .check_resume()
+            .is_err_and(|error| error.contains("closing"))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("lead must begin cleanup");
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    tokio::time::resume();
+    assert!(root.requires_live_host());
+    assert!(parent.queue().snapshot().await.unwrap().is_empty());
+    store.fail_next_finalizations(0);
+    wait_for_settlement(&root).await;
+    assert_eq!(root.snapshot().tasks[0].status, "cancelled");
+    assert_eq!(parent.queue().snapshot().await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .load_session_meta(&lead.child_thread_id)
+            .await
+            .unwrap()
+            .agent_status,
+        AgentStatus::Cancelled
+    );
+    assert_eq!(
+        store
+            .load_session_meta(&worker.child_thread_id)
+            .await
+            .unwrap()
+            .agent_status,
+        AgentStatus::Done
+    );
+    assert_eq!(
+        store
+            .payloads_of(&lead.child_thread_id)
+            .iter()
+            .filter(|payload| payload.id() == result_id)
+            .count(),
+        1,
+        "关闭时 worker 的原结果须恰好写入一次 lead 历史"
+    );
+    assert!(root.child_owner(&lead.child_thread_id).is_none());
+    assert!(!root.requires_live_host());
 }
 
 fn spawn_config(

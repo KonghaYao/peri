@@ -10,9 +10,15 @@ use peri_acp_types::error::AgentError;
 
 use crate::goal::controller::GoalController;
 
+fn provider_terminated(error: &AgentError) -> bool {
+    matches!(error, AgentError::ModelError(source) | AgentError::StreamRecoveryExhausted { source, .. }
+        if source.is_terminal_provider_failure())
+}
+
 /// 返回可恢复错误的稳定标签；`None` 表示该错误不应触发 goal 自动恢复。
 ///
 /// 排除项：
+/// - `ProviderTerminal`：模型明确拒绝继续，同时撤销已有的 Active 恢复周期；
 /// - `Interrupted`：用户显式取消；
 /// - `WorkBudgetExhausted`：预算耗尽需要显式授权，自动重试会绕过该契约；
 /// - `NotAvailableWithoutTurn` / `SerializationError`：确定性的调用形状错误；
@@ -20,6 +26,7 @@ use crate::goal::controller::GoalController;
 ///   确定性配置或预算错误，重试不会改变结果。
 pub fn goal_recovery_reason(error: &AgentError) -> Option<&'static str> {
     match error {
+        error if provider_terminated(error) => None,
         AgentError::Interrupted
         | AgentError::WorkBudgetExhausted { .. }
         | AgentError::NotAvailableWithoutTurn { .. }
@@ -51,8 +58,7 @@ pub fn goal_recovery_reason(error: &AgentError) -> Option<&'static str> {
 
 /// 一轮以 `LoopResult::Error` 结束后，为 active goal 安排恢复尝试。
 ///
-/// 取消的 turn 不安排（用户取消优先）；没有 goal controller 或错误不可恢复时
-/// 保持 no-op。
+/// 用户取消优先。明确的模型终态还需停止当前 Active goal 的周期恢复。
 pub async fn schedule_goal_recovery_after_error(
     controller: Option<&Arc<dyn GoalController>>,
     error: &AgentError,
@@ -61,10 +67,15 @@ pub async fn schedule_goal_recovery_after_error(
     if cancelled {
         return;
     }
-    let (Some(controller), Some(reason)) = (controller, goal_recovery_reason(error)) else {
+    let Some(controller) = controller else {
         return;
     };
-    controller.recover_after_error(reason).await;
+    if let Some(reason) = goal_recovery_reason(error) {
+        controller.recover_after_error(reason).await;
+    } else if provider_terminated(error) {
+        // 拒绝也可能发生在一次定时唤醒中，此时已有周期会继续投递。
+        controller.stop_active_recovery();
+    }
 }
 
 #[cfg(test)]

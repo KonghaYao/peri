@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::runtime::stream::{checked_stop_reason, SseDecoderFactory};
+use crate::runtime::stream::{checked_stop_reason, provider_stream_error, SseDecoderFactory};
 use crate::transport::SseEvent;
 use crate::ContentBlock;
 use crate::JsonObject;
@@ -25,7 +25,7 @@ fn malformed_frame_error(summary: &str) -> ModelError {
 
 #[derive(Default)]
 struct StreamState {
-    content: Vec<ContentBlock>,
+    blocks: Vec<ActiveKind>,
     active: Option<ActiveBlock>,
     input_tokens: u32,
     cache_creation_input_tokens: Option<u32>,
@@ -93,6 +93,9 @@ fn decode_event_inner(
 ) -> ModelResult<Vec<ModelStreamEvent>> {
     let value: Value = serde_json::from_str(&event.data)
         .map_err(|error| response::provider_protocol_error().with_error(&error))?;
+    if let Some(error) = provider_stream_error(&value, event.event.as_deref()) {
+        return Err(error);
+    }
     let payload_type = match value.get("type") {
         Some(Value::String(payload_type)) => Some(payload_type.as_str()),
         Some(_) => return Err(response::provider_protocol_error()),
@@ -173,11 +176,9 @@ fn decode_event_inner(
             let mut events = usage_event_if_changed(&mut state)?
                 .into_iter()
                 .collect::<Vec<_>>();
-            events.push(ModelStreamEvent::Completed(completed_response(&state)?));
+            events.push(ModelStreamEvent::Completed(completed_response(&mut state)?));
             Ok(events)
         }
-        "error" => Err(response::provider_protocol_error()
-            .with_message(value.get("error").unwrap_or(&value).to_string())),
         "ping" if !state.completed => Ok(Vec::new()),
         _ => Err(response::provider_protocol_error()),
     }
@@ -334,14 +335,16 @@ fn finish_block(state: &mut StreamState, value: &Value) -> ModelResult<Vec<Model
     if active.index != index {
         return Err(response::provider_protocol_error());
     }
-    match active.kind {
-        ActiveKind::Text { text } => state.content.push(ContentBlock::text(text)),
-        ActiveKind::Thinking { text, signature } => state
-            .content
-            .push(ContentBlock::Reasoning { text, signature }),
-        ActiveKind::Redacted { data } => {
-            state.content.push(ContentBlock::RedactedReasoning { data })
-        }
+    // content_block_stop 早于 message_delta，半截参数不能遮蔽随后到达的拒绝。
+    state.blocks.push(active.kind);
+    Ok(Vec::new())
+}
+
+fn decode_block(block: ActiveKind) -> ModelResult<ContentBlock> {
+    Ok(match block {
+        ActiveKind::Text { text } => ContentBlock::text(text),
+        ActiveKind::Thinking { text, signature } => ContentBlock::Reasoning { text, signature },
+        ActiveKind::Redacted { data } => ContentBlock::RedactedReasoning { data },
         ActiveKind::ToolUse {
             id,
             name,
@@ -354,12 +357,11 @@ fn finish_block(state: &mut StreamState, value: &Value) -> ModelResult<Vec<Model
             })?;
             let arguments = JsonObject::from_value(arguments)
                 .map_err(|error| response::provider_protocol_error().with_error(&error))?;
-            state.content.push(ContentBlock::ToolUse {
+            ContentBlock::ToolUse {
                 tool_call: ToolCall::new(id, name, arguments),
-            });
+            }
         }
-    }
-    Ok(Vec::new())
+    })
 }
 
 fn update_input_usage(state: &mut StreamState, usage: Option<&Value>) -> ModelResult<()> {
@@ -421,9 +423,13 @@ fn current_usage(state: &StreamState) -> ModelResult<TokenUsage> {
     })
 }
 
-fn completed_response(state: &StreamState) -> ModelResult<ModelResponse> {
-    let tool_calls = state
-        .content
+fn completed_response(state: &mut StreamState) -> ModelResult<ModelResponse> {
+    let content = state
+        .blocks
+        .drain(..)
+        .map(decode_block)
+        .collect::<ModelResult<Vec<_>>>()?;
+    let tool_calls = content
         .iter()
         .filter_map(|block| match block {
             ContentBlock::ToolUse { tool_call } => Some(tool_call.clone()),
@@ -432,7 +438,7 @@ fn completed_response(state: &StreamState) -> ModelResult<ModelResponse> {
         .collect();
     let usage = current_usage(state)?;
     ModelResponse::try_new(
-        ModelMessage::assistant(state.content.clone(), tool_calls),
+        ModelMessage::assistant(content, tool_calls),
         state
             .stop_reason
             .clone()

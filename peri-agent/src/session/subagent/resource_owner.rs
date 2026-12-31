@@ -40,6 +40,7 @@ pub struct ParkedChildOwner {
 #[derive(Default)]
 struct OwnerState {
     execution: Option<ExecutionBinding>,
+    terminal_retry_done: Option<tokio_util::sync::CancellationToken>,
     closing: bool,
     preparing: bool,
     failure: Option<String>,
@@ -48,6 +49,14 @@ struct OwnerState {
 }
 
 impl OwnerState {
+    fn finish_execution(&mut self, failure: Option<String>) {
+        self.execution = None;
+        self.failure = failure;
+        if let Some(done) = self.terminal_retry_done.take() {
+            done.cancel();
+        }
+    }
+
     fn check_admission(&self) -> Result<(), String> {
         if self.closing {
             return Err("child resource owner is closing".into());
@@ -168,6 +177,10 @@ impl ParkedChildOwner {
 
     pub fn failure(&self) -> Option<String> {
         self.state.lock().failure.clone()
+    }
+
+    pub(super) fn terminal_retry_done(&self) -> Option<tokio_util::sync::CancellationToken> {
+        self.state.lock().terminal_retry_done.clone()
     }
 
     /// 已持久化的收件可以冷恢复，尚未交接的工作仍依赖当前宿主。
@@ -536,13 +549,57 @@ fn close_settlement_delivery_id(
     peri_acp_types::messages::MessageId::from(uuid::Uuid::from_bytes(bytes))
 }
 
+/// 补投和旧执行收尾可以先后抵达。两者都确认才释放原 permit；
+/// 回调丢失时 permit 的 Drop 仍会阻止重入。
+#[derive(Default)]
+pub(super) struct TerminalRetry {
+    delivered: bool,
+    permit: Option<ChildExecutionPermit>,
+}
+
+impl TerminalRetry {
+    pub(super) fn track(
+        delivery: &mut peri_acp_types::tasks::OnBgCompleteFn,
+    ) -> Arc<parking_lot::Mutex<Self>> {
+        let receipt = Arc::new(parking_lot::Mutex::new(Self::default()));
+        let on_success = receipt.clone();
+        let retry = delivery.clone();
+        *delivery = Arc::new(move |result, kind| {
+            retry(result, kind)?;
+            let mut state = on_success.lock();
+            state.delivered = true;
+            if let Some(permit) = state.permit.take() {
+                permit.finish(Ok(()));
+            }
+            Ok(())
+        });
+        receipt
+    }
+
+    pub(super) fn finish_after_delivery(&mut self, permit: ChildExecutionPermit) {
+        if self.delivered {
+            permit.finish(Ok(()));
+        } else {
+            self.permit = Some(permit);
+        }
+    }
+}
+
 impl ChildExecutionPermit {
+    pub(super) fn mark_terminal_retry(&self) {
+        let mut state = self.owner.state.lock();
+        if state.execution.as_ref() == Some(&self.execution) {
+            state
+                .terminal_retry_done
+                .get_or_insert_with(Default::default);
+        }
+    }
+
     /// 必须在状态提交和旧事件排空之后调用；失败阻止新执行抢占未结清的资源。
     pub fn finish(mut self, result: Result<(), String>) {
         let mut state = self.owner.state.lock();
         if state.execution.as_ref() == Some(&self.execution) {
-            state.execution = None;
-            state.failure = result.err();
+            state.finish_execution(result.err());
         }
         self.finished = true;
     }
@@ -553,8 +610,9 @@ impl Drop for ChildExecutionPermit {
         if !self.finished {
             let mut state = self.owner.state.lock();
             if state.execution.as_ref() == Some(&self.execution) {
-                state.execution = None;
-                state.failure = Some("child execution ended without terminal settlement".into());
+                state.finish_execution(Some(
+                    "child execution ended without terminal settlement".into(),
+                ));
                 tracing::error!(child_thread_id = %self.owner.child_thread_id, "child resource owner retained unconfirmed execution");
             }
         }

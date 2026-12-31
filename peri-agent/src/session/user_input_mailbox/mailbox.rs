@@ -201,6 +201,18 @@ pub(super) struct CommandReceipt {
     pub(super) taken_back: Option<UserInput>,
 }
 
+pub(super) struct PendingWithdrawal {
+    command_id: String,
+    fingerprint: u64,
+    pub(super) draft: UserInput,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum OperationKey {
+    Command(String),
+    Withdrawal(uuid::Uuid),
+}
+
 pub(super) struct MailboxState {
     pub(super) revision: u64,
     /// 记录序号的下一个值；用于判断一条记录是否早于某次 MQ 查询。
@@ -219,7 +231,8 @@ pub(super) struct MailboxState {
     pub(super) terminal_display: Vec<TerminalDisplay>,
     pub(super) ready: Vec<String>,
     pub(super) commands: HashMap<String, CommandReceipt>,
-    command_locks: HashMap<String, std::sync::Weak<futures::lock::Mutex<()>>>,
+    pub(super) withdrawals: HashMap<uuid::Uuid, PendingWithdrawal>,
+    command_locks: HashMap<OperationKey, std::sync::Weak<futures::lock::Mutex<()>>>,
     pub(super) active: Option<ActiveRun>,
     /// 等待 MQ 提交的接纳。按请求计容量，对账按 ID 避免抢先恢复其调度策略。
     pub(super) admissions_in_flight: Vec<uuid::Uuid>,
@@ -332,6 +345,67 @@ impl MailboxState {
         }
     }
 
+    /// 同一输入最多冻结一份原稿。重查时即使对账已移除记录，仍以首次命令为准。
+    pub(super) fn begin_withdrawal(
+        &mut self,
+        request: &peri_acp_types::session::TakeBackUserInputRequest,
+        fingerprint: u64,
+        include_dispatching: bool,
+        uuid: uuid::Uuid,
+    ) -> Option<(u64, bool)> {
+        if self.terminal_identities.contains_key(&uuid) {
+            self.withdrawals.remove(&uuid);
+            return None;
+        }
+        let record = self
+            .records
+            .iter()
+            .find(|record| record.input_id == request.input_id);
+        let retry = self
+            .withdrawals
+            .get(&uuid)
+            .is_some_and(|w| w.command_id == request.command_id);
+        if let Some(record) = record {
+            // 只在首次准入时要求 Queued。之后的发送选择并不证明 Receive 已移交，
+            // 原命令仍须由 MQ 和历史裁决，否则查询失败的 Dispatching 会丢掉原稿。
+            if !(record.state == UserInputState::Queued
+                || (include_dispatching || retry) && record.state == UserInputState::Dispatching)
+            {
+                if retry {
+                    self.withdrawals.remove(&uuid);
+                }
+                return None;
+            }
+            self.withdrawals
+                .entry(uuid)
+                .or_insert_with(|| PendingWithdrawal {
+                    command_id: request.command_id.clone(),
+                    fingerprint: record.fingerprint,
+                    draft: UserInput {
+                        input_id: record.input_id.clone(),
+                        content: record.content.clone(),
+                        original_draft: record.original_draft.clone(),
+                        plugin_selections: record.plugin_selections.clone(),
+                    },
+                });
+        } else if !retry {
+            return None;
+        }
+        let input_fingerprint = self.withdrawals.get(&uuid)?.fingerprint;
+        self.begin_command(&request.command_id, fingerprint, PendingCommand::Withdraw);
+        Some((input_fingerprint, retry))
+    }
+
+    pub(super) fn clear_withdrawal(&mut self, uuid: uuid::Uuid, command_id: &str) {
+        if self
+            .withdrawals
+            .get(&uuid)
+            .is_some_and(|w| w.command_id == command_id)
+        {
+            self.withdrawals.remove(&uuid);
+        }
+    }
+
     /// MQ 写入可在调用方取消后完成。发起前固定命令身份，迟到重试只能使用原请求。
     pub(super) fn begin_command(
         &mut self,
@@ -414,6 +488,7 @@ impl UserInputMailbox {
                 terminal_display: Vec::new(),
                 ready: Vec::new(),
                 commands: HashMap::new(),
+                withdrawals: HashMap::new(),
                 command_locks: HashMap::new(),
                 active: None,
                 admissions_in_flight: Vec::new(),
@@ -434,15 +509,22 @@ impl UserInputMailbox {
         &self.generation
     }
 
-    /// 仅相同命令 ID 的并发请求等待彼此，保证先核对首份回执，再决定是否重试。
-    /// Stop 和不同命令都不等待持久化。同一命令的最后一个等待者退出后释放锁。
+    /// 同命令先核对首份回执。取回再按输入串行化，避免将另一命令刚提交的删除当作自己的回执。
     pub(super) async fn lock_command(&self, command: &str) -> futures::lock::OwnedMutexGuard<()> {
+        self.lock_operation(OperationKey::Command(command.to_owned()))
+            .await
+    }
+
+    pub(super) async fn lock_operation(
+        &self,
+        key: OperationKey,
+    ) -> futures::lock::OwnedMutexGuard<()> {
         let lock = {
             let mut state = self.state.lock();
             state
                 .command_locks
                 .retain(|_, lock| lock.strong_count() != 0);
-            let entry = state.command_locks.entry(command.to_owned()).or_default();
+            let entry = state.command_locks.entry(key).or_default();
             entry.upgrade().unwrap_or_else(|| {
                 let lock = Arc::new(futures::lock::Mutex::new(()));
                 *entry = Arc::downgrade(&lock);

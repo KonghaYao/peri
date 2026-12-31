@@ -360,6 +360,9 @@ async fn create_bound_thread_fixture(cfg: &AcpServerConfig, session_id: &str, cw
 #[path = "attempt_wire_test.rs"]
 mod attempt_wire_tests;
 
+#[path = "blocked_input_test.rs"]
+mod blocked_input_tests;
+
 /// host task scope 已关闭时，prompt request 仍必须收到一次 terminal error response。
 #[tokio::test]
 async fn test_rejected_prompt_task_returns_terminal_error() {

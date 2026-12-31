@@ -178,6 +178,57 @@ async fn stream_refusal_without_message_stop_is_terminal() {
 }
 
 #[tokio::test]
+async fn refusal_outranks_partial_tool_json_even_after_block_stop() {
+    let prefix = concat!(
+        "event: message_start\ndata: {\"message\":{\"id\":\"body-id\"}}\n\n",
+        "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"Write\"}}\n\n",
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\n",
+        "event: content_block_stop\ndata: {\"index\":0}\n\n",
+    );
+    let refusal = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"refusal\"}}\n\n";
+    let tool = concat!(
+        "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "event: message_stop\ndata: {}\n\n",
+    );
+    for (chunks, terminal) in [
+        (vec![format!("{prefix}{refusal}").into_bytes()], true),
+        (
+            vec![prefix.as_bytes().to_vec(), refusal.as_bytes().to_vec()],
+            true,
+        ),
+        (vec![format!("{prefix}{tool}").into_bytes()], false),
+    ] {
+        let transport = Arc::new(FakeTransport::with_response(FakeResponse {
+            status: 200,
+            request_id: None,
+            body: FakeBody::Chunks(chunks.into_iter().map(Ok).collect()),
+        }));
+        let events = AnthropicModel::with_transport(config_with_retry(2), transport.clone())
+            .stream(
+                ModelRequest::new(vec![ModelMessage::user_text("go")]),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        let Some(Ok(ModelStreamEvent::Interrupted { error, .. })) = events.last() else {
+            panic!("partial tool must not complete: {events:?}");
+        };
+        assert_eq!(error.is_terminal_provider_failure(), terminal);
+        if terminal {
+            assert_eq!(error.diagnostic().message(), Some("refusal"));
+        } else {
+            assert_eq!(
+                error.diagnostic().protocol(),
+                Some(crate::ProtocolErrorKind::Provider)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn stream_response_roundtrip_serializes_tool_use_once() {
     let transport = Arc::new(FakeTransport::with_response(FakeResponse {
         status: 200,
