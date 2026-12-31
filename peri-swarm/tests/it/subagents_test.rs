@@ -1,6 +1,6 @@
 //! `sessions.subagents` against a real Peri SQLite session store.
 //!
-//! The fixture writes a root tree through the real `Resources` facade
+//! The fixture writes a root tree through the real `SessionResources` facade
 //! (`create_session` / `save_child` / `update_session_meta`), seeds the Swarm
 //! row with its root identity, and then drives the real axum router over an
 //! `AcpSwarmService`. No ACP host is spawned: these routes only read persisted
@@ -16,12 +16,12 @@ use axum::Router;
 use peri_acp_types::messages::{BaseMessage, ContentBlock};
 use peri_acp_types::session_resources::{
     ChildSnapshot, FrozenSnapshotBytes, FrozenState, NewSession, NewSessionMeta, SessionMetaPatch,
-    SessionResources, SessionStoreShutdownPort,
+    SessionResources,
 };
 use peri_acp_types::store::{InheritedContext, PersistedPayload};
 use peri_acp_types::thread::AgentStatus;
 use peri_acp_types::workspace::{ResolvedWorkspace, SessionBinding};
-use peri_resources::Resources;
+use peri_resources::sessions::open_store_and_facade_for_tests;
 use peri_swarm::actor::service::{AcpSwarmService, ActorServiceConfig};
 use peri_swarm::config::{SwarmConfig, API_KEY_ENV, WORKSPACE_ROOT_ENV};
 use peri_swarm::domain::{EnvironmentRef, SessionState};
@@ -219,10 +219,9 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
     let db = tempfile::tempdir().expect("session store");
     let db_path: PathBuf = db.path().join("threads.db");
 
-    let resources = Resources::open_with(Some(db_path.clone()))
+    let (writer, facade) = open_store_and_facade_for_tests(&db_path)
         .await
         .expect("open session store");
-    let (facade, owner) = resources.into_parts();
     let workspace = facade
         .resolve_workspace(repo.path())
         .await
@@ -234,7 +233,7 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
         .await
         .expect("root A");
     save_child(
-        facade.as_ref(),
+        &facade,
         ROOT,
         ROOT,
         DIRECT,
@@ -244,7 +243,7 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
     )
     .await;
     save_child(
-        facade.as_ref(),
+        &facade,
         ROOT,
         DIRECT,
         NESTED,
@@ -254,7 +253,7 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
     )
     .await;
     save_child(
-        facade.as_ref(),
+        &facade,
         ROOT,
         ROOT,
         CLOSED,
@@ -337,7 +336,7 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
         .await
         .expect("root B");
     save_child(
-        facade.as_ref(),
+        &facade,
         OTHER_ROOT,
         OTHER_ROOT,
         OTHER_CHILD,
@@ -353,8 +352,10 @@ async fn fixture_with_history(seed: HistorySeed) -> Fixture {
         .await
         .expect("root C");
 
-    owner.shutdown().await.expect("close fixture store");
+    // The first authorized request opens a fresh read-only pool. Wait for
+    // the writer's WAL cleanup so that opening it cannot race a checkpoint.
     drop(facade);
+    writer.close().await;
 
     let store = Arc::new(MemorySwarmStore::new());
     seed_session(&store, LOGICAL, ROOT, &workspace.cwd).await;

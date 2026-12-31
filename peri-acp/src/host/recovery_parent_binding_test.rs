@@ -63,9 +63,12 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
 
     let report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered, vec!["child-b".to_owned()]);
+    // 父级被结果唤醒后即可消费，在 Receive 前核对投递和父任务投影。
     let gate = recovery_child::launch_until_root_admission(&recovery, &report).await;
-    let notices = recovery_child::parent_notices(&harness, &root).await;
-    assert_eq!(notices.len(), 1, "父 MQ 必须收到一条恢复结果");
+    assert_eq!(
+        recovery_child::parent_notices(&harness, &root).await.len(),
+        1
+    );
     harness._mock.assert_async().await;
 
     // 结果通知先于父任务结算提交；以任务投影离开 running 作为收尾完成的可观察点，

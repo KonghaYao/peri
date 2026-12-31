@@ -220,8 +220,14 @@ async fn grep_path_parameter_is_preserved_not_renamed_to_file_path() {
             json!({"tool_name": "Grep", "params": {"pattern": "tokio|serde", "path": "/tmp/a"}}),
         ),
     ] {
-        let reasoning =
-            Reasoning::with_tools("", vec![ToolCall::new("call-grep-1", wrapper_name, input)]);
+        let reasoning = Reasoning::with_tools(
+            "",
+            vec![ToolCall::new(
+                format!("grep-{wrapper_name}"),
+                wrapper_name,
+                input,
+            )],
+        );
         let outcome = tool_dispatch::dispatch_tools(
             &context,
             &reasoning,
@@ -417,14 +423,14 @@ async fn accept_edit_applies_to_wrapper_write_and_edit_but_not_bash_or_mcp() {
             ],
         ),
     ] {
+        // The two aliases share a session, but each batch is a new model response.
+        let ids = ["write", "edit", "bash", "mcp"].map(|name| format!("{wrapper_name}-{name}"));
         let reasoning = Reasoning::with_tools(
             "",
-            vec![
-                ToolCall::new("write", wrapper_name, inputs[0].clone()),
-                ToolCall::new("edit", wrapper_name, inputs[1].clone()),
-                ToolCall::new("bash", wrapper_name, inputs[2].clone()),
-                ToolCall::new("mcp", wrapper_name, inputs[3].clone()),
-            ],
+            ids.iter()
+                .zip(inputs)
+                .map(|(id, input)| ToolCall::new(id, wrapper_name, input))
+                .collect(),
         );
 
         let outcome = tool_dispatch::dispatch_tools(
@@ -436,13 +442,16 @@ async fn accept_edit_applies_to_wrapper_write_and_edit_but_not_bash_or_mcp() {
         .await
         .unwrap();
 
-        let result_by_id: std::collections::HashMap<_, _> = outcome
+        assert_eq!(outcome.results.len(), ids.len());
+        for ((call, result), (id, expected_error)) in outcome
             .results
             .iter()
-            .map(|(_, result)| (result.tool_call_id.as_str(), result))
-            .collect();
-        assert!(!result_by_id["write"].is_error && !result_by_id["edit"].is_error);
-        assert!(result_by_id["bash"].is_error && result_by_id["mcp"].is_error);
+            .zip(ids.iter().zip([false, false, true, true]))
+        {
+            assert_eq!(&call.id, id);
+            assert_eq!(&result.tool_call_id, id);
+            assert_eq!(result.is_error, expected_error, "{id}: {result:?}");
+        }
     }
 
     assert_eq!(
