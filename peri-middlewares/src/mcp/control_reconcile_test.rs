@@ -179,10 +179,11 @@ async fn reconcile_replace_isolates_old_generation_handles() {
     );
     assert_eq!(replaced.status, McpControlStatus::Connected);
     assert!(!old_handle.call_gate.is_open());
-    let error = old_tool
-        .invoke(json!({}), peri_agent::tools::ToolContext::new(&[], "."))
-        .await
-        .unwrap_err();
+    let mut dispatched = true;
+    let mut context = peri_agent::tools::ToolContext::new(&[], ".");
+    context.mcp_dispatch_started = Some(&mut dispatched);
+    let error = old_tool.invoke(json!({}), context).await.unwrap_err();
+    assert!(!dispatched, "a retired handle cannot reach the server");
     assert!(matches!(
         error.downcast_ref::<super::super::ToolCallError>(),
         Some(super::super::ToolCallError::Unavailable { .. })

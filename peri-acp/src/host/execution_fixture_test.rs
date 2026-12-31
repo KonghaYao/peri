@@ -147,7 +147,6 @@ impl SessionAccessPort for MockSessionAccess {
     ) -> Option<peri_acp_types::frozen::DeregisterRuntimeFn> {
         None
     }
-    fn cancel_cascade_children(&self, _session_id: &str) {}
     fn cron_bridge_for(&self, _session_id: &str) -> bool {
         false
     }

@@ -52,10 +52,6 @@ impl SessionAccessPort for SessionDeliveryAccess {
         unimplemented!("session bg complete callback must not read deregister_runtime")
     }
 
-    fn cancel_cascade_children(&self, _session_id: &str) {
-        unimplemented!("session bg complete callback must not cascade children")
-    }
-
     fn cron_bridge_for(&self, _session_id: &str) -> bool {
         unimplemented!("session bg complete callback must not start cron bridge")
     }

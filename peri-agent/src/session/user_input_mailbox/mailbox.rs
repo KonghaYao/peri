@@ -723,11 +723,11 @@ impl UserInputMailbox {
         futures::executor::block_on(self.finish_attempt(ticket, fallback));
     }
 
-    pub fn stop_sync(&self) {
+    pub fn stop_sync(self: &Arc<Self>) {
         futures::executor::block_on(self.stop());
     }
 
-    pub fn stop_attempt_sync(&self, request_id: &str, generation: &str) -> bool {
+    pub fn stop_attempt_sync(self: &Arc<Self>, request_id: &str, generation: &str) -> bool {
         futures::executor::block_on(self.stop_attempt(request_id, generation))
     }
 

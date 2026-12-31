@@ -18,7 +18,7 @@ pub struct AttemptContext {
     step: AtomicUsize,
     /// 工作目录（只读）
     pub cwd: Arc<str>,
-    /// Cancel token（与 SessionConfig 共享）
+    /// 本轮执行令牌，取消它不影响会话中的其他执行。
     pub cancel_token: Arc<CancellationToken>,
     /// Turn 开始时间（用于耗时统计）
     pub started_at: Instant,

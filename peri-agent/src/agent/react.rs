@@ -394,6 +394,13 @@ pub trait ReactLLM: Send + Sync {
         crate::agent::token::estimate_request_tokens(messages, tools)
     }
 
+    /// Pin the dynamic system prompt once for final admission and this call only.
+    fn pin_request_prompt(
+        &self,
+    ) -> crate::error::AgentResult<Option<Box<dyn ReactLLM + Send + Sync>>> {
+        Ok(None)
+    }
+
     /// 返回由安全 `PreparedModelRequest` 投影出的 Provider 请求体，用于受控观测。
     ///
     /// 此方法绝不返回 headers 或认证信息。默认实现返回 None。
@@ -487,6 +494,12 @@ impl ReactLLM for Box<dyn ReactLLM + Send + Sync> {
 
     fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
         (**self).estimate_request_tokens(messages, tools)
+    }
+
+    fn pin_request_prompt(
+        &self,
+    ) -> crate::error::AgentResult<Option<Box<dyn ReactLLM + Send + Sync>>> {
+        (**self).pin_request_prompt()
     }
 
     fn observed_provider_request_body(

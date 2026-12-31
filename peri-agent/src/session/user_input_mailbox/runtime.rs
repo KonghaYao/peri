@@ -1,5 +1,7 @@
 //! 执行预留、attempt 生命周期、停止与领取标记。
 
+use std::sync::Arc;
+
 use peri_acp_types::event_v2::StateEvent;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::PluginSelection;
@@ -343,16 +345,26 @@ impl UserInputMailbox {
         }
     }
 
-    pub async fn stop(&self) {
-        self.stop_matching(None).await;
+    pub async fn stop(self: &Arc<Self>) {
+        if let Some(reclaim) = self.begin_stop(None) {
+            reclaim.await;
+        }
     }
 
     /// 携带服务端执行身份的 Stop；迟到请求不得取消后来的执行。
-    pub async fn stop_attempt(&self, request_id: &str, generation: &str) -> bool {
-        self.stop_matching(Some((request_id, generation))).await
+    pub async fn stop_attempt(self: &Arc<Self>, request_id: &str, generation: &str) -> bool {
+        let Some(reclaim) = self.begin_stop(Some((request_id, generation))) else {
+            return false;
+        };
+        reclaim.await;
+        true
     }
 
-    async fn stop_matching(&self, target: Option<(&str, &str)>) -> bool {
+    /// 同步撤销本代次的执行和发送许可。仅 MQ 对账可以离开宿主的准入锁后执行。
+    pub fn begin_stop(
+        self: &Arc<Self>,
+        target: Option<(&str, &str)>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
         let (cancel, boundary) = {
             let mut state = self.state.lock();
             if let Some((request_id, generation)) = target {
@@ -362,7 +374,7 @@ impl UserInputMailbox {
                         active.managed && active.cancel.is_some() && active.ticket.id == request_id
                     })
                 {
-                    return false;
+                    return None;
                 }
             }
             state.stop_epoch += 1;
@@ -384,10 +396,12 @@ impl UserInputMailbox {
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        if let Some(boundary) = boundary {
-            self.reclaim(boundary).await;
-        }
-        true
+        let mailbox = Arc::clone(self);
+        Some(async move {
+            if let Some(boundary) = boundary {
+                mailbox.reclaim(boundary).await;
+            }
+        })
     }
 
     /// 会话关闭或持久化不确定时冻结当前 owner，旧 generation 永不重新准入。

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::MessageQueue;
+use peri_acp_types::tasks::{TaskManager, TaskRegistrations};
 
 #[derive(Default)]
 pub(crate) struct SessionActivation {
@@ -21,6 +22,7 @@ struct Activation {
     /// 此次准入已取得的 MQ 身份。后到的输入有自己的执行资格。
     inputs: Arc<[MessageId]>,
     blocked: HashSet<MessageId>,
+    detached: Arc<TaskRegistrations>,
 }
 
 impl Activation {
@@ -55,11 +57,23 @@ impl SessionActivation {
     }
 
     pub(crate) fn suppress(&self) {
+        self.stop_turn(None);
+    }
+
+    pub(crate) fn stop_turn(&self, registrations: Option<TaskRegistrations>) {
         let mut state = self.state.lock();
+        if let Some(earlier) = registrations {
+            state.detached = Arc::new(earlier);
+        }
         state.stopped = true;
         state.enabled = false;
         let inputs = Arc::clone(&state.inputs);
         state.blocked.extend(inputs.iter().copied());
+    }
+
+    pub(crate) fn pending_turn_delivery(&self, tasks: &dyn TaskManager) -> bool {
+        let earlier = Arc::clone(&self.state.lock().detached);
+        tasks.expects_delivery_except(&earlier)
     }
 
     /// 恢复旧执行不得清除已提交的 Stop。

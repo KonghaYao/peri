@@ -9,9 +9,10 @@
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::tasks::NoopTaskManager;
 use peri_acp_types::thread::{completion_target, AgentStatus, ThreadId, WorkState};
+use peri_agent::session::subagent::TerminalMqRoute;
 use tokio_util::sync::CancellationToken;
 
-use super::super::{AcpServerConfig, SharedSessions};
+use super::super::{activation, AcpServerConfig, SharedSessions};
 use crate::session::RecoveryDelivery;
 
 /// 恢复 child 的父级任务终态；`None`（早失败/结算未提交）按取消收尾。
@@ -36,20 +37,46 @@ pub(crate) async fn has_pending_child_results(
     resources: &dyn peri_acp_types::session_resources::SessionResources,
     session_id: &str,
 ) -> bool {
-    let Some((thread, children)) = manager.get_session(session_id).and_then(|runtime| {
+    let Some((thread, children, queue)) = manager.get_session(session_id).and_then(|runtime| {
         let slot = runtime.recovery_parent.lock();
         slot.as_ref()
             .filter(|delivery| !delivery.children.is_empty())
-            .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
+            .map(|delivery| {
+                (
+                    runtime.thread_id.clone(),
+                    delivery.children.clone(),
+                    runtime.v2_message_queue.clone(),
+                )
+            })
     }) else {
         return false;
     };
+    let deadline = tokio::time::Instant::now() + activation::DISPATCH_RECHECK_BUDGET;
     for child in children.iter() {
-        let meta = match resources.load_session_meta(child).await {
-            Ok(meta) => meta,
-            Err(error) => {
+        // 结算后可能只剩本次唤醒。短暂失败先退避重读，耗尽预算再交回原监听器。
+        let lookup = activation::checked_dispatch_query(
+            session_id,
+            "recovered child terminal",
+            deadline,
+            || async {
+                match resources.load_session_meta(child).await {
+                    Err(error) if TerminalMqRoute::can_retry(&error) => Err(error),
+                    result => Ok(result),
+                }
+            },
+        )
+        .await;
+        let meta = match lookup {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(error)) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
                     "recovery: cannot confirm child settlement; retry with session/resume");
+                return true;
+            }
+            Err(error) => {
+                tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
+                    "recovery: child settlement lookup deferred to listener");
+                queue.request_recheck();
                 return true;
             }
         };
@@ -212,7 +239,7 @@ async fn register(
         return Ok(false);
     }
 
-    // Stop follows the saved policy; closing the session still cancels all children.
+    // Keep the child reachable for explicit cancellation and session shutdown.
     let Some(mut parent_session) = cfg.session_manager.get_session_mut(&parent_session_id) else {
         abort_recovery_launch(cfg, child_session_id);
         return Ok(false);
@@ -229,15 +256,15 @@ async fn register(
     Ok(true)
 }
 
-/// child 终态结算后收尾父级任务投影与运行时登记。
+/// 返回 true 表示父级已接手补投；缺少登记时由恢复方继续持有原始结果。
 pub(crate) fn finish_recovered_child(
     cfg: &AcpServerConfig,
     delivery: &RecoveryDelivery,
     terminal: Option<RecoveryTaskTerminal>,
     retry: Option<peri_acp_types::tasks::OnBgCompleteFn>,
-) {
+) -> bool {
     let Some(binding) = delivery.task.as_ref() else {
-        return;
+        return false;
     };
     let Some(mut parent_session) = cfg
         .session_manager
@@ -247,7 +274,7 @@ pub(crate) fn finish_recovered_child(
             parent_thread_id = %binding.parent,
             "recovery task binding dropped with its parent session"
         );
-        return;
+        return false;
     };
     let owned = parent_session
         .active_agents
@@ -268,7 +295,7 @@ pub(crate) fn finish_recovered_child(
     task_manager.confirm_external_execution_stopped(&binding.ticket);
 
     if binding.ticket.is_settled() {
-        return;
+        return false;
     }
     let (success, output) = match terminal {
         Some(RecoveryTaskTerminal::Completed { success, output }) => (success, output),
@@ -299,13 +326,25 @@ pub(crate) fn finish_recovered_child(
         shell_output: None,
     };
     if let Some(retry) = retry {
-        if let Err(error) = task_manager.settle_completed(&binding.ticket, result, retry) {
+        // 登记过期和首次投递失败都会返回 Err，只有后者已经交给父级补投器。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let accepted = Arc::new(AtomicBool::new(false));
+        let observed = accepted.clone();
+        let deliver: peri_acp_types::tasks::OnBgCompleteFn = Arc::new(move |result, kind| {
+            observed.store(true, Ordering::Release);
+            retry(result, kind)
+        });
+        if let Err(error) = task_manager.settle_completed(&binding.ticket, result, deliver) {
             tracing::warn!(task_id = %binding.task_id, %error, "recovered child delivery pending");
         }
+        accepted.load(Ordering::Acquire)
     } else {
         // Already committed, or no result on early failure. For cancelled
         // tasks complete only releases cleanup, without a second UI event.
         task_manager.complete(&binding.ticket, result);
+        false
     }
 }
 

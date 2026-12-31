@@ -170,3 +170,56 @@ async fn snapshot_before_enqueue_retry_does_not_authorize_an_unrelated_task() {
         }
     }
 }
+
+#[tokio::test]
+async fn stopped_selection_needs_reselection_after_reloading_sqlite() {
+    let session = crate::session::test_resources::TestSession::open().await;
+    let inbox = Arc::new(SessionInbox::new(Arc::new(session.queue())));
+    let mailbox = UserInputMailbox::new("session".into(), inbox, Arc::new(|_| {}));
+    let ticket = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    let stopped = make_input(&mailbox, "do not send");
+    mailbox.enqueue_at_tool_boundary(&stopped).await.unwrap();
+    mailbox
+        .dispatch(&make_dispatch(&mailbox, &[&stopped]))
+        .await
+        .unwrap();
+    mailbox.stop().await;
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+        .await;
+    drop(mailbox);
+
+    let inbox = Arc::new(SessionInbox::new(Arc::new(session.queue())));
+    let restored = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+    restored.hydrate().await.unwrap();
+    let task = restored
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    assert!(restored.pending_steer_ids(&[]).is_empty());
+    restored.select_tool_boundary_inputs().await.unwrap();
+    assert!(inbox.queue().selected_input_ids().is_empty());
+    assert_eq!(restored.snapshot().await.items[0].input_id, stopped.input_id);
+
+    let fresh = make_input(&restored, "current steer");
+    restored.enqueue_at_tool_boundary(&fresh).await.unwrap();
+    restored.select_tool_boundary_inputs().await.unwrap();
+    deliver_only_input(&restored, &inbox, &fresh).await;
+    restored
+        .finish_attempt(&task, UserInputAttemptOutcome::Completed)
+        .await;
+    restored
+        .dispatch(&make_dispatch(&restored, &[&stopped]))
+        .await
+        .unwrap();
+    let ticket = restored.reserve_run().unwrap();
+    assert!(
+        restored
+            .attach_attempt(&ticket, CancellationToken::new())
+            .await
+    );
+    deliver_only_input(&restored, &inbox, &stopped).await;
+}

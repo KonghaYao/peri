@@ -495,3 +495,62 @@ async fn stop_on_steered_managed_turn_suppresses_activation_and_continuation() {
         .session_manager
         .pre_close_session(&harness.session_id);
 }
+
+#[tokio::test]
+#[serial]
+async fn stopped_shell_stays_live_without_holding_the_next_answer_open() {
+    use crate::host::pending_continuation::PendingContinuationProbe;
+
+    let harness = ActivationHarness::new().await;
+    let id = &harness.session_id;
+    let manager = harness
+        .cfg
+        .session_manager
+        .get_session(id)
+        .unwrap()
+        .task_manager
+        .clone();
+    let probe = PendingContinuationProbe::new(&harness.sessions, &harness.cfg);
+    let ticket = manager
+        .register(BgTaskRegistration {
+            task_id: "previous".into(),
+            kind: BgTaskKind::Shell,
+            summary: "background shell".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    harness
+        .task_tickets
+        .lock()
+        .unwrap()
+        .insert("previous".into(), ticket);
+    assert!(probe.pending_continuation(id).await);
+    stop(&harness, &mut *harness.sessions.lock().await).await;
+
+    let reply = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": id, "message": {"role": "user", "content": "unrelated"}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["stopReason"], "end_turn");
+    harness._mock.assert_async().await;
+    assert!(manager.requires_live_host());
+    assert!(manager.expects_delivery());
+    assert!(!probe.pending_continuation(id).await);
+    harness
+        .complete_task("previous", BgTaskKind::Shell, true)
+        .await;
+    assert!(!manager.registrations().contains_key("previous"));
+    assert!(
+        probe.pending_continuation(id).await,
+        "new MQ result still wakes"
+    );
+}

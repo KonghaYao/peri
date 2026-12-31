@@ -146,8 +146,6 @@ pub struct V2ExecuteRequest {
     pub stage_build: StageBuildFn,
     /// LLM 缓存回写（ACP 侧 AgentPool；Phase 1 装配产物入池）。
     pub store_llm: Arc<dyn Fn(CachedLlmInstances) + Send + Sync>,
-    /// cancel cascade 子 agent（ACP 侧 SessionManager；循环失败后触发）。
-    pub cancel_cascade: Arc<dyn Fn(&str) + Send + Sync>,
     /// EventBus forwarder 启动器（ACP 侧持有 Langfuse bridge 构造）。
     pub forwarder_launcher: ForwarderLauncherFn,
     /// 本轮插件指引文本（Host 依据会话元数据生成；随当前请求投递）。
@@ -738,7 +736,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     let recall_items = std::mem::take(&mut *recall_buffer.write());
 
     // Phase 9: 映射 LoopResult → ExecOutcome。cancel 在 transcript flush 之后
-    // 只采样一次，后续 failure / AttemptEnded / cascade / outcome 共用同一分类。
+    // 只采样一次，后续 failure / AttemptEnded / outcome 共用同一分类。
     let sampled_cancel = req.cancel.is_cancelled();
     let finalization_failed = persistence_failure.is_some() || forwarder_failure.is_some();
     let terminal = match persistence_failure.or(forwarder_failure) {
@@ -804,16 +802,6 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 error_kind: terminal.turn_error_kind,
             },
         );
-    }
-
-    // Cancel cascade children when this agent is cancelled
-    let steer_interruption = req
-        .user_input_mailbox
-        .as_ref()
-        .zip(input_ticket.as_ref())
-        .is_some_and(|(mailbox, ticket)| mailbox.is_steer_interruption(ticket));
-    if terminal.stop_reason == PromptStopReason::Cancelled && !steer_interruption {
-        (req.cancel_cascade)(&req.session_id);
     }
 
     ExecOutcome {

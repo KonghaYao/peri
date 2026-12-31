@@ -76,6 +76,9 @@ impl std::fmt::Debug for TaskRegistrationTicket {
     }
 }
 
+/// Keep exact registrations across a handoff. Task IDs alone may be reused.
+pub type TaskRegistrations = std::collections::HashMap<String, TaskRegistrationTicket>;
+
 /// 后台任务类别
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -626,7 +629,13 @@ pub trait TaskManager: std::any::Any + Send + Sync {
     /// Transfer a live host lease to registrations that outlived the caller.
     /// Release it when their execution and delivery are both settled.
     fn retain_task_host(&self, _lease: &Arc<dyn Send + Sync>) {}
-    /// Only producers reporting to this session can trigger its continuation.
+    fn registrations(&self) -> TaskRegistrations {
+        TaskRegistrations::new()
+    }
+    /// A caller can exclude earlier registrations without cancelling their delivery.
+    fn expects_delivery_except(&self, _earlier: &TaskRegistrations) -> bool {
+        self.expects_delivery()
+    }
     fn expects_delivery(&self) -> bool {
         self.active_count() > 0 || self.has_pending_deliveries()
     }

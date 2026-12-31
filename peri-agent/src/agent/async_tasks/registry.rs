@@ -1,3 +1,5 @@
+use peri_acp_types::tasks::TaskRegistrations;
+
 mod background_task_registry;
 
 #[path = "task_projection.rs"]
@@ -34,27 +36,46 @@ pub(crate) struct ChildActivity {
 }
 
 impl BackgroundTaskRegistry {
-    /// A live child has a registration here until its result is delivered.
-    /// Work left with a parked child can only wake that child's own queue.
+    pub(super) fn registrations(&self) -> TaskRegistrations {
+        self.registrations
+            .lock()
+            .iter()
+            .map(|(id, receipt)| (id.clone(), receipt.ticket()))
+            .collect()
+    }
+
     pub(super) fn expects_delivery(&self) -> bool {
+        self.expects_delivery_except(&TaskRegistrations::new())
+    }
+
+    /// A parked child can only wake its own queue. A detached producer still
+    /// delivers here but must not hold an unrelated reply open.
+    pub(super) fn expects_delivery_except(&self, earlier: &TaskRegistrations) -> bool {
         use peri_acp_types::tasks::TaskRegistrationReceipt;
         use std::sync::atomic::Ordering;
 
         let tasks = self.tasks.lock();
         let registrations = self.registrations.lock();
+        let included = |id: &str| {
+            !earlier.get(id).is_some_and(|old| {
+                registrations
+                    .get(id)
+                    .is_some_and(|current| old.same_registration(&current.ticket()))
+            })
+        };
         {
-            // Cancellation removes the UI task before its producer publishes
-            // the cleanup result. During a retry the callback owns that result.
             let cleanup = self.cancelled_tasks_waiting_cleanup.lock();
             let pending = self.pending_deliveries.lock();
             if cleanup.keys().any(|id| {
-                registrations
-                    .get(id)
-                    .is_some_and(|receipt| receipt.expects_delivery.load(Ordering::Acquire))
-            }) || !pending.is_empty()
+                included(id)
+                    && registrations
+                        .get(id)
+                        .is_some_and(|receipt| receipt.expects_delivery.load(Ordering::Acquire))
+            }) || pending.keys().any(|id| included(id))
                 || (self.settlements_in_flight.load(Ordering::SeqCst) != 0
                     && registrations.iter().any(|(id, receipt)| {
-                        !receipt.is_settled()
+                        included(id)
+                            && !receipt.is_settled()
                             && !tasks.contains_key(id)
                             && !cleanup.contains_key(id)
                     }))
@@ -63,7 +84,8 @@ impl BackgroundTaskRegistry {
             }
         }
         tasks.values().any(|task| {
-            projection::is_active_status(&task.status)
+            included(&task.id)
+                && projection::is_active_status(&task.status)
                 && registrations
                     .get(&task.id)
                     .is_none_or(|receipt| receipt.expects_delivery.load(Ordering::Acquire))

@@ -39,19 +39,18 @@ pub(crate) fn checked_stop_reason(reason: crate::StopReason) -> ModelResult<crat
 }
 
 fn hard_quota(error: &serde_json::Value) -> bool {
-    matches!(
-        error
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| error.get("type").and_then(serde_json::Value::as_str)),
-        Some(
-            "subscription_sharing_usage_limit_exceeded"
-                | "usage_limit_exceeded"
-                | "usage_limit_reached"
-                | "insufficient_quota"
-                | "billing_hard_limit_reached"
+    ["code", "type"].into_iter().any(|field| {
+        matches!(
+            error.get(field).and_then(serde_json::Value::as_str),
+            Some(
+                "subscription_sharing_usage_limit_exceeded"
+                    | "usage_limit_exceeded"
+                    | "usage_limit_reached"
+                    | "insufficient_quota"
+                    | "billing_hard_limit_reached"
+            )
         )
-    )
+    })
 }
 
 /// HTTP 200 也能通过 SSE 返回配额终态。仅识别明确的结构化错误，

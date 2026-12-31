@@ -659,6 +659,8 @@ pub struct ToolContext<'context> {
     pub tool_call_id: Option<ToolCallId>,
     /// 当前外层调用的取消令牌。
     pub cancellation: tokio_util::sync::CancellationToken,
+    /// MCP 桥接方在本地准入时清零，进入传输前置位。仅在本次调用内借用。
+    pub mcp_dispatch_started: Option<&'context mut bool>,
     /// 当前 Agent session identity；仅 canonical dispatch 中存在。
     pub session_id: Option<String>,
     /// 本次 canonical 执行的**交互归属事实**（谁在问）；`None` = 本次执行没有
@@ -692,6 +694,7 @@ impl<'context> ToolContext<'context> {
             origin: None,
             tool_call_id: None,
             cancellation: tokio_util::sync::CancellationToken::new(),
+            mcp_dispatch_started: None,
             session_id: None,
             attribution: None,
             task_terminal_delivery: None,

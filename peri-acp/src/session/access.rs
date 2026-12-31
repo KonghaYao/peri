@@ -210,10 +210,6 @@ impl SessionAccessPort for SessionManager {
         }))
     }
 
-    fn cancel_cascade_children(&self, session_id: &str) {
-        self.cancel_cascade_children_for(session_id);
-    }
-
     fn cron_bridge_for(&self, session_id: &str) -> bool {
         SessionManager::cron_bridge_for(self, session_id)
     }

@@ -207,6 +207,7 @@ async fn sse_hard_quota_stops_before_or_after_visible_output() {
     let request = crate::ModelRequest::new(vec![crate::ModelMessage::user_text("go")]);
     let cases = [
         (false, CHAT_TEXT, "data: {\"error\":{\"code\":\"insufficient_quota\",\"message\":\"plan exhausted\"}}\n\n"),
+        (false, CHAT_TEXT, "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"type\":\"insufficient_quota\",\"message\":\"plan exhausted\"}}\n\n"),
         (true, ANTHROPIC_TEXT, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"usage_limit_exceeded\",\"message\":\"plan exhausted\"}}\n\n"),
         (true, ANTHROPIC_TEXT, "data: {\"error\":{\"code\":\"billing_hard_limit_reached\",\"message\":\"plan exhausted\"}}\n\n"),
     ];
@@ -875,6 +876,7 @@ async fn subscription_http_quota_codes_are_terminal_without_retries() {
     for body in [
         br#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"plan allowance exhausted"}}"#.to_vec(),
         br#"{"error":{"code":"usage_limit_exceeded","message":"plan allowance exhausted"}}"#.to_vec(),
+        br#"{"error":{"code":"rate_limit_exceeded","type":"insufficient_quota"}}"#.to_vec(),
         br#"{"code":"usage_limit_exceeded","message":"plan allowance exhausted"}"#.to_vec(),
     ] {
         let transport = Arc::new(FakeTransport::new(vec![Response::Ready { status: 429, chunks: vec![Ok(body.clone())] }]));

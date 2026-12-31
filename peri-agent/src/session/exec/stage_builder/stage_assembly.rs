@@ -29,7 +29,7 @@ pub struct StageBuildInput {
     /// 会话 ID（主 agent LLM session_id 注入 + 事件身份）
     pub session_id: String,
     pub attempt_id: peri_acp_types::identity::AttemptId,
-    /// 取消令牌（Session 共享）
+    /// 本轮执行令牌。
     pub cancel: tokio_util::sync::CancellationToken,
     /// 用户交互 broker（HITL 审批）
     pub broker: Arc<dyn UserInteractionBroker>,
@@ -325,7 +325,11 @@ pub fn build_stage_context(
     session.set_frozen_local_md(frozen_session.claude_local_md().map(Arc::from));
     session.bind_live_frozen(frozen_session.live_snapshot());
 
-    let turn = session.start_attempt_with_id(input.attempt_id.clone());
+    let turn = crate::session::AttemptContext::new_with_attempt_id(
+        Arc::from(cwd.as_str()),
+        Arc::new(cancel_arc.child_token()),
+        input.attempt_id.clone(),
+    );
     let transcript = session.transcript();
     let queue = session.queue().clone();
 

@@ -668,10 +668,12 @@ async fn dispatch_concurrent(
                     );
                     match tool {
                         Some(t) => {
-                            // Stop may win before the first poll. Once the MCP
-                            // target is entered, local cancellation proves nothing
-                            // about whether its external operation took effect.
-                            mcp_started = t.mcp_server_name().is_some();
+                            // Keep the conservative default for opaque adapters.
+                            // The MCP bridge can narrow it during local admission.
+                            if t.mcp_server_name().is_some() {
+                                mcp_started = true;
+                                ctx_param.mcp_dispatch_started = Some(&mut mcp_started);
+                            }
                             t.invoke_output(input, ctx_param)
                                 .await
                                 .map_err(effective_tool_error_from_boxed)

@@ -173,12 +173,10 @@ fn merge_store_entries(
             original_draft,
             plugin_selections,
         );
-        // 恢复的待发项只可随独立执行摄取，不能自动启动，也不能跟随其他项的单发。
-        record.admission = if state.unconfirmed_input(fingerprint) {
-            InputAdmission::Unconfirmed
-        } else {
-            InputAdmission::Steer
-        };
+        // MQ 只证明输入仍待发。旧代次的发送选择可能已被 Stop 撤销，重选前按草稿保留。
+        if state.unconfirmed_input(fingerprint) {
+            record.admission = InputAdmission::Unconfirmed;
+        }
         state.records.push(record);
         changed = true;
     }

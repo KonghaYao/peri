@@ -24,6 +24,8 @@ use crate::provider::LlmProvider;
 pub(crate) struct NotificationOutcome {
     /// 本次取消实际影响的 thread 和对应的工作身份。
     pub(crate) stop_targets: Vec<StopTarget>,
+    /// 发送许可已经撤销。待发区的存储核对不占用会话锁或通知接收循环。
+    pub(crate) reclaim: Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>>,
     /// 模型配置变化后旧占用快照失效的 thread，需要写 `NULL`（设计 §2.2）。
     pub(crate) context_usage_invalidations: Vec<ThreadId>,
 }
@@ -41,7 +43,9 @@ struct StopScope {
 
 impl StopScope {
     fn capture(runtime: &crate::session::AcpSession) -> Self {
-        runtime.activation.suppress();
+        runtime
+            .activation
+            .stop_turn(Some(runtime.task_manager.registrations()));
         // A queued wake may already have sampled the preceding epoch.
         // Let the listener discover any independently admitted input.
         runtime.v2_message_queue.request_recheck();
@@ -98,23 +102,21 @@ pub(crate) async fn handle_notification(
                 let Some(target) = cancel_target(params) else {
                     return outcome;
                 };
-                if let CancelTarget::Attempt {
-                    request_id,
-                    generation,
-                } = target
-                {
-                    let Some(mailbox) = cfg.session_manager.user_input_mailbox_for(session_id)
-                    else {
-                        return outcome;
-                    };
-                    if !mailbox.stop_attempt(request_id, generation).await {
+                let attempt = match target {
+                    CancelTarget::Session => None,
+                    CancelTarget::Attempt {
+                        request_id,
+                        generation,
+                    } => Some((request_id, generation)),
+                };
+                if let Some(mailbox) = cfg.session_manager.user_input_mailbox_for(session_id) {
+                    let Some(reclaim) = mailbox.begin_stop(attempt) else {
                         debug!(session_id, "Cancel ignored: superseded user input attempt");
                         return outcome;
-                    }
-                } else if let Some(mailbox) = cfg.session_manager.user_input_mailbox_for(session_id)
-                {
-                    // Session-wide cancellation also revokes a ticket still waiting for its prompt lock.
-                    mailbox.stop().await;
+                    };
+                    outcome.reclaim = Some(Box::pin(reclaim));
+                } else if attempt.is_some() {
+                    return outcome;
                 }
                 state.continuation_epoch += 1;
                 let runtime = cfg.session_manager.get_session(session_id);
@@ -122,22 +124,6 @@ pub(crate) async fn handle_notification(
                     thread: state.thread_id.clone(),
                     scope: runtime.as_deref().map(StopScope::capture),
                 });
-                let children = runtime
-                    .filter(|_| state.cancel_token.is_some())
-                    .map(|parent| parent.cancel_cascade_children())
-                    .unwrap_or_default();
-                for thread in children {
-                    let scope = cfg
-                        .session_manager
-                        .session_id_for_thread(&thread)
-                        .and_then(|id| {
-                            cfg.session_manager
-                                .get_session(&id)
-                                .as_deref()
-                                .map(StopScope::capture)
-                        });
-                    outcome.stop_targets.push(StopTarget { thread, scope });
-                }
                 let Some(token) = state.cancel_token.as_ref() else {
                     return outcome;
                 };

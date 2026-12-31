@@ -27,5 +27,5 @@ pub(crate) fn refresh(ctx: &StageContext) -> AgentResult<bool> {
         .compact
         .token_tracker
         .write()
-        .refresh_input_estimate(estimate))
+        .refresh_preflight(estimate))
 }

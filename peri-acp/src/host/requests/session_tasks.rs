@@ -70,6 +70,7 @@ fn retains_host(session: &AcpSession, state: Option<&SessionState>) -> bool {
             || state.continuation_in_flight
             || state.recovery_settlement_pending
     }) || session.pending_compact.is_running()
+        || session.goal_state.has_scheduled_recovery()
         || session.v2_message_queue.has_online_obligations()
         || session
             .user_input_mailbox

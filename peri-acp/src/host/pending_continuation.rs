@@ -77,7 +77,7 @@ impl PendingContinuationProbe {
         // Terminal delivery commits to MQ before retiring its task. Read in
         // the opposite order, so a transfer between snapshots cannot hide
         // both the active producer and its newly committed activation.
-        let delivering = tasks.expects_delivery();
+        let delivering = activation.pending_turn_delivery(tasks.as_ref());
         let pending = activation::pending_request(session_id, &state, &queue, &activation).await;
         (pending, Some(queue), delivering)
     }

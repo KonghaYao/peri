@@ -611,9 +611,13 @@ async fn lost_mcp_reply_retains_unknown_execution_and_replay_warning() {
         }
         async fn invoke(
             &self,
-            _input: serde_json::Value,
-            _ctx: crate::tools::ToolContext<'_>,
+            input: serde_json::Value,
+            ctx: crate::tools::ToolContext<'_>,
         ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            if input["denied"] == true {
+                *ctx.mcp_dispatch_started.unwrap() = false;
+                return Err(std::io::Error::other("admission closed").into());
+            }
             Err(std::io::Error::other("transport disconnected").into())
         }
     }
@@ -628,7 +632,13 @@ async fn lost_mcp_reply_retains_unknown_execution_and_replay_warning() {
         .tool_catalog
         .pin_working_tools(&ctx.runtime.tools.read())
         .unwrap();
-    let batch = Reasoning::with_tools("", vec![ToolCall::new("write", "Write", json!({}))]);
+    let batch = Reasoning::with_tools(
+        "",
+        vec![
+            ToolCall::new("write", "Write", json!({})),
+            ToolCall::new("local", "Write", json!({"denied": true})),
+        ],
+    );
     let outcome = super::dispatch_tools(&ctx, &batch, &catalog, &CancellationToken::new())
         .await
         .unwrap();
@@ -636,6 +646,10 @@ async fn lost_mcp_reply_retains_unknown_execution_and_replay_warning() {
     assert!(result.is_error);
     assert!(result.output.contains("transport disconnected"));
     assert!(result.output.contains("before attempting another write"));
+    let local = &outcome.results[1].1;
+    assert!(local.is_error && local.output.contains("admission closed"));
+    assert!(!local.output.contains("before attempting another write"));
+    assert!(local.execution.is_none());
     let history = ctx
         .session
         .transcript

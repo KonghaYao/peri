@@ -373,7 +373,10 @@ async fn test_blocked_goal_reopens_and_enqueues_recovery_reminder() {
         .unwrap();
     assert_eq!(state.snapshot().status, Some(GoalStatus::Blocked));
 
-    let message = recovery_at(&queue, 15).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    assert!(state.has_scheduled_recovery());
+    let message = recovery_at(&queue, 10).await;
 
     let snap = state.snapshot();
     assert_eq!(snap.status, Some(GoalStatus::Active), "恢复尝试应重开 goal");

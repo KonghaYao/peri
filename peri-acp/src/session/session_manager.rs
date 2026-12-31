@@ -605,7 +605,7 @@ impl SessionManager {
         self.cron_bridge_for(session_id);
     }
 
-    /// 取消指定 session 的所有 cascade 子 agent（暴露给 TUI/stdio 用于 session/cancel）。
+    /// 显式取消恢复任务时，连同该任务拥有的级联子任务一起清理。
     pub fn cancel_cascade_children_for(&self, session_id: &str) {
         let cancelled = match self.inner.sessions.get(session_id) {
             Some(session) => session.cancel_cascade_children(),

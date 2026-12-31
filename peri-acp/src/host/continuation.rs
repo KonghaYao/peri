@@ -337,12 +337,6 @@ pub(crate) async fn run_continuation_scheduler(
             }
             continue;
         }
-        // 冷恢复的中间层在任何自动续跑消费资格之前等待。结果入队会再次唤醒，
-        // 若子线程未能启动，下一次显式进入仍可采纳原提醒。
-        if super::recovery::waiting_for_child_results(local, &req.session_id).await {
-            allow_recovery_readmission(local, &req);
-            continue;
-        }
         match super::activation::mq_allowed_checked(local, &req.session_id).await {
             Ok(true) => {}
             Ok(false) => {
@@ -375,7 +369,7 @@ pub(crate) async fn run_continuation_scheduler(
             "continuation: scheduling AsyncContinuation"
         );
 
-        let session_id = req.session_id.clone();
+        let request = req.clone();
         let sessions2 = sessions.clone();
         let locks2 = prompt_locks.clone();
         let cfg2 = Arc::clone(&cfg);
@@ -388,13 +382,20 @@ pub(crate) async fn run_continuation_scheduler(
                 let Some(cont_tx2) = cont_tx2.upgrade() else {
                     return;
                 };
+                // 子终态读取可能退避，不能卡住其他会话的调度。
+                let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg2);
+                if super::recovery::waiting_for_child_results(local, &request.session_id).await {
+                    allow_recovery_readmission(local, &request);
+                    return;
+                }
+                let session_id = request.session_id;
                 // dispatch_prompt_turn 在获取同一把 prompt lock 后校验 epoch 和
                 // MQ 身份，避免本处预先持锁后再次获取导致死锁。
                 let params = continuation_params(&session_id);
                 let result = super::dispatch_prompt_turn(
                     params,
                     super::PromptOrigin::Continuation {
-                        recovery: req.recovery,
+                        recovery: request.recovery,
                     },
                     Some(epoch),
                     &sessions2,

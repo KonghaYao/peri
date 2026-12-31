@@ -18,6 +18,22 @@ fn make_usage(
 }
 
 #[test]
+fn preflight_does_not_charge_an_unchanged_prompt_twice() {
+    let mut tracker = TokenTracker::default();
+    tracker.bind_prompt_suffix(800);
+    tracker.begin_request(1_000);
+    tracker.accumulate(&make_usage(1_300, 10, None, None));
+    tracker.refresh_preflight(210);
+    tracker.refresh_preflight(210);
+    tracker.begin_request(1_010);
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_310));
+    tracker.refresh_preflight(210);
+    tracker.bind_prompt_suffix(850);
+    tracker.begin_request(1_060);
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_360));
+}
+
+#[test]
 fn replay_budget_uses_nonzero_placeholder_then_authoritative_usage() {
     use crate::messages::{BaseMessage, ContentBlock, MessageContent};
     let message = |opaque: &str| {

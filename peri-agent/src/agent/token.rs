@@ -45,6 +45,10 @@ pub struct TokenTracker {
     /// 当前请求视图的近似大小；不伪装成 provider usage，也不跨恢复复用。
     #[serde(skip)]
     current_input_estimate: Option<u64>,
+    /// Preflight omits the per-request suffix. Keep its last size solely to
+    /// compare successive views without counting the same prompt twice.
+    #[serde(skip)]
+    prompt_suffix_tokens: u64,
     /// 最近有效 usage 后累计的正增长。估算下降不抵扣后续新增工作。
     #[serde(skip)]
     unconfirmed_input_growth: u64,
@@ -137,6 +141,19 @@ impl TokenTracker {
         }
         self.current_input_estimate = Some(estimate);
         grew
+    }
+
+    pub(crate) fn refresh_preflight(&mut self, estimate: u64) -> bool {
+        let carried = if self.last_usage.is_some() {
+            self.prompt_suffix_tokens
+        } else {
+            0
+        };
+        self.refresh_input_estimate(estimate.saturating_add(carried))
+    }
+
+    pub(crate) fn bind_prompt_suffix(&mut self, tokens: u64) {
+        self.prompt_suffix_tokens = tokens;
     }
 
     /// 在最终请求发出前绑定估算；零/缺失 usage 不会替换上一个有效基线。

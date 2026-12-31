@@ -17,14 +17,14 @@ pub(super) fn build_session(
     shared_queue: &MessageQueue,
     cron_scheduler: Option<&Arc<dyn CronSchedulerPort>>,
 ) -> Arc<Session> {
-    // 构造 v2 Session（复用外部 cancel token + 会话级共享 MessageQueue）
+    // ACP 注入的是本轮令牌。后台子任务从会话令牌派生，不能随本轮 Stop 取消。
     let cwd_arc: Arc<str> = Arc::from(cwd);
     let frozen_ctx = frozen_session.v2_frozen().clone();
     let session = Session::new_with_cancel_and_queue(
         cwd_arc,
         frozen_ctx,
         None,
-        cancel_arc.clone(),
+        Arc::default(),
         shared_queue.clone(),
     );
 

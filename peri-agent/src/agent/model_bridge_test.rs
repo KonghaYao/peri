@@ -207,6 +207,58 @@ struct CaptureSystemModel {
     streamed_requests: Arc<Mutex<Vec<ModelRequest>>>,
 }
 
+#[tokio::test]
+async fn final_reason_budget_includes_the_single_dynamic_prompt_read() {
+    use crate::agent::stages::{reason::run_reason, ReasonInput, StageContext};
+    use crate::agent::token::ContextBudget;
+    use crate::session::store::FrozenContext;
+    use crate::session::Session;
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let reads = calls.clone();
+    let bridge = AgentModelBridge::from_arc(Arc::new(CaptureSystemModel {
+        streamed_requests: requests.clone(),
+    }))
+    .with_system("base")
+    .with_system_contribution_provider(Arc::new(move || {
+        Ok(match reads.fetch_add(1, Ordering::SeqCst) {
+            0 => "x".repeat(8_000),
+            1 => "short suffix".into(),
+            _ => panic!("duplicate contribution read"),
+        })
+    }));
+
+    for attempt in 0..2 {
+        let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
+        session.transcript().write().append(BaseMessage::human("hi"));
+        let ctx = StageContext::builder(
+            session.start_attempt(),
+            session.transcript(),
+            session.queue().clone(),
+        )
+        .with_llm(Arc::new(bridge.clone()))
+        .with_context_budget(ContextBudget::new(1_000))
+        .build();
+        let result = run_reason(ReasonInput {
+            context: ctx,
+            has_tool_calls: false,
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), attempt + 1);
+        if attempt == 0 {
+            assert!(matches!(result, Err(AgentError::CompactBlocked { .. })));
+            assert!(requests.lock().unwrap().is_empty());
+        } else {
+            result.unwrap();
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            let system = sent[0].messages[0].text_content().unwrap();
+            assert_eq!(system.matches("short suffix").count(), 1);
+        }
+    }
+}
+
 /// [回归测试] 压力估算包含 frozen system，却不得再次读取动态贡献或构造请求。
 #[test]
 fn test_bridge_pressure_estimate_is_pure_and_includes_frozen_system() {

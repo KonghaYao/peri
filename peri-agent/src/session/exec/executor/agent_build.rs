@@ -28,7 +28,6 @@ use crate::session::exec::executor::TurnConfig;
 /// - `build_agent` 调用 + AgentPool 缓存回写
 /// - bg event pump + todo 转发 pump 启动
 /// - `build_and_execute_agent_v2` 调用 + 错误事件转发
-/// - cancel cascade 子 agent
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_and_execute_agent(
     ctx: &SessionContext,
@@ -156,7 +155,7 @@ pub(super) async fn build_and_execute_agent(
         }
     });
 
-    // ── L5 执行体注入面（stage 构建 / 事件发射 / LLM 缓存 / cancel cascade / forwarder）──
+    // ── L5 执行体注入面（stage 构建 / 事件发射 / LLM 缓存 / forwarder）──
     // 事件发射端口（Controller 适配；Phase 2/3/4/7/9 统一发射点）
     let publisher = Arc::clone(&ctx.event_publisher);
 
@@ -165,14 +164,6 @@ pub(super) async fn build_and_execute_agent(
         Some(f) => Arc::clone(f),
         None => Arc::new(|_| {}),
     };
-
-    // cancel cascade 子 agent（SessionAccessPort）
-    let sa_for_cascade = ctx.session_access.clone();
-    let cancel_cascade: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |sid: &str| {
-        if let Some(ref sa) = sa_for_cascade {
-            sa.cancel_cascade_children(sid);
-        }
-    });
 
     // EventBus forwarder 启动器（ACP 宿主注入；Langfuse bridge 构造在 ACP——
     // 观测旁路；biased select 顺序不变量单点保持在 ACP spawn_eventbus_forwarder）
@@ -204,7 +195,6 @@ pub(super) async fn build_and_execute_agent(
         publisher,
         stage_build,
         store_llm,
-        cancel_cascade,
         forwarder_launcher,
         plugin_guidance,
     })

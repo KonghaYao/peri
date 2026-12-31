@@ -41,9 +41,6 @@ pub trait SessionAccessPort: Send + Sync {
     /// 构造子 agent runtime 注销闭包（`AcpSession.active_agents` remove）。
     fn deregister_runtime(&self, session_id: &str) -> Option<crate::frozen::DeregisterRuntimeFn>;
 
-    /// cancel cascade 子 agent（Cascade 判定归 Agent 层契约，本端口仅定位）。
-    fn cancel_cascade_children(&self, session_id: &str);
-
     /// 确保 session 级 cron bridge 已启动（lazy-init，幂等；见
     /// `SessionManager::cron_bridge_for`）。
     fn cron_bridge_for(&self, session_id: &str) -> bool;

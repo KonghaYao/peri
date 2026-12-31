@@ -28,7 +28,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 | --- | --- |
 | 首个可见增量前发生可重试错误 | 公共 runtime 根据错误分类、剩余次数与退避策略重试。 |
 | 已交付增量后中断 | 交付 Interrupted 与部分正文，原请求不重放；Agent 在预算内决定是否进行新一轮。半成品工具调用不执行。 |
-| Provider 明确给出失败终态 | 保留已交付正文与真实错误，禁止自动续跑或触发成功 hook。Chat Completions 和 Anthropic 在 SSE 错误帧中识别与 HTTP 错误相同的硬配额标识。收到 `content_filter`、`refusal` 或其他不支持的非空停止原因时立即终止，即使后续缺帧或覆盖结束原因也不重试、不执行工具。Anthropic 在确认停止原因后才解码完整工具参数，避免半截参数遮蔽拒绝。 |
+| Provider 明确给出失败终态 | 保留已交付正文与真实错误，禁止自动续跑或触发成功 hook。Chat Completions 和 Anthropic 在 SSE 错误帧中识别与 HTTP 错误相同的硬配额标识。只要结构化错误的 `code` 或 `type` 明确指向硬配额，即终止重试。收到 `content_filter`、`refusal` 或其他不支持的非空停止原因时立即终止，即使后续缺帧或覆盖结束原因也不重试、不执行工具。Anthropic 在确认停止原因后才解码完整工具参数，避免半截参数遮蔽拒绝。 |
 | Responses 达到输出上限 | 仅明确的 `response.incomplete` / `max_output_tokens` 可投影已完成 items、部分正文与严格 usage。有完整工具调用时使用 ToolUse，否则为 MaxTokens，后续处理仍受预算限制。 |
 | 正常完成或取消 | 已有明确协议完成证据时只发一次 Completed。无效 EOF 或取消不能伪造 Completed。流持有父取消令牌的 child，停止本流不反向取消整个会话。 |
 

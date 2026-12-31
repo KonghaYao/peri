@@ -32,7 +32,7 @@
 //!   五个 ACP 特有字段端口化为投影值 + 注入闭包 + [`SessionAccessPort`](peri_acp_types::session::SessionAccessPort) /
 //!   [`EventPublisher`](peri_acp_types::event::EventPublisher) / [`EventSubscriber`](peri_acp_types::event::EventSubscriber) 端口（ACP 宿主装配面构造）；
 //! - 事件发射/订阅经契约端口（[`EventPublisher`](peri_acp_types::event::EventPublisher) / [`EventSubscriber`](peri_acp_types::event::EventSubscriber) 适配层
-//!   在 ACP 宿主侧），命令拦截 / stage 装配 / Langfuse / cancel cascade
+//!   在 ACP 宿主侧），命令拦截 / stage 装配 / Langfuse
 //!   全部经注入面接入；
 //! - Langfuse 遥测经 [`LangfuseHooks`]（on_turn_start / on_turn_end /
 //!   bridge_factory 闭包，ACP 宿主从 `LangfuseSession` 构造）；
@@ -43,8 +43,7 @@
 //!
 //! - `intercept_immediate_command` 内的 `tokio::select!` 分支顺序原样保留
 //!   （`cmd.execute` 与 `cancel.cancelled()` 仍按原 biased 顺序，二者均触发 push_done）
-//! - `build_and_execute_agent_v2` 末尾的 cancel cascade 仍在循环失败后触发，
-//!   `LoopResult::Error` 分支先发 `AgentExecutionFailed` 事件再判断 stop_reason
+//! - `build_and_execute_agent_v2` 按本轮取消事实结算，已交接的任务独立收尾。
 //! - `collect_result` 严格 "close → wait_for_pump(10s timeout) → drain recall"；
 //!   泵未送达终态时本轮按失败结算（done 缺失不能报告完成）
 

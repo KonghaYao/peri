@@ -159,7 +159,13 @@ pub(crate) async fn deliver_child_turn(
                     Ok(())
                 }) as peri_acp_types::tasks::OnBgCompleteFn
             });
-            retry = route.pending_delivery(child_thread_id.clone(), status, input, &error, notify);
+            retry = route.pending_delivery(
+                child_thread_id.clone(),
+                status,
+                input.clone(),
+                &error,
+                notify,
+            );
             if retry.is_none() {
                 runtime_binding::finish_recovered_child(
                     cfg,
@@ -194,7 +200,48 @@ pub(crate) async fn deliver_child_turn(
             output: format!("recovered child failed: {code}: {message}"),
         }),
     };
-    runtime_binding::finish_recovered_child(cfg, delivery, terminal, retry);
+    let unconfirmed = retry.is_some();
+    if runtime_binding::finish_recovered_child(cfg, delivery, terminal, retry) || !unconfirmed {
+        return;
+    }
+
+    // 父级离线或登记在提交期间失效，原宿主仍持有结算责任和 child 的执行锁。
+    // 用同一个输入复查未知写入；不要让未确认的 child 获得第二次执行资格。
+    let shutdown = cfg.host_task_spawner.shutdown_token();
+    let Some(closing) = cfg
+        .session_manager
+        .get_session(child_session_id)
+        .map(|session| session.cancel_token.clone())
+    else {
+        tracing::error!(%child_thread_id, "recovery owner closed before terminal retry");
+        return;
+    };
+    let mut delay = std::time::Duration::from_millis(100);
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => break,
+            _ = closing.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        match route.settle_message(&child_thread_id, status, &input).await {
+            Ok(()) => {
+                if let Some(queue) = live_parent_queue(cfg, parent) {
+                    queue.request_recheck();
+                }
+                return;
+            }
+            Err(error) if TerminalMqRoute::can_retry(&error) => {
+                tracing::warn!(%child_thread_id, %error, "recovery terminal retry pending");
+                delay = (delay * 2).min(std::time::Duration::from_secs(5));
+            }
+            Err(error) => {
+                tracing::error!(%child_thread_id, %error, "recovery terminal retry rejected");
+                return;
+            }
+        }
+    }
+    tracing::error!(%child_thread_id, "recovery owner closed with unconfirmed terminal");
 }
 
 /// 原子提交已经写入消息。唤醒只通知监听器复查，不能再走一次独立的写入。

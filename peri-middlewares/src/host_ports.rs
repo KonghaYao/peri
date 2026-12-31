@@ -382,26 +382,6 @@ impl PluginManagerPort for PluginManager {
             .collect();
 
         // ── discover 列表（与面板 load_discover_plugins_from_disk 一致）──
-        let mut known = known;
-        // 确保 official marketplace 已注册（参考项目行为：自动注入，不落盘）
-        let has_official = known.iter().any(|km| match &km.source {
-            MarketplaceSource::GitHub { repo } => repo == "anthropics/claude-plugins-official",
-            _ => false,
-        });
-        if !has_official {
-            known.push(KnownMarketplace {
-                source: MarketplaceSource::GitHub {
-                    repo: "anthropics/claude-plugins-official".into(),
-                },
-                install_location: cache_dir
-                    .join("claude-plugins-official")
-                    .to_string_lossy()
-                    .to_string(),
-                auto_update: true,
-                last_updated: String::new(),
-            });
-        }
-
         let installed_ids: std::collections::HashSet<String> =
             installed.plugins.iter().map(|p| p.id.clone()).collect();
         let mut discover: Vec<serde_json::Value> = Vec::new();

@@ -65,6 +65,28 @@ async fn retained(harness: &RecoveryHarness, session_id: &str) -> bool {
 }
 
 #[tokio::test]
+async fn scheduled_goal_retains_idle_host_without_a_pending_task() {
+    use peri_acp_types::goal::GoalController;
+
+    let harness = RecoveryHarness::new().await;
+    let root = &harness.thread_id;
+    let goal = harness
+        .cfg
+        .session_manager
+        .get_session(root)
+        .unwrap()
+        .goal_state
+        .clone();
+    goal.create_goal("retry later".into()).await.unwrap();
+    assert!(!retained(&harness, root).await);
+    goal.block_goal("offline".into()).await.unwrap();
+    assert!(retained(&harness, root).await);
+    assert!(harness.queue(root).activation_ids().await.unwrap().is_empty());
+    goal.clear_goal().await.unwrap();
+    assert!(!retained(&harness, root).await);
+}
+
+#[tokio::test]
 async fn root_retains_recovered_leaf_execution_and_settlement_without_a_live_parent() {
     use crate::host::prompt_dispatch::admission_gate;
     let mut harness = RecoveryHarness::new().await;

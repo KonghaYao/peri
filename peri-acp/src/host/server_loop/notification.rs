@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::task_scope::{HostTaskKind, HostTaskOwnerKind};
 use super::ServerLoop;
 use crate::host;
 use crate::host::requests;
@@ -46,6 +47,15 @@ impl ServerLoop<'_> {
             let mut sessions = sessions.lock().await;
             host::handle_notification(&method, &params, &mut sessions, cfg).await
         };
+        if let Some(reclaim) = outcome.reclaim {
+            if let Err(error) = cfg.host_task_spawner.spawn(
+                HostTaskOwnerKind::Session,
+                HostTaskKind::SessionRequest,
+                reclaim,
+            ) {
+                tracing::warn!(?error, "host closing, pending inputs will reconcile on reload");
+            }
+        }
         // 用户 Stop 与模型配置变化的锁外持久化：失败只记录，不改变通知本身的结算。
         super::super::notify::persist_notification_effects(
             &method,

@@ -68,6 +68,32 @@ struct FaultSwitch {
 struct FlakyResources {
     inner: Arc<dyn SessionResources>,
     switch: Arc<FaultSwitch>,
+    recovery: Option<Arc<RecoveryFault>>,
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryFault {
+    pub(super) child: String,
+    pub(super) fail_writes: usize,
+    pub(super) writes: parking_lot::Mutex<Vec<MessageId>>,
+    pub(super) fail_read: std::sync::atomic::AtomicBool,
+    pub(super) read_failed: std::sync::atomic::AtomicBool,
+}
+
+impl RecoveryFault {
+    pub(super) fn wrap(
+        self: &Arc<Self>,
+        inner: Arc<dyn SessionResources>,
+    ) -> Arc<dyn SessionResources> {
+        Arc::new(FlakyResources {
+            inner,
+            switch: Arc::new(FaultSwitch {
+                kind: CloseFault::None,
+                armed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            recovery: Some(self.clone()),
+        })
+    }
 }
 
 macro_rules! forward_session_resources_except_close {
@@ -103,6 +129,12 @@ macro_rules! forward_session_resources_except_close {
                 &self,
                 id: &ThreadId,
             ) -> SessionResourceResult<ThreadMeta> {
+                if let Some(fault) = self.recovery.as_ref().filter(|fault| &fault.child == id) {
+                    if fault.fail_read.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        fault.read_failed.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(SessionResourceError::new(SessionResourceErrorKind::Timeout));
+                    }
+                }
                 if self.switch.kind == CloseFault::ReadMeta
                     && self.switch.armed.load(std::sync::atomic::Ordering::Acquire)
                 {
@@ -113,6 +145,31 @@ macro_rules! forward_session_resources_except_close {
                     ));
                 }
                 self.inner.load_session_meta(id).await
+            }
+
+            async fn finalize_child_terminal(
+                &self,
+                child: &ThreadId,
+                status: AgentStatus,
+                work_state: WorkState,
+                target: &ThreadId,
+                message: MqInput,
+            ) -> SessionResourceResult<MqEnqueueOutcome> {
+                let fault = self.recovery.as_ref().filter(|fault| &fault.child == child);
+                if let Some(fault) = fault {
+                    let mut writes = fault.writes.lock();
+                    writes.push(message.id);
+                    if writes.len() <= fault.fail_writes {
+                        return Err(SessionResourceError::new(SessionResourceErrorKind::Timeout));
+                    }
+                }
+                let outcome = self.inner.finalize_child_terminal(
+                    child, status, work_state, target, message,
+                ).await?;
+                if let Some(fault) = fault.filter(|fault| fault.fail_writes == 0) {
+                    fault.fail_read.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(outcome)
             }
 
             async fn mark_session_closing(&self, id: &ThreadId) -> SessionResourceResult<()> {
@@ -199,7 +256,6 @@ forward_session_resources_except_close! {
     mq_receive(thread_id: &ThreadId, selection: MqReceiveSelection) -> MqReceiveOutcome;
     mq_clear(thread_id: &ThreadId) -> ();
     mq_history_contains(thread_id: &ThreadId, id: MessageId) -> bool;
-    finalize_child_terminal(child: &ThreadId, status: AgentStatus, work_state: WorkState, target: &ThreadId, message: MqInput) -> MqEnqueueOutcome;
     settle_terminal_without_result(child: &ThreadId, status: AgentStatus, work_state: WorkState) -> TerminalSettlementOutcome;
     settle_retained_mq(thread_id: &ThreadId, reminders: &[peri_acp_types::session::RetainedReminder], rows: &[MqEntry]) -> ();
 }
@@ -251,6 +307,7 @@ impl CloseHarness {
         let resources: Arc<dyn SessionResources> = Arc::new(FlakyResources {
             inner,
             switch: Arc::clone(&switch),
+            recovery: None,
         });
         let cfg = Arc::new(
             crate::host::requests::tests::build_server_config(

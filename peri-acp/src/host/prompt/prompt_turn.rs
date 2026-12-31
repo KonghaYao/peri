@@ -705,7 +705,12 @@ pub(super) async fn run_prompt_attempt(
         if let Some(activation) = attempt_activation {
             if result.stop_reason == executor::PromptStopReason::Cancelled {
                 if !steered {
-                    activation.suppress();
+                    // Act may finish registering an accepted task while Stop is draining.
+                    let existing = session_manager
+                        .get_session(&session_id)
+                        .filter(|runtime| Arc::ptr_eq(&runtime.activation, activation))
+                        .map(|runtime| runtime.task_manager.registrations());
+                    activation.stop_turn(existing);
                 }
             } else {
                 activation.record_failed_attempt();

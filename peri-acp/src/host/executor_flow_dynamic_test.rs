@@ -310,6 +310,10 @@ async fn test_production_stage_propagates_frozen_snapshot_to_main_and_child() {
     )
     .await
     .expect("child spawn 必须成功");
+    // 已交接的任务不再属于本轮 Stop，即使恢复了旧的 Cascade 策略。
+    ctx.cancel.cancel();
+    assert!(out.context.session.turn.is_cancelled());
+    assert!(!child.cancel_token.is_cancelled());
     let child_frozen = &child.session.store().frozen;
     // M3：子 FrozenContext.system_prompt = 子身份投影；父冻结字节不得复制。
     assert_eq!(

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use peri_acp_types::system_reminder::MAX_REMINDER_BODY_BYTES;
 use peri_acp_types::tasks::{
     BgRegistryEvent, BgShellHandle, BgTaskKind, BgTaskRegistration, ExternalTaskRegistration,
-    TaskCancelChannel, TaskChange, TaskManager as _, TaskRegistrationTicket, TaskSnapshot,
+    TaskCancelChannel, TaskChange, TaskManager as _, TaskRegistrationTicket, TaskRegistrations,
+    TaskSnapshot,
 };
 use sha2::{Digest, Sha256};
 
@@ -20,15 +21,11 @@ use crate::agent::async_tasks::registry::{
 use crate::agent::async_tasks::shell_executor::ShellExecutor;
 use crate::session::subagent::ParkedChildOwner;
 
-/// Peer-controlled abandonment reasons are bounded so the terminal reminder
-/// body (fixed notice plus the delivery layer's monitor prefix) stays within
-/// [`MAX_REMINDER_BODY_BYTES`]. An oversized body would fail reminder
-/// construction before `registry.complete`, leaving the task unsettled.
+/// Reserve space for the notice and monitor prefix before accepting a remote reason.
 const ABANDON_REASON_LEAD: &str = "The task owner became unreachable: ";
 const ABANDON_REASON_TAIL: &str = ". The task was abandoned as unresolved. Its remote side \
      effects are unknown; check the owner directly before assuming it stopped.";
-/// Monitor ids are host-generated (`monitor-{uuid}`); this reserve keeps the
-/// `Monitor task {remote_task_id}.` prefix inside the body budget.
+/// Monitor IDs are host-generated (`monitor-{uuid}`).
 const MONITOR_TASK_PREFIX_RESERVE_BYTES: usize = 4 * 1024;
 const ABANDON_REASON_MAX_BYTES: usize = MAX_REMINDER_BODY_BYTES
     - MONITOR_TASK_PREFIX_RESERVE_BYTES
@@ -36,9 +33,6 @@ const ABANDON_REASON_MAX_BYTES: usize = MAX_REMINDER_BODY_BYTES
     - ABANDON_REASON_TAIL.len();
 
 /// 每个会话管理自己的结果投递，宿主退役还要复核后代的资源。
-///
-/// Session consumers use `snapshot` plus `subscribe_events`; the legacy
-/// single-sender hook remains only for older test adapters.
 pub struct TaskManager {
     registry: Arc<BackgroundTaskRegistry>,
     shell_executor: Option<Arc<dyn ShellExecutor>>,
@@ -248,6 +242,12 @@ impl peri_acp_types::tasks::TaskManager for TaskManager {
         for child in self.child_owners() {
             child.manager.retain_task_host(lease);
         }
+    }
+    fn registrations(&self) -> TaskRegistrations {
+        self.registry.registrations()
+    }
+    fn expects_delivery_except(&self, earlier: &TaskRegistrations) -> bool {
+        self.registry.expects_delivery_except(earlier)
     }
     fn expects_delivery(&self) -> bool {
         self.registry.expects_delivery()

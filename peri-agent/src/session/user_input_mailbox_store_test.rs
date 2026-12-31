@@ -568,7 +568,7 @@ async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reas
             .await;
         assert!(mailbox.reserve_run().is_none());
 
-        // A later, independent activation can still use the unselected Steer.
+        // 未选的 Steer 可以在同代次随独立执行加入。重建后只能恢复待发正文。
         if external {
             mailbox
                 .attach_external_attempt(CancellationToken::new(), false)
@@ -589,11 +589,13 @@ async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reas
         mailbox
             .select_tool_boundary_inputs()
             .await
-            .expect("pick up A");
-        assert_eq!(
-            record_state(&mailbox, &a.input_id),
-            Some((UserInputState::Dispatching, true))
-        );
+            .expect("select eligible Steer");
+        let expected = if restart {
+            (UserInputState::Queued, false)
+        } else {
+            (UserInputState::Dispatching, true)
+        };
+        assert_eq!(record_state(&mailbox, &a.input_id), Some(expected));
     }
 }
 

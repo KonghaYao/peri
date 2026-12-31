@@ -38,6 +38,16 @@ pub struct TerminalMqRoute {
 }
 
 impl TerminalMqRoute {
+    /// Only transient store failures allow retry with the frozen terminal input.
+    pub fn can_retry(error: &SessionResourceError) -> bool {
+        matches!(
+            error.kind(),
+            SessionResourceErrorKind::Unavailable { .. }
+                | SessionResourceErrorKind::Timeout
+                | SessionResourceErrorKind::PersistenceUncertain { .. }
+        )
+    }
+
     async fn commit(
         &self,
         child: &ThreadId,
@@ -65,7 +75,7 @@ impl TerminalMqRoute {
         message: &MqInput,
     ) -> SessionResourceResult<()> {
         match self.commit(child, status, message).await {
-            Err(error) if retryable(&error) => {
+            Err(error) if Self::can_retry(&error) => {
                 tokio::task::yield_now().await;
                 self.commit(child, status, message).await
             }
@@ -83,7 +93,7 @@ impl TerminalMqRoute {
         error: &SessionResourceError,
         notify: Option<OnBgCompleteFn>,
     ) -> Option<OnBgCompleteFn> {
-        if !retryable(error) {
+        if !Self::can_retry(error) {
             return None;
         }
         let route = self.clone();
@@ -117,15 +127,6 @@ impl TerminalMqRoute {
             .await
             .map_err(|error| error.to_string())
     }
-}
-
-fn retryable(error: &SessionResourceError) -> bool {
-    matches!(
-        error.kind(),
-        SessionResourceErrorKind::Unavailable { .. }
-            | SessionResourceErrorKind::Timeout
-            | SessionResourceErrorKind::PersistenceUncertain { .. }
-    )
 }
 
 /// 任务目录对取消清理会把 success 改为 false。原子提交已冻结结果，

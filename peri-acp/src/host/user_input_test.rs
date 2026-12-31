@@ -263,6 +263,8 @@ async fn test_user_input_stop_revokes_ticket_before_cancel_token_registration() 
         &cfg,
     )
     .await;
+    assert!(mailbox.active_run_ticket().is_none());
+    outcome.reclaim.expect("pending input reconciliation").await;
     crate::host::notify::persist_notification_effects(
         "session/cancel",
         &cfg,

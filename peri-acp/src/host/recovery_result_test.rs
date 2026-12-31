@@ -3,6 +3,7 @@
 use super::recovery_child::{delivery, parent_notices, settled_meta};
 use super::RecoveryHarness;
 use crate::host::recovery;
+use crate::host::requests::tests::close_failure::RecoveryFault;
 use crate::transport::types::AcpError;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::store::PersistedPayload;
@@ -12,6 +13,76 @@ use peri_acp_types::system_reminder::{
 };
 use peri_acp_types::thread::{AgentStatus, WorkState};
 use serde_json::{json, Value};
+
+async fn fault_harness(fault: &std::sync::Arc<RecoveryFault>) -> RecoveryHarness {
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("threads.db");
+    let cwd = directory.path().to_string_lossy().into_owned();
+    let resources = fault.wrap(super::open_facade(&db).await);
+    let mut harness = RecoveryHarness::assemble(directory, db, cwd, resources, false).await;
+    harness.create_session().await;
+    harness
+}
+
+#[tokio::test]
+async fn offline_recipient_retries_frozen_result_without_running_leaf_again() {
+    use peri_acp_types::recovery::SessionRecovery;
+
+    let fault = std::sync::Arc::new(RecoveryFault {
+        child: "retry-leaf".into(),
+        fail_writes: 2,
+        ..Default::default()
+    });
+    let mut harness = fault_harness(&fault).await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "offline", &root).await;
+    harness.add_child("offline", &fault.child, &root).await;
+    harness.set_working(&fault.child).await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    assert!(harness.cfg.session_manager.get_session("offline").is_none());
+    recovery.launch(&report).await;
+    super::wait_for("自动补投至离线收件人", || async {
+        !parent_notices(&harness, "offline").await.is_empty()
+    })
+    .await;
+    let notices = parent_notices(&harness, "offline").await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("result:\nrecovered"));
+    assert_eq!(*fault.writes.lock(), vec![notices[0].id; 3]);
+    assert_eq!(
+        settled_meta(&harness, &fault.child).await.agent_status,
+        AgentStatus::Done
+    );
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    harness._mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn last_worker_wake_survives_a_transient_terminal_read_failure() {
+    use peri_acp_types::recovery::SessionRecovery;
+
+    let fault = std::sync::Arc::new(RecoveryFault {
+        child: "last-worker".into(),
+        ..Default::default()
+    });
+    let mut harness = fault_harness(&fault).await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, "lead", &root).await;
+    harness.add_child("lead", &fault.child, &root).await;
+    harness.set_working("lead").await;
+    harness.set_working(&fault.child).await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    let gate = super::recovery_child::launch_until_root_admission(&recovery, &report).await;
+    assert!(fault.read_failed.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(fault.writes.lock().len(), 1);
+    assert!(parent_notices(&harness, "lead").await.is_empty());
+    assert_eq!(parent_notices(&harness, &root).await.len(), 1);
+    super::recovery_child::finish_root_turn(&harness, &gate).await;
+}
 
 /// 同一恢复种子可以多次交付；从持久行回读，验证 JSON 和模型 wire 均无损。
 async fn settle(

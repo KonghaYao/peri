@@ -451,7 +451,22 @@ async fn route_workflow_result_reports_persistence_failure() {
     let session = crate::session::test_resources::TestSession::open().await;
     let read_only: Arc<dyn SessionResources> = session.read_only_resources().await;
     let router = AsyncRouter::for_queue(&MessageQueue::bind(read_only, session.thread_id()));
-    let result = WorkflowTaskResult {
+    let result = workflow_result();
+
+    assert!(
+        router.route_workflow_task_result(&result).is_err(),
+        "workflow 终态投递失败必须返回错误"
+    );
+    assert!(
+        router
+            .route_workflow_event("run-durable", "test-workflow", "failed", 1, 0, 0, &[])
+            .is_err(),
+        "workflow 事件投递失败必须返回错误"
+    );
+}
+
+fn workflow_result() -> WorkflowTaskResult {
+    WorkflowTaskResult {
         run_id: "run-durable".into(),
         workflow_name: "test-workflow".into(),
         success: false,
@@ -470,16 +485,44 @@ async fn route_workflow_result_reports_persistence_failure() {
         phase_summaries: vec![],
         attempts: vec![],
         unknown_side_effects: false,
-    };
+    }
+}
 
-    assert!(
-        router.route_workflow_task_result(&result).is_err(),
-        "workflow 终态投递失败必须返回错误"
-    );
-    assert!(
+#[tokio::test]
+async fn workflow_name_is_bounded_without_losing_identity_or_later_results() {
+    let (inbox, handle) = make_inbox();
+    let router = AsyncRouter::new(handle);
+    let mut result = workflow_result();
+    result.state_artifact_exists = true;
+    for (index, name) in ["x".repeat(4096), "测试".repeat(20_000), "normal".into()]
+        .into_iter()
+        .enumerate()
+    {
+        result.run_id = format!("run-{index}");
+        result.workflow_name = name;
         router
-            .route_workflow_event("run-durable", "test-workflow", "failed", 1, 0, 0, &[])
-            .is_err(),
-        "workflow 事件投递失败必须返回错误"
-    );
+            .route_workflow_task_result_async(&result)
+            .await
+            .expect("workflow notification should reach MQ");
+    }
+    let messages = inbox.queue_for_test().drain_all_sync();
+    assert_eq!(messages.len(), 3);
+    for (index, message) in messages.iter().enumerate() {
+        let QueuedPayload::SystemReminder(reminder) = &message.payload else {
+            panic!("expected workflow reminder");
+        };
+        let reminder = reminder.as_reminder();
+        reminder.validate().expect("valid bounded reminder");
+        assert_eq!(reminder.metadata["run_id"], format!("run-{index}"));
+        assert!(reminder.body.contains(&format!("run-{index}/state.json")));
+        assert_eq!(reminder.kind, "failed");
+        let name = reminder.metadata["workflow_name"]
+            .as_str()
+            .expect("name metadata");
+        if index == 2 {
+            assert_eq!(name, "normal");
+        } else {
+            assert!(name.ends_with('…'));
+        }
+    }
 }

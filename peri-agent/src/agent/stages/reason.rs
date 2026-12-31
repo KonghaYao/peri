@@ -92,10 +92,16 @@ pub(super) async fn run_reason_with_admission(
         .map(|t| t.as_ref())
         .collect();
     // 绑定最终发送视图，不能使用 Compact 前或 目录准备 前的估算来结清增长。
-    let request_estimate = ctx
-        .runtime
-        .llm
-        .estimate_request_tokens(&messages_snapshot, &tool_refs);
+    let pinned = ctx.runtime.llm.pin_request_prompt()?;
+    let llm = pinned.as_deref().unwrap_or(ctx.runtime.llm.as_ref());
+    let request_estimate = llm.estimate_request_tokens(&messages_snapshot, &tool_refs);
+    let suffix = if pinned.is_some() {
+        llm.estimate_request_tokens(&[], &[])
+            .saturating_sub(ctx.runtime.llm.estimate_request_tokens(&[], &[]))
+    } else {
+        0
+    };
+    ctx.compact.token_tracker.write().bind_prompt_suffix(suffix);
     super::compact::guard_final_request(ctx, request_estimate)?;
     ctx.compact
         .token_tracker
@@ -148,7 +154,7 @@ pub(super) async fn run_reason_with_admission(
         _ = ctx.session.turn.cancel_token.cancelled() => {
             return Err(AgentError::Interrupted);
         }
-        result = ctx.runtime.llm.generate_reasoning_with_observed_body(&messages_snapshot, &tool_refs, streaming) => result,
+        result = llm.generate_reasoning_with_observed_body(&messages_snapshot, &tool_refs, streaming) => result,
     };
     // select 返回即关闭窗口：错误处理与 payload 处理期间不得再被 steer 取消。
     drop(steer_gate);
