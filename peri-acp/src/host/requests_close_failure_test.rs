@@ -211,10 +211,12 @@ forward_session_resources_except_close! {
     load_history_page(id: &ThreadId, cursor: Option<&HistoryCursor>, limit: usize, byte_budget: usize) -> HistoryPage;
     load_history_segment(id: &ThreadId, cursor: Option<&HistoryForwardCursor>, limit: usize, byte_budget: usize) -> HistorySegment;
     history_page_bounds(id: &ThreadId) -> HistoryPageBounds;
+    initial_history_anchor(id: &ThreadId) -> (HistoryPageBounds, Option<MessageId>);
     history_window_bounds(id: &ThreadId) -> SessionHistoryWindowBounds;
     load_history_window_page(id: &ThreadId, plan: &HistoryWindowPagePlan) -> HistoryWindowRows;
     seek_history_window(id: &ThreadId, source: HistorySource, anchor: MessageId, before_limit: usize, after_limit: usize, byte_budget: usize, committed_tail: &HistoryCommittedTail) -> HistoryWindowRows;
     load_history_body_chunk(id: &ThreadId, source: HistorySource, entry_id: MessageId, offset: u64, max_bytes: u32, committed_tail: Option<&HistoryCommittedTail>, read_ticket: &HistoryReadTicket) -> HistoryBodyChunk;
+    read_history_entry_metadata(id: &ThreadId, source: HistorySource, entry_id: MessageId, committed_tail: Option<&HistoryCommittedTail>, read_ticket: &HistoryReadTicket) -> peri_acp_types::session_resources::HistoryEntryMetadata;
     load_entry_positions(id: &ThreadId) -> HashMap<MessageId, u64>;
     inherited_archive_root(id: &ThreadId, source: &ThreadId, anchor: MessageId) -> peri_acp_types::context_archive::ArchiveRoot;
     read_archive_metadata(id: &ThreadId, query: &peri_acp_types::context_archive::ArchiveMetadataQuery) -> peri_acp_types::context_archive::ArchiveMetadataPage;
@@ -245,6 +247,7 @@ forward_session_resources_except_close! {
     remove_history_entries(id: &ThreadId, ids: &[MessageId]) -> ();
     update_session_meta(id: &ThreadId, patch: &SessionMetaPatch) -> ();
     set_work_state(id: &ThreadId, state: WorkState) -> ();
+    try_begin_automatic_work(id: &ThreadId) -> bool;
     settle_work_state_after_turn(id: &ThreadId) -> bool;
     set_context_usage(id: &ThreadId, tokens: Option<u64>) -> ();
     delete_session_tree(id: &ThreadId) -> ();
