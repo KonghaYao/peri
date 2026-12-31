@@ -174,7 +174,11 @@ fn merge_store_entries(
             plugin_selections,
         );
         // 恢复的待发项只可随独立执行摄取，不能自动启动，也不能跟随其他项的单发。
-        record.admission = InputAdmission::Steer;
+        record.admission = if state.unconfirmed_input(fingerprint) {
+            InputAdmission::Unconfirmed
+        } else {
+            InputAdmission::Steer
+        };
         state.records.push(record);
         changed = true;
     }

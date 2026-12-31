@@ -11,7 +11,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 | 协议 | 选择与请求特点 |
 | --- | --- |
 | Anthropic 兼容 | 依据精确模型、历史签名和输出预算选择 adaptive 或手动 thinking。DeepSeek 官方 Anthropic 域名独立处理配置的 `output_config.effort`，即使预算不足以发送手动 thinking 也不应遗漏 effort。 |
-| OpenAI Chat Completions | `openai` 继续选择该编码。流内错误必须可见，结束需要有效 `finish_reason`，[DONE] 单独不足以确认成功。 |
+| OpenAI Chat Completions | `openai` 继续选择该编码。流内错误必须可见，结束需要有效 `finish_reason`，[DONE] 单独不足以确认成功。按索引聚合工具分片，调用 ID 不得改变。工具名可在参数开始前分片，已有参数后不得改名。 |
 | OpenAI Responses | `openai_responses` 显式选择独立编码。Platform 用配置的 endpoint 和 API Key；ChatGPT plan 通过宿主注入凭据，固定公共 Responses endpoint，function tools 带 `peri` namespace。两者均发送全历史 input 和 `store:false`。 |
 
 模型层从宿主取得 `RequestAuth`，不承担登录或读取凭据文件的职责。ChatGPT plan 认证失败不切换凭据类型。缓存分界符须在 adapter 内消费，不进入 wire。[System Prompt](07-system-prompt.md) · [模型代码索引](../code-index/peri-model.md)
@@ -28,7 +28,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 | --- | --- |
 | 首个可见增量前发生可重试错误 | 公共 runtime 根据错误分类、剩余次数与退避策略重试。 |
 | 已交付增量后中断 | 交付 Interrupted 与部分正文，原请求不重放；Agent 在预算内决定是否进行新一轮。半成品工具调用不执行。 |
-| Provider 明确给出失败终态 | 保留部分正文与真实错误，禁止自动续跑或触发成功 hook。 |
+| Provider 明确给出失败终态 | 保留已交付正文与真实错误，禁止自动续跑或触发成功 hook。Chat Completions 和 Anthropic 流收到 `content_filter`、`refusal` 或其他不支持的非空停止原因时立即终止，即使后续缺帧、覆盖结束原因或工具参数不完整也不重试、不执行工具。 |
 | Responses 达到输出上限 | 仅明确的 `response.incomplete` / `max_output_tokens` 可投影已完成 items、部分正文与严格 usage。有完整工具调用时使用 ToolUse，否则为 MaxTokens，后续处理仍受预算限制。 |
 | 正常完成或取消 | 已有明确协议完成证据时只发一次 Completed。无效 EOF 或取消不能伪造 Completed。流持有父取消令牌的 child，停止本流不反向取消整个会话。 |
 

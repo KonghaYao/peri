@@ -1,12 +1,14 @@
 //! Background task query/cancel handlers for the owning session tree.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tracing::info;
 
-use super::super::AcpServerConfig;
+use super::super::{AcpServerConfig, SessionState};
+use crate::session::AcpSession;
 use crate::transport::types::AcpError;
 
 /// Outer bound for one ACP `session/cancel-bg-task` response.
@@ -62,7 +64,24 @@ pub(crate) async fn handle_cancel_bg_task(
     Ok(serde_json::json!({ "success": true }))
 }
 
-pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<Value, AcpError> {
+fn retains_host(session: &AcpSession, state: Option<&SessionState>) -> bool {
+    state.is_some_and(|state| {
+        state.cancel_token.is_some()
+            || state.continuation_in_flight
+            || state.recovery_settlement_pending
+    }) || session.pending_compact.is_running()
+        || session.v2_message_queue.has_online_obligations()
+        || session
+            .user_input_mailbox
+            .as_ref()
+            .is_some_and(|mailbox| mailbox.active_run_ticket().is_some())
+}
+
+pub(crate) fn handle_bg_tasks(
+    params: &Value,
+    cfg: &AcpServerConfig,
+    sessions: &HashMap<String, SessionState>,
+) -> Result<Value, AcpError> {
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
@@ -71,7 +90,8 @@ pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<V
         .session_manager
         .get_session(session_id)
         .ok_or_else(|| AcpError::new(-32602, "session not found"))?;
-    let manager = if let Some(child_id) = params.get("childThreadId").and_then(Value::as_str) {
+    let child = params.get("childThreadId").and_then(Value::as_str);
+    let manager = if let Some(child_id) = child {
         session
             .task_manager
             .child_task_manager(child_id)
@@ -91,14 +111,28 @@ pub(crate) fn handle_bg_tasks(params: &Value, cfg: &AcpServerConfig) -> Result<V
     snapshot["unsettled"] = json!(manager.active_count_including_children());
     // An observer, retry or accepted online selection can outlive its Turn.
     // None is safely reconstructed just by knowing the external task ID.
-    snapshot["retained"] = json!(
-        manager.requires_live_host()
-            || session.pending_compact.is_running()
-            || session.v2_message_queue.has_online_obligations()
-            || session
-                .user_input_mailbox
-                .as_ref()
-                .is_some_and(|mailbox| mailbox.active_run_ticket().is_some())
-    );
+    let retained = manager.requires_live_host() || retains_host(&session, sessions.get(session_id));
+    let thread_id = session.thread_id.clone();
+    drop(session);
+    // A recovered leaf can have an offline recipient. It owns a separate
+    // session, so it need not have any task registered on the root.
+    let recovered_work = || {
+        cfg.session_manager
+            .recovered_children_of_tree(&thread_id)
+            .into_iter()
+            .any(|record| {
+                let id = &record.child_session_id;
+                let Some(state) = sessions
+                    .get(id)
+                    .filter(|state| state.session_generation == record.session_generation)
+                else {
+                    return false;
+                };
+                cfg.session_manager.get_session(id).is_none_or(|child| {
+                    child.task_manager.requires_live_host() || retains_host(&child, Some(state))
+                })
+            })
+    };
+    snapshot["retained"] = json!(retained || (child.is_none() && recovered_work()));
     Ok(snapshot)
 }

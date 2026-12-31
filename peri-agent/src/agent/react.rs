@@ -260,6 +260,29 @@ impl Reasoning {
         !self.tool_calls.is_empty()
     }
 
+    /// Private reasoning and replay state cannot serve as the user's answer.
+    pub(crate) fn has_visible_answer(&self) -> bool {
+        use crate::messages::ContentBlock;
+        match &self.source_message {
+            Some(BaseMessage::Ai {
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) => blocks.iter().any(|block| match block {
+                ContentBlock::Text { text } => !text.trim().is_empty(),
+                ContentBlock::Image { .. } | ContentBlock::Document { .. } => true,
+                _ => false,
+            }),
+            Some(BaseMessage::Ai {
+                content: MessageContent::Text(text),
+                ..
+            }) => !text.trim().is_empty(),
+            _ => self
+                .final_answer
+                .as_deref()
+                .is_some_and(|answer| !answer.trim().is_empty()),
+        }
+    }
+
     /// A completed transport can still describe a filtered or incomplete turn.
     /// Such a response cannot authorize tools or acknowledge the input.
     pub(crate) fn completion_error(&self) -> Option<peri_model::ModelError> {
@@ -272,6 +295,16 @@ impl Reasoning {
                 )
                 .with_message(value),
             ),
+            StopReason::EndTurn
+                if self.stream_interruption.is_none()
+                    && !self.needs_tool_call()
+                    && !self.has_visible_answer() =>
+            {
+                Some(ModelError::protocol_with_summary(
+                    ProviderTerminal,
+                    "Model ended the turn without an answer or tool call",
+                ))
+            }
             StopReason::ToolUse if !self.needs_tool_call() => {
                 Some(ModelError::protocol_with_summary(
                     ProviderTerminal,

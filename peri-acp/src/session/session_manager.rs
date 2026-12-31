@@ -260,6 +260,15 @@ impl AcpSession {
             .map(|delivery| delivery.parent.clone())
     }
 
+    pub(crate) fn recovery_task_cancel(&self) -> Option<CancellationToken> {
+        self.recovery_parent
+            .lock()
+            .as_ref()?
+            .task
+            .as_ref()
+            .map(|binding| binding.cancel_token.clone())
+    }
+
     /// 取走待投递的父 thread 与本次恢复种子：一次 turn 只投递一次。
     pub(crate) fn take_recovery_parent(&self) -> Option<RecoveryDelivery> {
         self.recovery_parent.lock().take()

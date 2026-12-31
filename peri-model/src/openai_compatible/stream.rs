@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::runtime::stream::SseDecoderFactory;
+use crate::runtime::stream::{checked_stop_reason, SseDecoderFactory};
 use crate::transport::SseEvent;
 use crate::ContentBlock;
 use crate::JsonObject;
@@ -33,6 +33,33 @@ struct ToolCallAccumulator {
     arguments: String,
 }
 
+impl ToolCallAccumulator {
+    fn update_identity(&mut self, id: Option<&str>, name: Option<&str>) -> ModelResult<()> {
+        let conflict = || {
+            ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal)
+                .with_message("OpenAI stream changed a tool call's identity at the same index")
+        };
+        if let Some(id) = id {
+            match &self.id {
+                Some(current) if current != id => return Err(conflict()),
+                None => self.id = Some(id.to_owned()),
+                _ => {}
+            }
+        }
+        if let Some(name) = name {
+            // 兼容先分片输出名称或重复已输出名称。已累积的参数不能转给另一个工具。
+            match &mut self.name {
+                None => self.name = Some(name.to_owned()),
+                Some(current) if current.as_str() == name => {}
+                Some(_) if !self.arguments.is_empty() => return Err(conflict()),
+                Some(current) if name.starts_with(current.as_str()) => name.clone_into(current),
+                Some(current) => current.push_str(name),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct StreamState {
     text: String,
@@ -40,7 +67,7 @@ struct StreamState {
     tool_calls: BTreeMap<usize, ToolCallAccumulator>,
     usage: Option<TokenUsage>,
     request_id: Option<String>,
-    finish_reason: Option<String>,
+    finish_reason: Option<crate::StopReason>,
 }
 
 pub(super) fn decoders() -> SseDecoderFactory {
@@ -99,6 +126,14 @@ fn decode_event_inner(
     };
     if !choice.is_object() {
         return Err(malformed_frame_error("openai_stream_choice_not_object"));
+    }
+    if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        // 过滤结论已经确定。不能等到 DONE 才解析，否则残缺参数、EOF 或后续帧会掩盖拒绝。
+        state.finish_reason = if reason.trim().is_empty() {
+            None
+        } else {
+            Some(checked_stop_reason(response::stop_reason(Some(reason)))?)
+        };
     }
     let delta = match choice.get("delta") {
         Some(delta) if !delta.is_object() && !delta.is_null() => {
@@ -161,12 +196,7 @@ fn decode_event_inner(
                 }
                 _ => String::new(),
             };
-            if let Some(id) = &id {
-                accumulator.id = Some(id.clone());
-            }
-            if let Some(name) = &name {
-                accumulator.name = Some(name.clone());
-            }
+            accumulator.update_identity(id.as_deref(), name.as_deref())?;
             accumulator.arguments.push_str(&arguments_delta);
             events.push(ModelStreamEvent::ToolCallDelta {
                 index,
@@ -177,9 +207,6 @@ fn decode_event_inner(
         }
     }
 
-    if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
-        state.finish_reason = Some(finish_reason.to_owned());
-    }
     Ok(events)
 }
 
@@ -190,18 +217,17 @@ fn complete_stream(state: &Mutex<StreamState>) -> ModelResult<Vec<ModelStreamEve
     // DONE 只代表传输结束；缺失 provider 结束原因时不能把部分响应当作 EndTurn。
     let finish_reason = state
         .finish_reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
+        .clone()
         .ok_or_else(provider_protocol_error)?;
     Ok(vec![ModelStreamEvent::Completed(completed_response(
         &state,
-        Some(finish_reason),
+        finish_reason,
     )?)])
 }
 
 fn completed_response(
     state: &StreamState,
-    finish_reason: Option<&str>,
+    finish_reason: crate::StopReason,
 ) -> ModelResult<ModelResponse> {
     let tool_calls = state
         .tool_calls
@@ -234,7 +260,7 @@ fn completed_response(
     }
     ModelResponse::try_new(
         ModelMessage::assistant(content, tool_calls),
-        response::stop_reason(finish_reason),
+        finish_reason,
         state.usage.clone(),
         state.request_id.clone(),
     )

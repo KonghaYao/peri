@@ -438,6 +438,81 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
 }
 
 #[tokio::test]
+async fn recovered_resumer_waits_for_redirected_sibling_before_reporting() {
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    for id in ["resumer", "sibling"] {
+        harness.add_child(&root, id, &root).await;
+        harness.set_working(id).await;
+    }
+    set_completion_target(&harness, "sibling", Some("resumer")).await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let mut report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered.len(), 2);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "resumer").await);
+    assert!(!recovery::waiting_for_child_results(&harness.cfg, "sibling").await);
+
+    // 直到实际收件人启动后才放行 sibling，不能依赖父级任务已登记。
+    report.recovered = vec!["resumer".into()];
+    recovery.launch(&report).await;
+    super::wait_for("收件人已等待子任务", || async {
+        harness
+            .cfg
+            .session_manager
+            .get_session("resumer")
+            .unwrap()
+            .recovery_launch_failed()
+    })
+    .await;
+    assert!(!child_streamed(&harness, "resumer"));
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    report.recovered = vec!["sibling".into()];
+    let gate = launch_until_root_admission(&recovery, &report).await;
+    assert!(child_streamed(&harness, "sibling"));
+    assert!(child_streamed(&harness, "resumer"));
+    assert!(parent_notices(&harness, "resumer").await.is_empty());
+    let notices = parent_notices(&harness, &root).await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("child_thread_id: resumer"));
+    assert_eq!(
+        settled_meta(&harness, "sibling")
+            .await
+            .parent_thread_id
+            .as_ref(),
+        Some(&root)
+    );
+    finish_root_turn(&harness, &gate).await;
+}
+
+#[tokio::test]
+async fn recovery_rejects_cyclic_recipients_without_blocking_unrelated_children() {
+    let harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    for id in ["left", "right", "self", "other"] {
+        harness.add_child(&root, id, &root).await;
+        harness.set_working(id).await;
+    }
+    set_completion_target(&harness, "left", Some("right")).await;
+    set_completion_target(&harness, "right", Some("left")).await;
+    set_completion_target(&harness, "self", Some("self")).await;
+    let report = harness.recovery().enter(&root).await.unwrap();
+    assert_eq!(report.recovered, ["other"]);
+    assert_eq!(report.failures.len(), 3);
+    for id in ["left", "right", "self"] {
+        assert!(report
+            .failures
+            .iter()
+            .any(|failure| failure.thread_id == id && failure.detail.contains("cycle")));
+        assert!(harness.recovery_rows(id).await.is_empty());
+        assert_eq!(
+            settled_meta(&harness, id).await.work_state,
+            WorkState::Working
+        );
+    }
+}
+
+#[tokio::test]
 async fn recovered_lead_does_not_wait_for_a_redirected_worker() {
     let harness = RecoveryHarness::new().await;
     let root = harness.thread_id.clone();

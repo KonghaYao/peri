@@ -622,6 +622,43 @@ async fn stream_emits_completed_after_trailing_qwen_usage() {
 }
 
 #[tokio::test]
+async fn stream_filter_blocks_partial_or_overwritten_call() {
+    for (arguments, tail) in [
+        ("{", "data: [DONE]\n\n"),
+        ("{}", ""),
+        (
+            "{}",
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ),
+    ] {
+        let call =
+            json!({"index":0, "id":"write", "function":{"name":"Write", "arguments":arguments}});
+        let chunk = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+        let filtered = json!({"choices":[{"finish_reason":"content_filter"}]});
+        let transport = Arc::new(FakeTransport::with_response(FakeResponse {
+            status: 200,
+            request_id: None,
+            chunks: vec![Ok(
+                format!("data: {chunk}\n\ndata: {filtered}\n\n{tail}").into_bytes()
+            )],
+        }));
+        let events = OpenAiModel::with_transport(config("test-model"), transport)
+            .stream(request(), CancellationToken::new())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let [Ok(ModelStreamEvent::ToolCallDelta { .. }), Ok(ModelStreamEvent::Interrupted { error, .. })] =
+            events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert!(error.is_terminal_provider_failure());
+        assert_eq!(error.diagnostic().message(), Some("content_filter"));
+    }
+}
+
+#[tokio::test]
 async fn stream_preserves_tool_identity_when_followup_chunk_has_empty_fields() {
     let transport = Arc::new(FakeTransport::with_response(FakeResponse {
         status: 200,

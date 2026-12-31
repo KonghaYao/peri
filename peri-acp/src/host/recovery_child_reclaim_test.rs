@@ -50,6 +50,73 @@ async fn new_root_session(harness: &RecoveryHarness) -> String {
     created["sessionId"].as_str().unwrap().to_owned()
 }
 
+async fn retained(harness: &RecoveryHarness, session_id: &str) -> bool {
+    let snapshot = crate::host::requests::handle_request(
+        "session/bg-tasks",
+        &json!({"sessionId": session_id}),
+        &harness.cfg,
+        &mut *harness.sessions.lock().await,
+        &harness.transport,
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot["unsettled"], 0, "不能把孙任务登记在根上");
+    snapshot["retained"].as_bool().unwrap()
+}
+
+#[tokio::test]
+async fn root_retains_recovered_leaf_execution_and_settlement_without_a_live_parent() {
+    use crate::host::prompt_dispatch::admission_gate;
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    let other = new_root_session(&harness).await;
+    harness.add_child(&root, "offline", &root).await;
+    harness.add_child("offline", "leaf", &root).await;
+    harness.set_working("leaf").await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered, ["leaf"]);
+    assert!(harness.cfg.session_manager.get_session("offline").is_none());
+    let executing = admission_gate::install("leaf:before_work_intent");
+    let delivering = admission_gate::install("leaf:before_delivery");
+    recovery.launch(&report).await;
+    tokio::time::timeout(super::WAIT_TIMEOUT, executing.entered.notified())
+        .await
+        .unwrap();
+    assert!(retained(&harness, &root).await);
+    assert!(!retained(&harness, &other).await);
+    executing.release.notify_one();
+    tokio::time::timeout(super::WAIT_TIMEOUT, delivering.entered.notified())
+        .await
+        .unwrap();
+    assert!(retained(&harness, &root).await);
+    delivering.release.notify_one();
+    super::wait_for("孙任务投递后释放宿主", || async {
+        !retained(&harness, &root).await
+    })
+    .await;
+    assert_eq!(
+        super::recovery_child::parent_notices(&harness, "offline")
+            .await
+            .len(),
+        1
+    );
+
+    let queue = harness.cfg.session_manager.v2_queue_for("leaf").unwrap();
+    let pending = queue.begin_detached_enqueue();
+    assert!(retained(&harness, &root).await);
+    harness
+        .sessions
+        .lock()
+        .await
+        .get_mut("leaf")
+        .unwrap()
+        .refresh_session_generation();
+    assert!(!retained(&harness, &root).await);
+    drop(pending);
+}
+
 /// 他树不受影响：删除一棵树只回收该树根下由恢复创建的 child。
 #[tokio::test]
 async fn deleting_one_tree_keeps_another_trees_recovered_child() {

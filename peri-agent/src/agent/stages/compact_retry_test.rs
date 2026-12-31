@@ -683,3 +683,61 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_fail
     );
     assert!(main.requests.lock().is_empty());
 }
+
+#[tokio::test]
+async fn failed_largest_range_does_not_block_a_different_safe_reduction() {
+    let (_bound, ctx, main, worker, _) = make_scenario(2, false).await;
+    {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::ai("x".repeat(10_000)));
+        history.append(BaseMessage::human("do not cross"));
+        history.append(BaseMessage::ai("y".repeat(9_000)));
+    }
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    complete(&ctx, &worker).await;
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactRecoveryExhausted { .. })
+    ));
+
+    // A later prompt still fits after summarizing only the second interval.
+    let result = crate::agent::stages::run_react_loop(ctx, 2).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    let first = &requests[0];
+    assert_eq!(first[0].content(), "x".repeat(10_000));
+    assert_eq!(first[1].content(), "do not cross");
+    assert!(first[2].content().contains("RECOVERED"));
+    let jobs = worker.requests.lock();
+    assert_eq!(jobs.len(), 3);
+    let last = serde_json::to_string(&jobs[2]).unwrap();
+    assert!(last.contains("yyyyyyyyy") && !last.contains("xxxxxxxxx"));
+}
+
+#[test]
+fn failed_ranges_are_versioned_and_never_count_toward_required_savings() {
+    use crate::agent::compact_v2::selection::{RejectedRanges, Retention, Segment};
+    use crate::session::MessageTranscript;
+    let mut history = MessageTranscript::new();
+    let first = history.append(BaseMessage::ai("a".repeat(8_000)));
+    history.append(BaseMessage::human("keep this barrier"));
+    let second = history.append(BaseMessage::ai("b".repeat(4_000)));
+    let mut rejected = RejectedRanges::default();
+    let config = CompactConfig::default();
+    let tools = Retention::new();
+    let select = |history: &MessageTranscript, rejected: &RejectedRanges, saving| {
+        Segment::capture_excluding(history, &config, &tools, u64::MAX, saving, rejected).unwrap()
+    };
+    let (segment, messages) = select(&history, &rejected, 0).unwrap();
+    assert_eq!(messages[0].id(), first);
+    rejected.insert(&segment);
+    assert!(select(&history, &rejected, 1_500).is_none());
+    let (segment, messages) = select(&history, &rejected, 0).unwrap();
+    assert_eq!(messages[0].id(), second);
+    rejected.insert(&segment);
+    assert!(select(&history, &rejected, 0).is_none());
+    history.replace_by_id(BaseMessage::ai("c".repeat(8_000)).with_message_id(first));
+    let (_, messages) = select(&history, &rejected, 1_500).unwrap();
+    assert_eq!(messages[0].id(), first);
+}

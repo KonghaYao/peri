@@ -244,7 +244,18 @@ impl HostSessionRecovery {
         // 逐 child 复核：已有运行实例的连接现有运行；冷 child 按 `session/resume` 同一
         // 装配路径取得独立运行实例后自行接纳提醒——父级不是收件人，也不启动父级模型。
         // 外围任务按各 child 自己的直接 owner 查询，只写进它自己的提醒。
+        let cycles = partition.cyclic_recipients();
         for child in &partition.children {
+            if cycles.contains(&child.thread_id)
+                && !self.manager.thread_has_runtime(&child.thread_id)
+            {
+                report.failures.push(RecoveryFailure {
+                    thread_id: child.thread_id.clone(),
+                    kind: RecoveryErrorKind::Unavailable,
+                    detail: "child completion target forms a cycle in the recovery scope".into(),
+                });
+                continue;
+            }
             match self.prepare_child(&partition, child).await {
                 ThreadOutcome::Reused => report.reused.push(child.thread_id.clone()),
                 ThreadOutcome::Injected { admission, .. } => {

@@ -15,10 +15,11 @@ use std::time::Duration;
 
 /// 父发布广播接收者；`child_task_events` 只读取 child 自己的 Started/Completed。
 /// 父会话的 `session/bg-tasks` 投影。
-fn parent_bg_tasks(harness: &RecoveryHarness, parent: &str) -> Vec<serde_json::Value> {
+async fn parent_bg_tasks(harness: &RecoveryHarness, parent: &str) -> Vec<serde_json::Value> {
     let value = crate::host::requests::session_lifecycle::handle_bg_tasks(
         &serde_json::json!({ "sessionId": parent }),
         &harness.cfg,
+        &*harness.sessions.lock().await,
     )
     .expect("parent bg-tasks must be queryable");
     value["tasks"].as_array().cloned().unwrap_or_default()
@@ -91,7 +92,7 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
         0,
         "结算后不得留下 pending/active 父任务"
     );
-    let tasks = parent_bg_tasks(&harness, &root);
+    let tasks = parent_bg_tasks(&harness, &root).await;
     let task = tasks
         .iter()
         .find(|task| task["task_id"] == "child-b")

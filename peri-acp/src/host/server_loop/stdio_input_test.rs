@@ -107,6 +107,9 @@ fn unconfirmed_dispatch_schedules_delivery_before_acknowledging() {
 
 #[test]
 fn confirmed_withdrawal_reports_store_failure_as_retryable_internal_error() {
+    let uncertain = super::mailbox_error(UserInputQueueError::Unconfirmed("commit".into()));
+    assert_eq!(uncertain.code, -32603);
+    assert!(uncertain.message.contains("commit"));
     let error = dispatch_error(UserInputQueueError::Store("mq down".into()));
     assert_eq!(error.code, -32603);
     assert!(error.message.contains("mq down"));

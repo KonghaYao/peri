@@ -1,3 +1,5 @@
+include!("user_input_mailbox_enqueue_retry_test.rs");
+
 /// 并发 enqueue 都通过前置指纹检查时，即使旧后端误报 Existing，
 /// 选择不同也必须拒绝，不能返回先到者的成功回执。
 #[tokio::test]
@@ -45,6 +47,27 @@ async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
         .is_ok(),
         "新插入的行由本次请求定义，无需比较"
     );
+}
+
+#[tokio::test]
+async fn concurrent_reuse_of_a_command_id_cannot_admit_different_inputs() {
+    let (mailbox, queue) = make_mock_mailbox(MockSessionResources::new());
+    let a = make_input(&mailbox, "accepted");
+    let mut b = make_input(&mailbox, "conflicting command");
+    b.command_id.clone_from(&a.command_id);
+    let mut first = Box::pin(mailbox.enqueue(&a));
+    assert!(futures::poll!(&mut first).is_pending());
+    // 首次写入完成，但邮箱尚未生成回执。
+    queue.await_pending_enqueues().await;
+    let (duplicate, original) = tokio::join!(biased; mailbox.enqueue(&b), first);
+    original.unwrap();
+    assert_eq!(
+        duplicate.unwrap_err(),
+        UserInputQueueError::IdentityConflict
+    );
+    let replay = mailbox.enqueue(&a).await.unwrap();
+    assert_eq!(replay.results[0].input_id, a.input_id);
+    assert_eq!(queue.len().await.unwrap(), 1);
 }
 
 /// [回归] `AlreadyHandedOff` 的 entry 来自当前请求，选择比较必须回读邮箱在

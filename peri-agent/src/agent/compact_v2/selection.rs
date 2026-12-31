@@ -219,15 +219,48 @@ fn stale() -> AgentError {
     AgentError::LlmError("Compact history changed. The original messages were retained.".into())
 }
 
+/// A failed range must not crowd out independent work, or contribute to
+/// projected savings. Keep only its identity and version, never its bodies.
+#[derive(Clone, Default)]
+pub(crate) struct RejectedRanges(HashMap<MessageId, (usize, [u8; 32])>);
+
+impl RejectedRanges {
+    pub(crate) fn insert(&mut self, segment: &Segment) {
+        self.0.insert(
+            segment.prefix_ids[segment.range.start],
+            (segment.range.len(), segment.version.0),
+        );
+    }
+}
+
 impl Segment {
-    /// Choose the largest fitting contiguous set of complete units. A barrier
-    /// ends a candidate. No concatenation around a protected entry is allowed.
+    #[cfg(test)]
     pub(crate) fn capture(
         t: &MessageTranscript,
         config: &CompactConfig,
         tools: &Retention,
         summary_limit: u64,
         required_saving: u64,
+    ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
+        Self::capture_excluding(
+            t,
+            config,
+            tools,
+            summary_limit,
+            required_saving,
+            &RejectedRanges::default(),
+        )
+    }
+
+    /// Choose the largest fitting contiguous set of complete units. A barrier
+    /// ends a candidate. No concatenation around a protected entry is allowed.
+    pub(crate) fn capture_excluding(
+        t: &MessageTranscript,
+        config: &CompactConfig,
+        tools: &Retention,
+        summary_limit: u64,
+        required_saving: u64,
+        rejected: &RejectedRanges,
     ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
         if t.has_staged() {
             return Ok(None);
@@ -241,7 +274,21 @@ impl Segment {
         let mut window = std::collections::VecDeque::<(Range<usize>, u64)>::new();
         let mut cost = 0u64;
         let mut reclaimable = 0u64;
+        let mut skip_until = 0;
         for unit in units(t, &ids, config, tools) {
+            if unit.start < skip_until {
+                continue;
+            }
+            if let Some(&(len, version)) = rejected.0.get(&ids[unit.start]) {
+                let range = unit.start..unit.start + len;
+                // Neighbouring messages may have changed since the failure.
+                if range.end <= ids.len()
+                    && fingerprint(t, &ids[range.clone()], &(0..len))?.0 == version
+                {
+                    skip_until = range.end;
+                    continue;
+                }
+            }
             if window
                 .back()
                 .is_some_and(|(prior, _)| prior.end != unit.start)
@@ -295,11 +342,6 @@ impl Segment {
             },
             messages,
         )))
-    }
-
-    pub(crate) fn fingerprint(&self) -> [u8; 32] {
-        // A new neighbour cannot make a previously rejected segment useful.
-        self.version.0
     }
 
     pub(crate) fn prepare(

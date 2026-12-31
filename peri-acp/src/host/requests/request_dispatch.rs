@@ -133,7 +133,7 @@ pub(crate) async fn handle_request_for_connection(
         "workflow/kill_run" => workflow::handle_kill_run(params, cfg).await,
         "workflow/resume" => workflow::handle_resume(params, cfg).await,
         "session/cancel-bg-task" => session_lifecycle::handle_cancel_bg_task(params, cfg).await,
-        "session/bg-tasks" => session_lifecycle::handle_bg_tasks(params, cfg),
+        "session/bg-tasks" => session_lifecycle::handle_bg_tasks(params, cfg, sessions),
         "session/close" => session_lifecycle::handle_close(params, cfg, sessions).await,
         "session/delete" => session_lifecycle::handle_delete(params, cfg, sessions).await,
         "session/resume" => {

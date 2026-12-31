@@ -15,7 +15,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputQueueReceipt;
 use peri_acp_types::session::UserInputState;
 
-use crate::session::user_input_mailbox::mailbox::InputAdmission;
+use crate::session::user_input_mailbox::mailbox::{InputAdmission, InputDispatch, PendingCommand};
 use crate::session::user_input_mailbox::window::DELIVERY_JOURNAL_CAPACITY;
 use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::UserInputMailbox;
@@ -128,6 +128,7 @@ impl UserInputMailbox {
         // 已接受的命令在关闭后仍回放既有回执（含指纹冲突检查）：幂等重试
         // 只返回此前结果，不重新准入输入；关闭闸门放行的重试依赖这一点。
         self.validate_session(&request.session_id, &request.generation)?;
+        let _command = self.lock_command(&request.command_id).await;
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
@@ -148,8 +149,6 @@ impl UserInputMailbox {
             &request.original_draft,
             &request.plugin_selections,
         );
-        let mut boundary_attempt = None;
-        let mut admission = InputAdmission::Prompt;
         let early = {
             let mut state = self.state.lock();
             self.validate(
@@ -158,15 +157,15 @@ impl UserInputMailbox {
                 &request.generation,
                 &request.command_id,
             )?;
-            if let Some(record) = state
+            if let Some(index) = state
                 .records
                 .iter()
-                .find(|record| record.input_id == request.input_id)
+                .position(|record| record.input_id == request.input_id)
             {
-                if record.fingerprint != input_fingerprint {
+                if state.records[index].fingerprint != input_fingerprint {
                     return Err(UserInputQueueError::IdentityConflict);
                 }
-                // 已经在待发或执行中：重复 enqueue 不改写既有事实。
+                state.confirm_enqueue(&request.command_id, index);
                 let results = crate::session::user_input_mailbox::state::results_for(
                     &state,
                     std::slice::from_ref(&request.input_id),
@@ -214,17 +213,14 @@ impl UserInputMailbox {
                 {
                     return Err(UserInputQueueError::Capacity);
                 }
+                state.begin_enqueue(
+                    &request.command_id,
+                    fingerprint,
+                    input_fingerprint,
+                    tool_boundary,
+                    pending,
+                );
                 state.admissions_in_flight.push(input_uuid);
-                // 在准入锁内固定 Enter 所属 attempt：MQ await 期间可能换 attempt，
-                // 不能在记录创建时改绑到后来者。
-                if tool_boundary {
-                    boundary_attempt = state.running_ticket().cloned();
-                    if state.active.is_some() {
-                        admission = InputAdmission::Steer;
-                    } else if pending != 0 {
-                        admission = InputAdmission::Draft;
-                    }
-                }
                 None
             }
         };
@@ -253,7 +249,7 @@ impl UserInputMailbox {
             .queue()
             .enqueue(message)
             .await
-            .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
+            .map_err(UserInputQueueError::mutation)?;
 
         let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
@@ -315,18 +311,11 @@ impl UserInputMailbox {
                                         request.original_draft.clone(),
                                         request.plugin_selections.clone(),
                                     );
-                                record.admission = admission;
-                                record.boundary_attempt = boundary_attempt;
+                                record.admission = InputAdmission::Unconfirmed;
+                                let index = state.records.len();
                                 state.records.push(record);
                                 state.revision += 1;
-                                if admission == InputAdmission::Prompt
-                                    && (state.active.is_none() || state.paused)
-                                {
-                                    state.paused = false;
-                                    crate::session::user_input_mailbox::state::promote_next(
-                                        &mut state, false,
-                                    );
-                                }
+                                state.confirm_enqueue(&request.command_id, index);
                             }
                         }
                     }
@@ -362,7 +351,7 @@ impl UserInputMailbox {
                     );
                 }
                 Err(error) => {
-                    return Err(UserInputQueueError::Store(error.to_string()));
+                    return Err(UserInputQueueError::Unconfirmed(error.to_string()));
                 }
             }
         }
@@ -398,6 +387,7 @@ impl UserInputMailbox {
             may_interrupt,
         ));
         self.validate_session(&request.session_id, &request.generation)?;
+        let _command = self.lock_command(&request.command_id).await;
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
@@ -426,42 +416,34 @@ impl UserInputMailbox {
                 &request.generation,
                 &request.command_id,
             )?;
-            let mut promoted = crate::session::user_input_mailbox::state::promote_ids(
-                &mut state,
-                &request.input_ids,
-            );
-            for record in &state.records {
-                if record.state == UserInputState::Dispatching
-                    && request.input_ids.contains(&record.input_id)
-                    && !promoted.contains(&record.input_id)
-                {
-                    promoted.push(record.input_id.clone());
-                }
+            // 发送序号属于命令。重试只能核对当初选中的行，不能在 Stop 后重新取得许可。
+            if let Some(PendingCommand::Dispatch(seq)) = state
+                .commands
+                .get(&request.command_id)
+                .and_then(|cmd| cmd.pending.as_ref())
+            {
+                let promoted = state
+                    .records
+                    .iter()
+                    .filter(|record| record.seq == *seq && record.live_dispatch())
+                    .map(|record| record.input_id.clone())
+                    .collect();
+                (promoted, *seq)
+            } else {
+                let mode = if may_interrupt {
+                    InputDispatch::Explicit
+                } else {
+                    InputDispatch::DirectPrompt
+                };
+                let (promoted, seq) =
+                    super::state::select_dispatch(&mut state, &request.input_ids, mode);
+                state.begin_command(
+                    &request.command_id,
+                    fingerprint,
+                    PendingCommand::Dispatch(seq),
+                );
+                (promoted, seq)
             }
-            let seq = state.next_record_seq();
-            if !promoted.is_empty() {
-                // 只有标准 ACP prompt 使用 non-interrupting 派发。不能按连接推断，
-                // 同一 stdio 连接也可以派发普通队列输入。
-                for record in &mut state.records {
-                    if promoted.contains(&record.input_id) {
-                        // 只有同 ID 的新命令能重新取得已撤销的发送资格。
-                        record.reselect();
-                        record.seq = seq;
-                        record.direct_prompt = !may_interrupt;
-                    } else if may_interrupt && record.state == UserInputState::Queued {
-                        // 单发和全发都只选择点击时的 ID。当前工具批次结束后，
-                        // 未选中的旧 Steer 不能借这次派发一起进入 Receive。
-                        record.boundary_attempt = None;
-                    }
-                }
-                for id in &promoted {
-                    if !state.ready.contains(id) {
-                        state.ready.push(id.clone());
-                    }
-                }
-                state.paused = false;
-            }
-            (promoted, seq)
         };
         let ids: Vec<MessageId> = promoted
             .iter()
@@ -602,6 +584,7 @@ impl UserInputMailbox {
             include_dispatching,
         ));
         self.validate_session(&request.session_id, &request.generation)?;
+        let _command = self.lock_command(&request.command_id).await;
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
@@ -614,13 +597,14 @@ impl UserInputMailbox {
         // 先固定记录身份：等待 MQ 取消期间对账可能清掉 Queued 记录，终态仍须
         // 由这个指纹写入，否则同一 ID 会重新获得执行资格。
         let queued_fingerprint = {
-            let state = self.state.lock();
+            let mut state = self.state.lock();
             self.validate(
                 &state,
                 &request.session_id,
                 &request.generation,
                 &request.command_id,
             )?;
+            state.begin_command(&request.command_id, fingerprint, PendingCommand::Withdraw);
             state
                 .records
                 .iter()
@@ -657,7 +641,7 @@ impl UserInputMailbox {
             .queue()
             .cancel_user_input(&id)
             .await
-            .map_err(|error| UserInputQueueError::Store(error.to_string()))?;
+            .map_err(UserInputQueueError::mutation)?;
         let (results, taken_back) = {
             let mut state = self.state.lock();
             let mut taken_back = None;
@@ -908,6 +892,9 @@ impl UserInputMailbox {
             };
             if receipt.fingerprint != fingerprint {
                 return Err(UserInputQueueError::IdentityConflict);
+            }
+            if receipt.pending.is_some() {
+                return Ok(None);
             }
             Some((receipt.results.clone(), receipt.taken_back.clone()))
         };

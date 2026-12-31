@@ -28,6 +28,16 @@ pub(crate) type SseDecoderFactory = Arc<dyn Fn() -> SseDecoders + Send + Sync>;
 type AuthenticatedRequestFactory =
     Arc<dyn Fn(&crate::RequestCredential) -> ModelResult<HttpRequest> + Send + Sync>;
 
+/// 明确的非正常结束原因优先于后续帧、参数解码失败或 EOF，禁止运行时重放请求。
+pub(crate) fn checked_stop_reason(reason: crate::StopReason) -> ModelResult<crate::StopReason> {
+    match reason {
+        crate::StopReason::Other { value } if !value.trim().is_empty() => Err(
+            ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal).with_message(value),
+        ),
+        reason => Ok(reason),
+    }
+}
+
 /// 将 crate-private HTTP seam、SSE parser、provider decoder 与通用 retry 串为一条可取消的流。
 ///
 /// request factory 与 decoder 由后续 provider adapter 提供；本函数不认识 provider-native payload。

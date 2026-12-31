@@ -307,6 +307,36 @@ pub(crate) async fn run_continuation_scheduler(
             (state.environment.clone(), state.continuation_epoch)
         };
         let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg);
+        let cancellation = local
+            .session_manager
+            .get_session(&req.session_id)
+            .and_then(|runtime| runtime.recovery_task_cancel())
+            .filter(CancellationToken::is_cancelled);
+        if let Some(cancel) = cancellation {
+            // 取消结算无需等下属回报或消费 MQ，也不启动模型。
+            let session_id = req.session_id;
+            let sessions = sessions.clone();
+            let locks = prompt_locks.clone();
+            let cfg = Arc::clone(&cfg);
+            if let Err(error) = task_spawner.spawn(
+                HostTaskOwnerKind::Session,
+                HostTaskKind::ContinuationTurn,
+                async move {
+                    let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg);
+                    super::prompt_dispatch::settle_cancelled_recovery(
+                        local,
+                        &sessions,
+                        &locks,
+                        &session_id,
+                        &cancel,
+                    )
+                    .await;
+                },
+            ) {
+                tracing::warn!(?error, "recovered child cancellation admission failed");
+            }
+            continue;
+        }
         // 冷恢复的中间层在任何自动续跑消费资格之前等待。结果入队会再次唤醒，
         // 若子线程未能启动，下一次显式进入仍可采纳原提醒。
         if super::recovery::waiting_for_child_results(local, &req.session_id).await {

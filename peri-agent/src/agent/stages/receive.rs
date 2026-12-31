@@ -8,7 +8,9 @@ use crate::agent::events_v2::{ObserveEvent, RenderEvent, StateEvent};
 use crate::agent::stages::StageContext;
 use crate::session::{MessageKind, MessageSource, QueuedMessage, QueuedPayload};
 use peri_acp_types::event::ExecutorEvent;
-use peri_acp_types::session::{MessageDisposition, MqReceivePurpose, MqReceiveStatus, MqWatermark};
+use peri_acp_types::session::{
+    ExecutionBinding, MessageDisposition, MqEntry, MqReceivePurpose, MqReceiveStatus, MqWatermark,
+};
 use peri_acp_types::store::PersistedPayload;
 
 // ─── Receive 阶段类型 ────────────────────────────────────────────────────────
@@ -56,6 +58,35 @@ pub(super) async fn run_receive_with_budget(
     input: ReceiveInput,
     exhausted_after: Option<MqWatermark>,
 ) -> crate::error::AgentResult<ReceiveOutput> {
+    // 已在队尾的 Stop 或 MCP 未决记录必须先于下一次模型请求生效。
+    // 仍按原顺序逐页提交，每次提交前重新检查取消和预算。
+    let (mut output, mut more_controls) = receive_page(&input, exhausted_after.as_ref()).await?;
+    while more_controls
+        && !output.stop_requested
+        && output.budget_deferred_count == 0
+        && !super::react_loop::settlement_due(&input.context)
+    {
+        let (page, more) = receive_page(&input, exhausted_after.as_ref()).await?;
+        output.consumed_count += page.consumed_count;
+        output.wake_up_count += page.wake_up_count;
+        output.input_message_ids.extend(page.input_message_ids);
+        output.process_message_ids.extend(page.process_message_ids);
+        output.budget_deferred_count = page.budget_deferred_count;
+        output.stop_requested = page.stop_requested;
+        more_controls = more;
+    }
+    Ok(output)
+}
+
+fn stops_execution(entry: &MqEntry, execution: &ExecutionBinding) -> bool {
+    entry.source == MessageSource::HookStopIntent
+        && entry.policy.disposition(execution) != MessageDisposition::Suppressed
+}
+
+async fn receive_page(
+    input: &ReceiveInput,
+    exhausted_after: Option<&MqWatermark>,
+) -> crate::error::AgentResult<(ReceiveOutput, bool)> {
     let execution = input.context.session.turn.execution_binding();
     let queue = input.context.session.queue.clone();
     let cancel = &input.context.session.turn.cancel_token;
@@ -63,24 +94,28 @@ pub(super) async fn run_receive_with_budget(
     let owner = queue.owner();
     let permit = owner.begin_receive(MqReceivePurpose::ModelLoop, execution.clone());
     // Stop 可中断只读选择，独立写入仍由 MQ 持有，不借旧执行摄取迟到的结果。
-    let selected = cancel
+    let (selected, more_controls) = cancel
         .run_until_cancelled(async {
             queue.await_pending_enqueues().await;
-            owner.select_for_receive(&permit).await
+            owner
+                .select_for_receive_with_lookahead(&permit, |entry, execution| {
+                    stops_execution(entry, execution)
+                        || super::tool_dispatch::mcp_guard::is_guard(entry)
+                })
+                .await
         })
         .await
         .ok_or(crate::error::AgentError::Interrupted)??;
     // 停止意图只在产生它的执行中生效；resume 后新执行看到的旧 Stop 按
     // Suppressed 处理（存储只删行、不写历史，也不停新 run）。
-    let stop_requested = selected.iter().any(|item| {
-        item.entry.source == MessageSource::HookStopIntent
-            && item.entry.policy.disposition(&execution) != MessageDisposition::Suppressed
-    });
+    let stop_requested = selected
+        .iter()
+        .any(|item| stops_execution(&item.entry, &execution));
     // 预算耗尽时只消费循环开始时已存在的可消费前缀；其余留在 MQ，
     // 不能先出队再补历史。Stop 生效时不因预算推迟。
     let (mut consumed, deferred) = if stop_requested {
         (selected, Vec::new())
-    } else if let Some(watermark) = exhausted_after.as_ref() {
+    } else if let Some(watermark) = exhausted_after {
         let cut = selected
             .iter()
             .position(|item| {
@@ -290,14 +325,21 @@ pub(super) async fn run_receive_with_budget(
         return Err(anyhow::anyhow!(warning).into());
     }
 
-    Ok(ReceiveOutput {
-        consumed_count,
-        wake_up_count,
-        budget_deferred_count,
-        input_message_ids: user_ids,
-        process_message_ids,
-        stop_requested,
-    })
+    if more_controls && consumed_count == 0 && budget_deferred_count == 0 {
+        return Err(anyhow::anyhow!("no progress toward pending Receive control message").into());
+    }
+
+    Ok((
+        ReceiveOutput {
+            consumed_count,
+            wake_up_count,
+            budget_deferred_count,
+            input_message_ids: user_ids,
+            process_message_ids,
+            stop_requested,
+        },
+        more_controls,
+    ))
 }
 
 fn payload_id(payload: &PersistedPayload) -> Option<crate::messages::MessageId> {
