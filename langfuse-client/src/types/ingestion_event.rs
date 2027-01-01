@@ -74,7 +74,7 @@ pub struct Usage {
 }
 
 /// UsageDetails — 灵活的 key-value map
-pub type UsageDetails = HashMap<String, i32>;
+pub type UsageDetails = HashMap<String, i64>;
 
 /// CostDetails — 成本详情 map
 pub type CostDetails = HashMap<String, f64>;

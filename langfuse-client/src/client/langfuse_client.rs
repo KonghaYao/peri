@@ -264,10 +264,21 @@ impl LangfuseClient {
                     Err(_elapsed) => return retryable(retry::budget_error(), watermark),
                 };
             match outcome {
-                Attempt::Delivered => {
-                    return match send::settle(owner, deadline).await {
+                Attempt::SuccessHeaders(response) => {
+                    // 200 可能已接收部分 span。正文或读泵收尾即使超时，也不能跨周期整批重发。
+                    let read =
+                        response::read_success(response, self.export_config.max_response_bytes);
+                    let result = match peri_time::timeout_at(deadline, read).await {
+                        Ok(Ok(())) => send::settle(owner, deadline).await,
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(retry::budget_error()),
+                    };
+                    return match result {
                         Ok(()) => SendOutcome::Delivered,
-                        Err(error) => retryable(error, watermark),
+                        Err(error) => SendOutcome::Terminal {
+                            error,
+                            attempts: watermark,
+                        },
                     };
                 }
                 Attempt::Terminal(error) => {
@@ -287,7 +298,12 @@ impl LangfuseClient {
                     let delay = retry::delay(&self.export_config, retries, retry_after);
                     let remaining = deadline.saturating_duration_since(peri_time::monotonic_now());
                     if delay >= remaining {
-                        return retryable(retry::budget_error(), watermark);
+                        // 发送周期结束后，持久重试队列仍须遵守服务端的最短等待时间。
+                        return SendOutcome::Retryable {
+                            error: retry::budget_error(),
+                            retry_after: retry_after.unwrap_or(Duration::ZERO),
+                            attempts: watermark,
+                        };
                     }
                     retries = retries.saturating_add(1);
                     warn!(
@@ -304,7 +320,7 @@ impl LangfuseClient {
     }
 
     /// 单次 execute：429/502/503/504 与可恢复传输错误可重试，其余按终态返回；
-    /// 200 委托完整响应解析，部分拒收、无效/过大/截断响应都不会整批重发。
+    /// 200 响应头与正文分开处理，保留超时时已经观察到的 HTTP 状态。
     pub(super) async fn send_once(&self, request: reqwest::Request, retries: usize) -> Attempt {
         let response = match self.http.execute(request).await {
             Ok(response) => response,
@@ -326,12 +342,7 @@ impl LangfuseClient {
         };
         let status = response.status();
         if status == reqwest::StatusCode::OK {
-            return match response::read_success(response, self.export_config.max_response_bytes)
-                .await
-            {
-                Ok(()) => Attempt::Delivered,
-                Err(error) => Attempt::Terminal(error),
-            };
+            return Attempt::SuccessHeaders(response);
         }
         let error = LangfuseError::IngestionApi(format!(
             "OTLP ingestion HTTP {} after {} retries",
@@ -395,7 +406,7 @@ pub(super) fn wall_ms() -> i64 {
 }
 
 pub(super) enum Attempt {
-    Delivered,
+    SuccessHeaders(reqwest::Response),
     Retry(LangfuseError, Option<Duration>),
     Terminal(LangfuseError),
 }

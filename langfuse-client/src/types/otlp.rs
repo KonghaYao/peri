@@ -120,4 +120,11 @@ pub struct OtelAttributeValue {
     pub double_value: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bool_value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_value: Option<OtelArrayValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtelArrayValue {
+    pub values: Vec<OtelAttributeValue>,
 }

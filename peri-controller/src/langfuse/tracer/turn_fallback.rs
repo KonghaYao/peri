@@ -147,6 +147,13 @@ impl LangfuseTracer {
                 }
                 if let Some(terminal) = terminal {
                     object.insert("model".to_string(), serde_json::json!(&terminal.model));
+                    if terminal
+                        .usage
+                        .as_ref()
+                        .is_some_and(|u| !usage::valid_cache_counts(u))
+                    {
+                        object.insert("inconsistent_cache_counts".into(), serde_json::json!(true));
+                    }
                     if let Some(request_id) = &terminal.request_id {
                         object.insert("request_id".to_string(), serde_json::json!(request_id));
                     }
