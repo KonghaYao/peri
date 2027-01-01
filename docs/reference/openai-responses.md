@@ -159,8 +159,8 @@ token 会失败。
 
 工具名限 1–64 个 ASCII 字符，使用字母、数字、下划线或连字符。Responses opaque state
 用于保留不可拆分的推理/调用顺序；本地预算对每段采用保守的 1024 token 估算，这不表示
-服务器计费或实际占用上限。包含 opaque state 的工具交换不会进行可能破坏闭包的 Micro
-省略，需要压缩时转用 Full 摘要。
+服务器计费或实际占用上限。包含 opaque state 的工具交换不会进行可能破坏闭包的省略，
+需要压缩时走 Async Compact 摘要。
 
 TUI 的 Login 面板可完成 Responses provider 创建、API key / ChatGPT plan 认证选择、四档
 默认 model 映射以及登录、状态与注销；档位绑定与 `contextWindow` 由 `/model` 面板配置。

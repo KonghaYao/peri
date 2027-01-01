@@ -1,6 +1,6 @@
 # Async Compact 的模型视图、驻留预算与归档
 
-> 现行设计。压缩由 RCRA 的 Compact 阶段按请求预算调度。历史版本的投影和归档仍可读取。手动压缩、Full、Micro 和实验开关已退出执行路径。
+> 现行设计。压缩由 RCRA 的 Compact 阶段按请求预算调度。历史版本的投影和归档仍可读取。手动压缩、Full、Micro 和实验开关已退出执行路径。旧事件与遥测枚举（如 `CompactStrategy::{Full, Micro, Smart}`、`CompactOutcome` 旧变体、`FullEscalationReason`）及旧投影字段仅保留用于历史解码与读取，不构成执行路径。
 
 ## 从预算到一次异步任务
 
