@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { auditObservationTree, clampTraceLimit, detectAnomalies, estimateCost, estimateGenerationsCost, fmtLatency, genTokens, parseFilterArgs, splitGenerationAgentSegments, summarizeErrors, summarizeLatency, summarizeTokens, summarizeTraceMetrics, totalInputTraffic } from "./lib.ts";
+import { auditObservationTree, buildObservationParams, buildTraceDiscoveryParams, buildTraceFilterConditions, clampTraceLimit, detectAnomalies, estimateCost, estimateGenerationsCost, fmtLatency, genTokens, parseFilterArgs, parseRetryAfter, sortObservationsChronologically, splitGenerationAgentSegments, summarizeErrors, summarizeLatency, summarizeTokens, summarizeTraceMetrics, totalInputTraffic, traceFromObservations, traceSummariesFromObservations } from "./lib.ts";
 
 describe("Langfuse report pure logic", () => {
   test("usageDetails 将 raw input、cache read、cache creation、output 各计一次且不为负", () => {
@@ -113,5 +113,125 @@ describe("Langfuse report pure logic", () => {
     expect(audit.duplicateIds).toEqual(["duplicate"]);
     expect(audit.missingParents).toEqual([{ id: "orphan", parentObservationId: "missing" }]);
     expect(audit.cycles).toEqual([["cycle-a", "cycle-b", "cycle-a"]]);
+  });
+
+  test("v2 observations 参数使用 cursor 分页、1000 页上限与字段组", () => {
+    const params = buildObservationParams({
+      traceId: "trace-1",
+      fields: "core,basic",
+      limit: 5000,
+      cursor: "cursor-2",
+      fromStartTime: "2027-01-01T00:00:00Z",
+      toStartTime: "2027-01-02T00:00:00Z",
+      isRootObservation: true,
+      filter: [{ type: "arrayOptions", column: "tags", operator: "any of", value: ["prod"] }],
+    });
+    expect(params.get("limit")).toBe("1000");
+    expect(params.get("fields")).toBe("core,basic");
+    expect(params.get("cursor")).toBe("cursor-2");
+    expect(params.get("traceId")).toBe("trace-1");
+    expect(params.get("fromStartTime")).toBe("2027-01-01T00:00:00Z");
+    expect(params.get("toStartTime")).toBe("2027-01-02T00:00:00Z");
+    expect(params.get("isRootObservation")).toBe("true");
+    expect(JSON.parse(params.get("filter")!)).toEqual([{ type: "arrayOptions", column: "tags", operator: "any of", value: ["prod"] }]);
+  });
+
+  test("trace 发现映射到 root observations 与 tags filter", () => {
+    expect(buildTraceFilterConditions({})).toEqual([]);
+    expect(buildTraceFilterConditions({ tags: ["prod", "canary"] })).toEqual([
+      { type: "arrayOptions", column: "tags", operator: "any of", value: ["prod", "canary"] },
+    ]);
+    const params = buildTraceDiscoveryParams({
+      fromTimestamp: "2027-01-01T00:00:00Z",
+      toTimestamp: "2027-01-02T00:00:00Z",
+      tags: ["prod"],
+      userId: "user-1",
+      sessionId: "session-1",
+      orderBy: "timestamp.desc",
+    });
+    expect(params.get("isRootObservation")).toBe("true");
+    expect(params.get("fields")).toBe("core,basic,trace_context");
+    expect(params.get("limit")).toBe("1000");
+    expect(params.get("sessionId")).toBe("session-1");
+    expect(params.get("userId")).toBe("user-1");
+    expect(params.get("fromStartTime")).toBe("2027-01-01T00:00:00Z");
+    expect(params.get("toStartTime")).toBe("2027-01-02T00:00:00Z");
+    expect(JSON.parse(params.get("filter")!)).toEqual([
+      { type: "arrayOptions", column: "tags", operator: "any of", value: ["prod"] },
+    ]);
+  });
+
+  test("v2 不支持的 --order 明确报错并给出替代命令", () => {
+    expect(() => buildTraceDiscoveryParams({ orderBy: "latency.desc" })).toThrow(/langfuse-cli api observations list/);
+    expect(buildTraceDiscoveryParams({ orderBy: "timestamp.asc" }).get("isRootObservation")).toBe("true");
+  });
+
+  test("从 observation 行重建 trace：最早 startTime、traceName 回退 root name、tags 合并", () => {
+    const observations = [
+      { traceId: "trace-1", type: "SPAN", name: "child", parentObservationId: "root", startTime: "2027-01-01T00:02:00Z", endTime: "2027-01-01T00:02:01Z", sessionId: "sess", tags: ["b"] },
+      { traceId: "trace-1", type: "SPAN", name: "root", parentObservationId: null, isRootObservation: true, startTime: "2027-01-01T00:01:00Z", endTime: "2027-01-01T00:01:00Z", sessionId: "sess", userId: "u", tags: ["a"] },
+    ];
+    expect(traceFromObservations(observations, "trace-1")).toEqual({
+      id: "trace-1", timestamp: "2027-01-01T00:01:00Z", name: "root", userId: "u", sessionId: "sess", tags: ["a", "b"],
+    });
+    expect(traceFromObservations([{ ...observations[0], traceName: "turn-1" }], "trace-1").name).toBe("turn-1");
+  });
+
+  test("trace 根行按 traceId 聚合，name 过滤按重建后的 trace name 精确匹配", () => {
+    const rows = [
+      { traceId: "trace-a", name: "root-a", parentObservationId: null, startTime: "2027-01-01T00:01:00Z" },
+      { traceId: "trace-b", name: "root-b", parentObservationId: null, startTime: "2027-01-01T00:02:00Z" },
+      { traceId: "trace-b", name: "dup", parentObservationId: null, startTime: "2027-01-01T00:02:30Z" },
+    ];
+    const all = traceSummariesFromObservations(rows);
+    expect(all.map((trace) => trace.id)).toEqual(["trace-a", "trace-b"]);
+    expect(all.find((trace) => trace.id === "trace-b")?.timestamp).toBe("2027-01-01T00:02:00Z");
+    expect(traceSummariesFromObservations(rows, "root-b").map((trace) => trace.id)).toEqual(["trace-b"]);
+    expect(traceSummariesFromObservations(rows, "missing")).toEqual([]);
+  });
+
+  test("429 retry-after 解析支持秒、HTTP 日期、缺省值与上限", () => {
+    const now = Date.parse("2027-01-01T00:00:00Z");
+    expect(parseRetryAfter("2", now)).toBe(2000);
+    expect(parseRetryAfter("999", now)).toBe(120000);
+    expect(parseRetryAfter("Fri, 01 Jan 2027 00:00:30 GMT", now)).toBe(30000);
+    expect(parseRetryAfter(null, now)).toBe(5000);
+    expect(parseRetryAfter("invalid", now)).toBe(5000);
+  });
+
+  test("v2 倒序 observation 恢复为时间正序，无时间戳行保持原顺序", () => {
+    const sorted = sortObservationsChronologically([
+      { id: "late", startTime: "2027-01-01T00:03:00Z" },
+      { id: "unknown" },
+      { id: "early", startTime: "2027-01-01T00:01:00Z" },
+      { id: "mid", startTime: "2027-01-01T00:02:00Z" },
+    ]);
+    expect(sorted.map((observation: any) => observation.id)).toEqual(["early", "mid", "late", "unknown"]);
+  });
+
+  test("近期活动或缺少 root 的缺失 parent 归为进行中提示，旧 trace 仍为硬失败", () => {
+    const now = Date.parse("2027-01-01T13:05:00Z");
+    const recent = [
+      { id: "root", parentObservationId: null, isRootObservation: true, startTime: "2027-01-01T12:56:50Z", endTime: "2027-01-01T12:56:50Z" },
+      { id: "open-child", parentObservationId: "open-parent", startTime: "2027-01-01T13:04:40Z", endTime: "2027-01-01T13:04:40Z" },
+    ];
+    const inProgress = auditObservationTree(recent, "trace-1", { now });
+    expect(inProgress.likelyInProgress).toBe(true);
+    expect(inProgress.pendingParents).toEqual([{ id: "open-child", parentObservationId: "open-parent" }]);
+    expect(inProgress.hardMissingParents).toEqual([]);
+
+    const completed = auditObservationTree([
+      { id: "root", parentObservationId: null, startTime: "2027-01-01T10:56:50Z", endTime: "2027-01-01T10:56:50Z" },
+      { id: "orphan", parentObservationId: "missing", startTime: "2027-01-01T10:57:00Z", endTime: "2027-01-01T10:57:01Z" },
+    ], "trace-1", { now });
+    expect(completed.likelyInProgress).toBe(false);
+    expect(completed.pendingParents).toEqual([]);
+    expect(completed.hardMissingParents).toEqual([{ id: "orphan", parentObservationId: "missing" }]);
+
+    const rootless = auditObservationTree([
+      { id: "child", parentObservationId: "missing-root", startTime: "2026-01-01T00:00:00Z", endTime: "2026-01-01T00:00:01Z" },
+    ], "trace-1", { now });
+    expect(rootless.likelyInProgress).toBe(true);
+    expect(rootless.pendingParents).toEqual([{ id: "child", parentObservationId: "missing-root" }]);
   });
 });

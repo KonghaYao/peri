@@ -5,7 +5,7 @@ import {
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
-  console.log("用法: bun trace-search.ts [--from ISO] [--to ISO] [--days N] [--tag tag] [--user id] [--session id] [--name text] [--model model] [--status error] [--error-kind provider|tool|cancelled|unknown] [--csv|--json|--summary]");
+  console.log("用法: bun trace-search.ts [--from ISO] [--to ISO] [--days N] [--tag tag] [--user id] [--session id] [--name text] [--model model] [--status error] [--error-kind provider|tool|cancelled|unknown] [--order timestamp.desc|timestamp.asc] [--csv|--json|--summary]");
   process.exit(0);
 }
 const filter = parseFilterArgs(args);

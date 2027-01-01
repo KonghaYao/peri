@@ -64,7 +64,7 @@ Before attributing missing or malformed data to application behavior:
 
 1. Confirm `LANGFUSE_HOST` or `LANGFUSE_BASE_URL` is set, credentials are present, and the selected host returns JSON rather than an HTML fallback. Never print credentials or authorization headers.
 2. Discover the installed CLI schema with `bunx langfuse-cli api --help` and resource/action `--help`; resource names vary by CLI version, so do not assume `observations-v2s` or another historical alias exists.
-3. For list endpoints, inspect pagination metadata and fetch every required page. The public API page limit is 100; a single page is not proof of completeness.
+3. For list endpoints, inspect pagination metadata and fetch every required page. Observations API v2 uses cursor pagination (`meta.cursor`; absent means end, and an empty `data` page may still carry a cursor); `limit` max 1000 (default 50), Scores API v3 max 100. A single page is not proof of completeness.
 4. Record the requested field projection. If input/output fields were not requested or returned by the selected endpoint, report them as **not inspected**, not null or missing.
 5. Stop business-level diagnosis on host/auth/schema failure. A 401, unsupported resource, HTML response, or truncated page set is a query precondition failure, not evidence about the trace producer.
 
@@ -73,6 +73,10 @@ Before attributing missing or malformed data to application behavior:
 - Use `--json` for machine-readable output
 - Use `--curl` to preview HTTP request without executing
 - Discover resources/actions with `--help`; do not hard-code version-specific v2 aliases
+- Use `api observations list` (`GET /api/public/v2/observations`) as the read path; `/api/public/traces` and `/api/public/observations` are retired (HTTP 410). Group observation rows by `traceId`, or filter `--is-root-observation=true` for trace-level views
+- Request the field groups you need: default `core,basic`; `basic` carries name/level/statusMessage, `usage` carries usageDetails/totalCost, `io` carries raw string input/output, `trace_context` carries traceName/tags
+- Use `--filter '<JSON array>'` for conditions with no fixed query parameter (e.g. tags: `[{"type":"arrayOptions","column":"tags","operator":"any of","value":["prod"]}]`; traceName: `[{"type":"string","column":"traceName","operator":"=","value":"<name>"}]`)
+- Use large pages (`--limit 1000` / `--all --max-items N`) and bounded time ranges (`--from-start-time`/`--to-start-time`); public API is rate limited (30 req/min) and returns `retry-after` on HTTP 429
 - Prefer the bundled scripts for traces and observations because they implement the current public endpoints and pagination
 
 ## 2. Data Retrieval Tools (脚本工具集)
@@ -87,8 +91,10 @@ Before attributing missing or malformed data to application behavior:
 | `--tag <tag>` | Filter by tag | `--tag production` |
 | `--user <id>` | Filter by user ID | `--user user_123` |
 | `--session <id>` | Filter by session ID | `--session sess_abc` |
-| `--name <str>` | Filter by trace name | `--name chat` |
+| `--name <str>` | Filter by trace name (traceName, falling back to root observation name) | `--name chat` |
 | `--limit <N>` | Max results | `--limit 50` |
+
+所有 Langfuse 查询脚本通过 `GET /api/public/v2/observations` 读取：trace 列表/搜索用 logical root observation（`--is-root-observation=true`）按 `traceId` 聚合重建 trace；单 trace 脚本按 `traceId` 读取全部 observation。没有 root observation 的 trace 不会出现在列表脚本中，但可用 traceId 直接跑单 trace 脚本或 `bunx langfuse-cli api observations list --trace-id <id> --all --fields core,basic,usage,io --json`。脚本使用 1000/页并自动按 `retry-after` 重试 HTTP 429。
 
 ### 2a. trace-search — 灵活搜索/过滤/导出
 
@@ -102,7 +108,8 @@ bun .claude/skills/langfuse/scripts/trace-search.ts --model claude-sonnet --stat
 bun .claude/skills/langfuse/scripts/trace-search.ts --from 2026-07-01T00:00:00Z --summary   # 只看汇总统计
 bun .claude/skills/langfuse/scripts/trace-search.ts --days 30 --json > report.json           # 导出 JSON
 bun .claude/skills/langfuse/scripts/trace-search.ts --user user_123 --limit 100              # 按用户过滤
-bun .claude/skills/langfuse/scripts/trace-search.ts --order latency.desc --limit 10          # 按延迟排序，找最慢的
+bun .claude/skills/langfuse/scripts/trace-search.ts --order timestamp.asc --limit 10         # 按起始时间正序（--order 仅支持 timestamp.desc/asc）
+# Observations API v2 只按 startTime 倒序返回；指标排序请加 --json 导出后本地排序，或使用 analyze.ts --report
 ```
 
 Output modes: table (default), `--csv`, `--json`, `--summary` (aggregate only), `--full` (detailed fields).
@@ -182,7 +189,7 @@ bun .claude/skills/langfuse/scripts/traces-list.ts [N] [过滤选项]
 bun .claude/skills/langfuse/scripts/trace-tree.ts <traceId>
 ```
 
-This command fetches all observation pages, prints a metadata-only tree, and exits non-zero when it finds duplicate IDs, missing parent observations, or cycles. A parent equal to the trace ID is a valid root attachment. Use it whenever the diagnosis concerns subagent ownership, generation/tool/batch nesting, or orphan observations; do not infer parent integrity from a flat list.
+This command fetches all observation pages via Observations API v2, prints a metadata-only tree, and exits non-zero when it finds duplicate IDs, missing parent observations on a completed trace, or cycles. A parent equal to the trace ID is a valid root attachment. For a trace that is still in progress (recent activity or no root row yet), a child may reference a parent span that has not been emitted yet: these are reported as `PENDING_PARENT` hints (parent 尚未上报，trace 可能仍在进行) instead of failing; completed traces must have no missing parents. Use it whenever the diagnosis concerns subagent ownership, generation/tool/batch nesting, or orphan observations; do not infer parent integrity from a flat list.
 
 ### Production Verification Gate
 
@@ -218,7 +225,7 @@ A unit/mock pass proves only local construction. After changing instrumentation 
 
 | 需求 | 命令 |
 |------|------|
-| 找最贵的 trace | `bun .claude/skills/langfuse/scripts/trace-search.ts --order totalTokens --days 7 --limit 10` |
+| 找最贵的 trace | `bun .claude/skills/langfuse/scripts/daily-report.ts --days 7 --detail`（看 Top Traces）或 `bun .claude/skills/langfuse/scripts/analyze.ts 20 --days 7 --report`（Most Expensive Trace） |
 | 全量成本报告 | `bun .claude/skills/langfuse/scripts/analyze.ts 50 --days 7 --report` |
 | 单模型成本 | `bun .claude/skills/langfuse/scripts/daily-report.ts --days 7 --model claude-sonnet` |
 | 缓存效率低的 trace | `bun .claude/skills/langfuse/scripts/analyze.ts --days 7 --report`（看 Summary & Flags 的缓存异常） |
@@ -368,25 +375,33 @@ Returns matching documents with URLs, titles, and excerpts. Also indexes GitHub 
 **1. 找到差异 trace 的 generation observation ID**
 
 ```bash
-# 列出 session 的所有 trace
-bunx langfuse-cli api traces list --session-id <session_id> --json | jq '.body.data[].id'
+# 列出 session 的所有 trace（Observations API v2 用 logical root observation 代表 trace）
+bunx langfuse-cli api observations list --session-id <session_id> --is-root-observation=true \
+  --fields core,basic,trace_context --limit 1000 --json | jq -r '.body.data[].traceId'
 
-# 列出 trace 下所有 GENERATION observation
+# 列出 trace 下所有 GENERATION observation（v2 默认不返回 usageDetails，需显式请求 usage）
 curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" \
-  "$LANGFUSE_HOST/api/public/observations?traceId=<trace_id>&limit=100" \
-  | jq '[.data[] | select(.type == "GENERATION") | {id, inputTokens: .usageDetails.input}]'
+  "$LANGFUSE_HOST/api/public/v2/observations?traceId=<trace_id>&type=GENERATION&fields=core,basic,usage&limit=1000" \
+  | jq '[.data[] | {id, inputTokens: .usageDetails.input}]'
 ```
 
 **2. 下载完整 input 并保存**
 
 ```bash
-curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" \
-  "$LANGFUSE_HOST/api/public/observations/<obs_id>" \
-  | jq '.input' > /tmp/input_a.json
+# v2 没有 observations/{id} 路由；用 filter 按 id 查询，input/output 为原始字符串
+curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" -G \
+  "$LANGFUSE_HOST/api/public/v2/observations" \
+  --data-urlencode 'filter=[{"type":"string","column":"id","operator":"=","value":"<obs_a_id>"}]' \
+  --data-urlencode 'fields=core,io' \
+  --data-urlencode 'limit=1' \
+  | jq -r '.data[0].input' > /tmp/input_a.json
 
-curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" \
-  "$LANGFUSE_HOST/api/public/observations/<obs_id>" \
-  | jq '.input' > /tmp/input_b.json
+curl -s -u "$LANGFUSE_PUBLIC_KEY:$LANGFUSE_SECRET_KEY" -G \
+  "$LANGFUSE_HOST/api/public/v2/observations" \
+  --data-urlencode 'filter=[{"type":"string","column":"id","operator":"=","value":"<obs_b_id>"}]' \
+  --data-urlencode 'fields=core,io' \
+  --data-urlencode 'limit=1' \
+  | jq -r '.data[0].input' > /tmp/input_b.json
 ```
 
 **3. Diff**
@@ -407,6 +422,8 @@ diff /tmp/input_a.json /tmp/input_b.json
 ### 注意
 
 - `.input` 是完整请求体（包含 `messages`、`tools`、`model` 等字段），diff 能精确定位任何差异
+- Observations API v2 的 `input`/`output` 是原始字符串（非已解析 JSON），`jq -r` 输出 JSON 文本；单条查询建议同时带 `fromStartTime`/`toStartTime` 限定范围
+- 旧 `/api/public/traces` 与 `/api/public/observations` 读取路由已下线（HTTP 410）；trace 级数据用 v2 observations 按 `traceId` 聚合
 - 如果只需要比 system prompt：`jq '.input.messages[0].content' -r`
 - 如果只需要比 tools：`jq '.input.tools'`
 - Generation observation 的 `usageDetails` 包含 `cache_read_input_tokens` 和 `cache_creation_input_tokens`，是缓存诊断的关键数据
