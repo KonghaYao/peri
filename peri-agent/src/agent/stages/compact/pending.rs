@@ -8,11 +8,8 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::agent::compact_v2::{
-    generation,
-    selection::{RejectedRanges, Retention, Segment},
-    CompactConfig,
-};
+use crate::agent::compact_v2::handoff::HandoffSnapshot;
+use crate::agent::compact_v2::{generation, CompactConfig};
 use crate::agent::events::CompactStrategy;
 use crate::agent::events_v2::ObserveEvent;
 use crate::agent::model_call::ScopedModel;
@@ -30,14 +27,13 @@ pub struct PendingCompact {
 struct State {
     job: Option<Job>,
     epoch: u64,
-    rejected: Arc<RejectedRanges>,
 }
 
 pub(super) struct Job {
     epoch: u64,
     session: Option<ThreadId>,
     config: CompactConfig,
-    pub(super) selection: Segment,
+    pub(super) snapshot: HandoffSnapshot,
     ready: watch::Receiver<()>,
     task: JoinHandle<AgentResult<String>>,
     publishing: Option<Arc<AtomicBool>>,
@@ -75,15 +71,6 @@ impl Job {
     }
 }
 
-pub(super) fn retention(ctx: &StageContext) -> Retention {
-    ctx.runtime
-        .tools
-        .read()
-        .values()
-        .map(|tool| (tool.name().to_lowercase(), tool.context_retention()))
-        .collect()
-}
-
 impl PendingCompact {
     /// A completed result only needs its session-scoped delivery handle.
     pub fn is_running(&self) -> bool {
@@ -103,9 +90,7 @@ impl PendingCompact {
     pub fn cancel(&self) -> bool {
         let mut state = self.state.lock();
         state.epoch = state.epoch.wrapping_add(1);
-        let discarded = state.job.take().is_some();
-        state.rejected = Arc::default();
-        discarded
+        state.job.take().is_some()
     }
 
     pub(super) fn validate(&self, job: &Job) -> AgentResult<()> {
@@ -115,13 +100,6 @@ impl PendingCompact {
             ));
         }
         Ok(())
-    }
-
-    pub(super) fn reject(&self, job: &Job) {
-        let mut state = self.state.lock();
-        if state.epoch == job.epoch {
-            Arc::make_mut(&mut state.rejected).insert(&job.selection);
-        }
     }
 
     pub(super) fn take_ready(&self) -> Option<Job> {
@@ -143,17 +121,11 @@ impl PendingCompact {
         self.state.lock().job.as_ref().map(|job| job.ready.clone())
     }
 
-    pub(super) fn start(
-        &self,
-        ctx: &StageContext,
-        config: &CompactConfig,
-        required_saving: u64,
-        min_window_gain: u64,
-    ) -> AgentResult<bool> {
+    pub(super) fn start(&self, ctx: &StageContext, config: &CompactConfig) -> AgentResult<bool> {
         let Some(worker) = ctx.compact.compact_llm.clone() else {
             return Ok(false);
         };
-        let (epoch, rejected) = {
+        let epoch = {
             let state = self.state.lock();
             if state.job.is_some() {
                 return Ok(true);
@@ -161,28 +133,24 @@ impl PendingCompact {
             if self.publishing.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            (state.epoch, Arc::clone(&state.rejected))
+            state.epoch
         };
-        let tools = retention(ctx);
-        let limit = generation::input_limit(worker.as_ref(), config);
-        let (session, selection, segment) = {
+        let context_window = ctx
+            .compact
+            .context_budget
+            .as_ref()
+            .map(|budget| budget.context_window);
+        let (session, snapshot, messages) = {
             let transcript = ctx.session.transcript.read();
-            let Some((selection, segment)) = Segment::capture_excluding(
-                &transcript,
-                config,
-                &tools,
-                limit,
-                required_saving,
-                &rejected,
-                min_window_gain,
-            )?
+            let Some((snapshot, messages)) =
+                HandoffSnapshot::capture(&transcript, config, context_window)?
             else {
                 return Ok(false);
             };
             (
                 transcript.idempotent_reminder_port().map(|port| port.1),
-                selection,
-                segment,
+                snapshot,
+                messages,
             )
         };
         let mut state = self.state.lock();
@@ -192,7 +160,6 @@ impl PendingCompact {
         if self.publishing.load(Ordering::Acquire)
             || epoch != state.epoch
             || ctx.session.turn.is_cancelled()
-            || !Arc::ptr_eq(&state.rejected, &rejected)
         {
             return Ok(false);
         }
@@ -208,7 +175,7 @@ impl PendingCompact {
             let model = ScopedModel::new(worker.as_ref(), attribution);
             tokio::time::timeout(
                 Duration::from_secs(180),
-                generation::generate(segment, &model, &settings),
+                generation::generate(messages, &model, &settings),
             )
             .await
             .map_err(|_| AgentError::LlmError("background compact timed out".into()))?
@@ -227,7 +194,7 @@ impl PendingCompact {
         state.job = Some(Job {
             session,
             epoch,
-            selection,
+            snapshot,
             config: config.clone(),
             ready,
             task,

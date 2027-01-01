@@ -2,9 +2,11 @@
 
 pub mod config;
 pub(crate) mod generation;
+pub(crate) mod handoff;
 pub mod hard_memory;
 pub mod projection;
 pub mod recovery_refresh;
+#[cfg(test)]
 pub(crate) mod selection;
 mod summary;
 

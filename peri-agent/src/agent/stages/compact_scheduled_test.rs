@@ -54,7 +54,7 @@ async fn scheduled_event_emitted_once_per_new_background_job() {
         .compact_config
         .as_mut()
         .unwrap()
-        .auto_compact_threshold = 0.1;
+        .async_compact_threshold = 0.1;
     let _ = exchange(&ctx);
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
@@ -96,7 +96,7 @@ async fn failed_background_summary_publishes_compact_ended() {
         .compact_config
         .as_mut()
         .unwrap()
-        .auto_compact_threshold = 0.;
+        .async_compact_threshold = 0.;
     let _ = exchange(&ctx);
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());

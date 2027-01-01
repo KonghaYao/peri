@@ -1,4 +1,4 @@
-Summarize only this completed history segment. Earlier constraints and later messages will remain in their original positions. Keep the scope of every conclusion limited to evidence present in this segment.
+Summarize the supplied conversation history into a handoff summary. It will replace the compressed prefix; the retained tail stays unchanged. Keep the scope of every conclusion limited to evidence present in this history.
 
 Target at most {summary_target_tokens} output tokens for the entire response. This is a ceiling, not a length goal: use less when possible. Output only <summary>...</summary>, with no analysis or preamble. Finish every essential section within the budget.
 

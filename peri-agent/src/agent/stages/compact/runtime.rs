@@ -47,7 +47,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                                 if !matches!(error, AgentError::CompactPending) {
                                     tracing::warn!(
                                         %error,
-                                        "chained compaction could not continue after settlement"
+                                        "compaction could not continue after settlement"
                                     );
                                 }
                             }
@@ -69,8 +69,9 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
             }
             return outcome;
         }
-        // More than one safe interval can be needed. Stay outside the Loop
-        // until the same request fits or reduction stops making progress.
+        // A request that still cannot fit may need more than one safe
+        // interval. Stay outside the Loop until it fits or reduction stops
+        // making progress.
         loop {
             context.model_view.release();
             let Some(mut ready) = context.compact.pending_compact.completion() else {
@@ -89,10 +90,27 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
             let Some(job) = context.compact.pending_compact.take_ready() else {
                 return LoopResult::Interrupted;
             };
-            match publish(&context, job)
-                .await
-                .and_then(|previous| check_after_publish(&context, previous))
-            {
+            let result = match publish(&context, job).await {
+                Ok(previous) => check_after_publish(&context, previous),
+                Err(error)
+                    if context
+                        .session
+                        .transcript
+                        .read()
+                        .compaction_commit_state()
+                        .is_uncertain() =>
+                {
+                    Err(error)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "discarded completed summary; the original history was retained"
+                    );
+                    check_after_publish(&context, 0)
+                }
+            };
+            match result {
                 Ok(()) => break,
                 Err(AgentError::CompactPending) => continue,
                 Err(AgentError::Interrupted) => return LoopResult::Interrupted,

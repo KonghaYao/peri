@@ -36,7 +36,7 @@
 | F-PROMPT-006 | L3 | Persona 与语言；基础文本来源独立可追踪 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-007 | L3 | 环境上下文；日期平台与 Git 信息按冻结契约注入 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-008 | L3 | TUI 会话指令；仅交互式 TUI 经 session/new 注入，CLI 不注入 | [契约](../design/07-system-prompt.md) |
-| F-COMPACT-001 | L2 | 按预算选择安全区间并启动异步摘要 | [契约](../design/18-context-compaction.md) |
+| F-COMPACT-001 | L2 | 按预算触发整段前缀替换为 compact 信息并保留协议安全尾部 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-002 | L2 | 异步摘要原位发布，保留原始历史及受保护的输入 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-003 | L2 | 原文回查；压缩后可按引用读取原始内容 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-004 | L2 | 压缩失败；不提交半成品历史 | [契约](../design/18-context-compaction.md) |

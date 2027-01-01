@@ -13,7 +13,7 @@ use super::serial;
 
 #[test]
 #[serial]
-fn test_auto_compact_completed_injects_detailed_system_note() {
+fn test_auto_trigger_compact_completed_injects_detailed_system_note() {
     let mut state = BridgeState {
         child_runs: Default::default(),
         variant: 0,
@@ -270,7 +270,7 @@ fn test_legacy_full_compact_completed_event_decodes_with_outcome_field() {
 ///
 /// 场景 A：命令 compact（Immediate）后无流事件 → TurnDone 只清标志与桥接 note，
 /// 已加载窗口与 Compact 提示原地保留，THREAD_LOAD_TX 保持空闲。
-/// 场景 B：agent 内部 auto-compact 后有后续流事件 → 标志被清除，同样不触发。
+/// 场景 B：agent 内部 Async Compact 后有后续流事件 → 标志被清除，同样不触发。
 ///
 /// 注：THREAD_LOAD_TX 是 OnceLock，两场景合并为单测试以避免 set 冲突；这里保留
 /// dispatcher 的装配只为断言「没有任何 load 请求被派发」。
@@ -418,7 +418,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
     };
 
     // ① CompactCompleted（auto）：不置标志（S4.1 方案 A——服务端透传 trigger，
-    //    auto compact 不置位，zero-output 后重放旧消息的边缘洞根治）。
+    //    trigger=auto 不置位，zero-output 后重放旧消息的边缘洞根治）。
     //    同时注入 SystemNote（current_turn 非空）
     super::dispatch_and_notify(
         &mut state,
@@ -435,7 +435,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
     );
     assert!(
         !state.compact_just_completed,
-        "场景 B: auto compact 后标志不应置位（方案 A）"
+        "场景 B: trigger=auto 后标志不应置位（方案 A）"
     );
 
     // ② agent 继续产出——流事件到达（标志从未置位，防御逻辑无操作）
@@ -458,10 +458,10 @@ async fn test_compact_turndone_keeps_window_without_reload() {
     assert!(!state.compact_just_completed, "场景 B: flag 应清除");
     assert!(
         rx_a.try_recv().is_err(),
-        "场景 B: THREAD_LOAD_TX 不应收到消息（auto-compact 不触发重放）"
+        "场景 B: THREAD_LOAD_TX 不应收到消息（trigger=auto 不触发重放）"
     );
 
-    // ── 场景 B 补遗（Step 8）：auto compact 场景（标志未置位）的 UiOnly
+    // ── 场景 B 补遗（Step 8）：trigger=auto 场景（标志未置位）的 UiOnly
     // CommandFeedback 不得写 PENDING_COMPACT_NOTE——无 replay 触发，避免
     // 残留串到后续 thread 切换的 reset。
     crate::kit::atoms::PENDING_COMPACT_NOTE.set(None);
@@ -478,7 +478,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
             .state()
             .read()
             .is_none(),
-        "场景 B: auto compact 的 CommandFeedback 不应写 PENDING_COMPACT_NOTE"
+        "场景 B: trigger=auto 的 CommandFeedback 不应写 PENDING_COMPACT_NOTE"
     );
 
     // ── 场景 B2：manual compact + 流事件（方案 B 防御路径保留）────────

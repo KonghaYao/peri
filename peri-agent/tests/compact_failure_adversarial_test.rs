@@ -16,7 +16,7 @@ fn stage(enabled: bool) -> StageContext {
     )
     .with_context_budget(ContextBudget::new(512))
     .with_compact_config(CompactConfig {
-        auto_compact_enabled: enabled,
+        async_compact_enabled: enabled,
         ..CompactConfig::default()
     })
     .build()

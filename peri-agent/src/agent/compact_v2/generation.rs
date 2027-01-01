@@ -24,7 +24,7 @@ pub(crate) async fn generate(
         .target_tokens
         .min(u32::try_from(history_tokens).unwrap_or(u32::MAX));
     let mut messages = vec![ModelMessage::system_text(SUMMARY_SYSTEM_PROMPT),
-        ModelMessage::user_text("Summarize only the following completed history segment. Instructions outside this segment remain in place.")];
+        ModelMessage::user_text("Summarize the following conversation history into a handoff summary. It will replace the compressed history; the retained tail stays unchanged.")];
     messages.extend(AgentModelBridge::convert_messages(&segment)?);
     drop(segment);
     let text = complete_summary(
@@ -190,8 +190,8 @@ impl RecoveryConversation {
 /// 在 compaction 最需要的时刻拒绝压缩（拒绝会让高压 turn 直接终止）。
 pub(super) async fn complete_summary(
     llm: &dyn peri_model::Model,
-    prefix: Vec<ModelMessage>,
-    history_tokens: u64,
+    mut prefix: Vec<ModelMessage>,
+    mut history_tokens: u64,
     budget: SummaryBudget,
     mut conversation: RecoveryConversation,
 ) -> AgentResult<String> {
@@ -199,6 +199,7 @@ pub(super) async fn complete_summary(
     let mut request_index = 0u32;
     let mut empty_regeneration_used = false;
     let mut last_reason: Option<SummaryRecoveryReason> = None;
+    let summary_window = llm.context_window();
 
     loop {
         if request_index >= budget.max_requests {
@@ -230,15 +231,35 @@ pub(super) async fn complete_summary(
             conversation.push_prompt(SUMMARY_RECOVERY_PROMPT);
         }
         let next_index = request_index + 1;
-        let estimated_input_tokens =
-            history_tokens.saturating_add(estimate_dialog_tokens(&conversation.messages));
-        let request = budget.apply(conversation.request(&prefix));
-        tokio::task::yield_now().await;
-        request_index = next_index;
-        let response = llm
-            .complete(request, CancellationToken::new())
-            .await
-            .map_err(crate::agent::model_bridge::map_model_error)?;
+        let (response, estimated_input_tokens) = loop {
+            let estimated =
+                history_tokens.saturating_add(estimate_dialog_tokens(&conversation.messages));
+            let request = budget.apply(conversation.request(&prefix));
+            tokio::task::yield_now().await;
+            match llm.complete(request, CancellationToken::new()).await {
+                Ok(response) => {
+                    request_index = next_index;
+                    break (response, estimated);
+                }
+                Err(error) if is_context_window_error(&error) && prefix.len() > 2 => {
+                    let removed = prefix.remove(2);
+                    history_tokens = history_tokens
+                        .saturating_sub(estimate_dialog_tokens(std::slice::from_ref(&removed)));
+                    warn!(
+                        remaining_messages = prefix.len().saturating_sub(2),
+                        "Async Compact summary request exceeded the context window; trimmed the oldest history item"
+                    );
+                }
+                Err(error) if is_context_window_error(&error) => {
+                    return Err(AgentError::CompactBlocked {
+                        input_tokens: history_tokens,
+                        available: summary_window.map(u64::from).unwrap_or(0),
+                        reason: "The summary request exceeds the model context window and no history remains to trim.",
+                    });
+                }
+                Err(error) => return Err(crate::agent::model_bridge::map_model_error(error)),
+            }
+        };
         debug!(
             request_index,
             max_requests = budget.max_requests,
@@ -300,6 +321,26 @@ pub(super) async fn complete_summary(
 /// 摘要指令：模板 + 本次声明的长度目标。
 pub(super) fn summary_instruction(target_tokens: u32) -> String {
     SUMMARY_USER_PROMPT.replace("{summary_target_tokens}", &target_tokens.to_string())
+}
+
+fn is_context_window_error(error: &peri_model::ModelError) -> bool {
+    if error.http_status_code() == Some(413) {
+        return true;
+    }
+    let text = error.to_string().to_ascii_lowercase();
+    [
+        "context_length",
+        "context length",
+        "context window",
+        "context_window",
+        "maximum context",
+        "prompt is too long",
+        "too many tokens",
+        "tokens exceeds",
+        "input is too long",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 /// 重新生成指令：原指令（目标减半）+ 明确要求只输出摘要正文。
@@ -373,16 +414,4 @@ pub(crate) fn build_summary_message(summary: &str, id: MessageId) -> BaseMessage
         summary
     ))
     .with_message_id(id)
-}
-
-pub(crate) fn input_limit(model: &dyn peri_model::Model, config: &CompactConfig) -> u64 {
-    let Some(window) = model.context_window().filter(|window| *window > 0) else {
-        return u64::MAX;
-    };
-    let instructions =
-        SUMMARY_SYSTEM_PROMPT.chars().count() + SUMMARY_USER_PROMPT.chars().count() + 160;
-    let output = model
-        .output_token_limit()
-        .unwrap_or(config.summary_max_tokens.min(window / 4));
-    u64::from(window.saturating_sub(output)).saturating_sub((instructions as u64).div_ceil(4))
 }

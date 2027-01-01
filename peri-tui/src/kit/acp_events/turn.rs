@@ -64,7 +64,7 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
     // 重放的路径已消失，残留的 atom 只会在后续同会话 load 时冒出一条过期提示。
     //
     // 标志本身保留：handle_command_feedback 依它去重紧随 compact 的 UiOnly
-    // 反馈（Timeline 上只出现一条完成提示）；agent 内部 auto-compact 后由
+    // 反馈（Timeline 上只出现一条完成提示）；agent 内部 Async Compact 后由
     // dispatch_for_bridge 入口的流事件判定清标志（见 acp_events/mod.rs）。
     if state.compact_just_completed {
         state.compact_just_completed = false;

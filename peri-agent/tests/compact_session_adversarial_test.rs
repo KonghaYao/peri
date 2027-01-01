@@ -29,24 +29,26 @@ async fn publication_keeps_a_concurrent_append_after_the_original_tail() {
     assert!(step(&ctx).await.unwrap());
     let t = history.read();
     let visible = t.visible_messages();
-    assert_eq!(visible.len(), 4);
-    let summary = visible[1].id();
+    assert_eq!(visible.len(), 3, "{visible:?}");
+    let summary = visible[0].id();
     assert_eq!(
         visible.iter().map(|m| m.id()).collect::<Vec<_>>(),
-        [first, summary, stop, late]
+        [summary, stop, late]
     );
-    assert!(visible[1].content().contains("RESULT:"));
+    assert!(visible[0].content().contains("RESULT:"));
+    assert!(t.is_excluded(first));
     assert_eq!(t.flags(source).superseded_by(), Some(summary));
+    assert_eq!(t.flags(first).superseded_by(), Some(summary));
     let range = t
         .projection_ref(summary)
         .unwrap()
         .compact_range
         .as_ref()
         .unwrap();
-    assert_eq!(range.after, Some(first));
-    assert_eq!(range.source, Some((source, source)));
+    assert_eq!(range.after, None);
+    assert_eq!(range.source, Some((first, source)));
     let protected = t.compact_protected_ids();
-    for id in [first, stop, late] {
+    for id in [stop, late] {
         assert!(protected.contains(&id));
     }
 }

@@ -56,6 +56,9 @@ pub struct TokenTracker {
     pending_input_estimate: Option<u64>,
     #[serde(skip)]
     view_growth_generation: u64,
+    /// 上次驻留预算触发时的活跃 own 字节水位；用于避免在只读增长下空转触发。
+    #[serde(skip)]
+    resident_high_water_bytes: Option<u64>,
 }
 
 impl TokenTracker {
@@ -144,12 +147,7 @@ impl TokenTracker {
     }
 
     pub(crate) fn refresh_preflight(&mut self, estimate: u64) -> bool {
-        let carried = if self.last_usage.is_some() {
-            self.prompt_suffix_tokens
-        } else {
-            0
-        };
-        self.refresh_input_estimate(estimate.saturating_add(carried))
+        self.refresh_input_estimate(estimate.saturating_add(self.prompt_suffix_tokens))
     }
 
     pub(crate) fn bind_prompt_suffix(&mut self, tokens: u64) {
@@ -209,17 +207,51 @@ impl TokenTracker {
         self.consumed_pressure_sample == Some(key)
     }
 
-    /// 重置 usage 计数，但保留单调 generation 与已消费样本身份。
+    /// 驻留预算门控：只应由调用方传入可回收的活跃 own 字节。
+    /// 超限触发并记录水位；之后必须超过上次触发水位才会再次触发（滞后），
+    /// 落到预算以内则清空水位。
+    pub(crate) fn should_trigger_resident_budget(
+        &mut self,
+        active_own_bytes: u64,
+        limit: u64,
+    ) -> bool {
+        if limit == 0 {
+            return false;
+        }
+        if active_own_bytes <= limit {
+            self.resident_high_water_bytes = None;
+            return false;
+        }
+        match self.resident_high_water_bytes {
+            Some(previous) if active_own_bytes <= previous => false,
+            _ => {
+                self.resident_high_water_bytes = Some(active_own_bytes);
+                true
+            }
+        }
+    }
+
+    /// 重置 usage 计数，但保留单调 generation、已消费样本身份、视图基线与提示词后缀口径。
+    ///
+    /// 保留 `current_input_estimate` 与 `prompt_suffix_tokens` 使压缩发布后的
+    /// 同值/缩小刷新不会被当成正增长而重新激活已消费的压力样本，并让
+    /// `previous` 与压缩后 `tokens` 使用同一估算口径。
     pub fn reset(&mut self) {
         let usage_generation = self.usage_generation;
         let tool_growth_generation = self.tool_growth_generation;
         let consumed_pressure_sample = self.consumed_pressure_sample;
         let view_growth_generation = self.view_growth_generation;
+        let current_input_estimate = self.current_input_estimate;
+        let prompt_suffix_tokens = self.prompt_suffix_tokens;
+        let resident_high_water_bytes = self.resident_high_water_bytes;
         *self = Self {
             usage_generation,
             tool_growth_generation,
             consumed_pressure_sample,
             view_growth_generation,
+            current_input_estimate,
+            prompt_suffix_tokens,
+            resident_high_water_bytes,
             ..Self::default()
         };
     }
@@ -374,8 +406,8 @@ impl RequestRecord {
 pub struct ContextBudget {
     /// 模型的上下文窗口大小（token 数）
     pub context_window: u32,
-    /// auto-compact 触发阈值（百分比，0.0-1.0）
-    pub auto_compact_threshold: f64,
+    /// Async Compact 触发阈值（窗口比例，0.0-1.0）
+    pub async_compact_threshold: f64,
     /// 警告阈值（百分比，0.0-1.0）
     pub warning_threshold: f64,
     /// 为模型输出预留的 token 数（默认 8192）
@@ -384,23 +416,23 @@ pub struct ContextBudget {
 
 impl ContextBudget {
     pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
-    pub const DEFAULT_AUTO_COMPACT_THRESHOLD: f64 = 0.85;
+    pub const DEFAULT_ASYNC_COMPACT_THRESHOLD: f64 = 0.90;
     pub const DEFAULT_WARNING_THRESHOLD: f64 = 0.70;
 
     #[must_use]
     pub fn new(context_window: u32) -> Self {
         Self {
             context_window,
-            auto_compact_threshold: Self::DEFAULT_AUTO_COMPACT_THRESHOLD,
+            async_compact_threshold: Self::DEFAULT_ASYNC_COMPACT_THRESHOLD,
             warning_threshold: Self::DEFAULT_WARNING_THRESHOLD,
             output_reserve: context_window / 25, // ~4% 预留
         }
     }
 
     #[must_use]
-    pub fn should_auto_compact(&self, tracker: &TokenTracker) -> bool {
+    pub fn should_async_compact(&self, tracker: &TokenTracker) -> bool {
         match tracker.context_usage_percent(self.context_window) {
-            Some(pct) => pct / 100.0 >= self.auto_compact_threshold,
+            Some(pct) => pct / 100.0 >= self.async_compact_threshold,
             None => false,
         }
     }
@@ -414,8 +446,8 @@ impl ContextBudget {
     }
 
     #[must_use]
-    pub fn with_auto_compact_threshold(mut self, threshold: f64) -> Self {
-        self.auto_compact_threshold = threshold;
+    pub fn with_async_compact_threshold(mut self, threshold: f64) -> Self {
+        self.async_compact_threshold = threshold;
         self
     }
 

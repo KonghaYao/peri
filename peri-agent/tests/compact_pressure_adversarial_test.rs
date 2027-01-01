@@ -34,7 +34,7 @@ async fn hard_limit_reuses_the_in_flight_worker_then_admits_the_smaller_view() {
 }
 
 #[tokio::test]
-async fn protected_overflow_cannot_be_rescued_by_erasing_the_only_safe_segment() {
+async fn protected_looking_overflow_is_replaced_by_compact_info() {
     let scenario = Scenario::default();
     let ctx = scenario.attempt(2_000);
     let history = scenario.session.transcript();
@@ -43,16 +43,17 @@ async fn protected_overflow_cannot_be_rescued_by_erasing_the_only_safe_segment()
         BaseMessage::human("must preserve this constraint ".repeat(1_000)),
     ];
     history.write().append_batch(original.clone());
-    for _ in 0..2 {
-        let error = step(&ctx).await.unwrap_err();
-        assert!(
-            matches!(error, AgentError::CompactBlocked { input_tokens, available, .. }
-            if input_tokens > available && available > 0)
-        );
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    scenario.wait_for_worker().await;
+    scenario.finish().await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(scenario.calls(), 1);
+    let t = history.read();
+    let visible = t.visible_model_messages().unwrap();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert!(visible[0].content().contains("RESULT:"));
+    for message in &original {
+        assert!(t.is_excluded(message.id()));
+        assert_eq!(t.flags(message.id()).superseded_by(), Some(visible[0].id()));
     }
-    assert_eq!(scenario.calls(), 0);
-    assert_eq!(
-        serde_json::json!(history.read().visible_model_messages().unwrap()),
-        serde_json::json!(original)
-    );
 }

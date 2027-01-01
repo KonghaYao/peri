@@ -7,6 +7,7 @@
 ///
 /// [TRAP] env 优先级 DISABLE_COMPACT / DISABLE_AUTO_COMPACT / COMPACT_THRESHOLD 每轮
 /// 重新读取（非 frozen），apply_env_overrides() 必须在 unwrap_or_default() 之后调用。
+/// 环境变量名沿用既有命名以兼容外部脚本。
 pub fn load_compact_config(
     peri_config: &crate::provider::PeriConfig,
 ) -> peri_acp_types::compact::CompactConfig {

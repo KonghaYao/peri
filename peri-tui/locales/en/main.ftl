@@ -27,7 +27,7 @@ command-loop-description = Register scheduled loop task (natural language descri
 command-cron-list-description = View and manage scheduled tasks
 command-tasks-description = View agent threads and scheduled tasks
 command-plugin-description = Manage plugins (browse, install, uninstall)
-command-config-description = Global configuration (autocompact, language, system prompt overrides)
+command-config-description = Global configuration (async compact, language, system prompt overrides)
 command-effort-description = View or set reasoning effort (low/medium/high/xhigh/max)
 command-rename-description = View or modify current session title
 command-lang-description = Switch interface language (e.g. /lang zh-CN)
@@ -220,7 +220,7 @@ setup-preset-prompt =   Choose a provider preset:
 config-panel-title =  /config — Configuration
 config-beta-section = Beta · new sessions unless marked restart
 beta-lifecycle-restart = restart required
-config-field-autocompact = Autocompact
+config-field-autocompact = Async Compact
 config-field-compact-threshold = Compact Threshold
 config-field-language = Language
 config-field-persona = Persona
@@ -246,8 +246,8 @@ config-group-general = General
 config-group-prompt-overrides = Prompt Overrides
 
 # Config field descriptions
-config-desc-autocompact = (ON/OFF — auto-compact context when full)
-config-desc-threshold = 50-99% — trigger threshold for auto-compact
+config-desc-autocompact = (ON/OFF — async compact context when full)
+config-desc-threshold = 50-99% — trigger threshold for async compact
 config-desc-language = en, zh-CN, or leave empty for auto
 config-desc-persona = Override system prompt persona (empty = default)
 config-desc-tone = Override system prompt tone (empty = default)

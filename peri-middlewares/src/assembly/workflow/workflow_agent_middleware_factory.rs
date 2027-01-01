@@ -134,7 +134,7 @@ pub(super) fn build_workflow_middlewares(
         }
     }
 
-    // [v2] CompactMiddleware 已移除——Workflow agent 的自动 compact 由 v2
+    // [v2] CompactMiddleware 已移除——Workflow agent 的 Async Compact 由 v2
     // stages/compact.rs 在执行循环的 Compact 阶段统一调度。
 
     middlewares

@@ -31,7 +31,7 @@ snapshot，并通过 `set_frozen_builtin_mode` 绑定会话冻结的单出口/le
 - 数据流：`SessionContext/config → Agent 层 session 工厂（build_middleware_chain 唯一触发点 + production_blueprint 链序蓝本）→ assembly/production_chain_assembler.rs 按槽位调用 assembly/ 私有构造模块 → MiddlewareChain → prompt_contribution + collect_tools → Agent stage`
 - 链序与声明来自 `peri-acp-types/src/meta_harness/owners.rs`。Agent 工厂转出蓝本，`ProductionChainAssembler::assemble` 校验重复槽位，设置所选 owner 的端口并按序构造。
 - 稳定不变量：链顺序在 owner 声明中维护（ARC-MIDDLEWARE-001）；`BaseTool::is_direct()` 是工具可见性事实源（ARC-TOOLS-001）；frozen 数据只在异步摘要发布后随整份快照切换（ARC-FROZEN-001）；装配输入经 `peri-acp-types` 端口（McpPoolPort / ToolSearchPort / CronSchedulerPort 等）注入，装配时经 `Any` supertrait + `Arc::downcast` 按对象自身 `TypeId` 安全还原具体实例（无 `as_any`、无 unsafe；包装器 fail-closed 为 `PortMismatch`）；builtin 实例（`web`/`artifact`/`cron`/`monitor`/`workspace`/`workflow`）不是 middleware 也不是链槽位，而是 Mcp 槽位客户端侧的同进程能力，关闭走 v5 能力名（`BUILTIN_V5_CAPABILITIES`）（ARC-CAPABILITY-CLOSURE-001；workflow 为唯一物理关闭特例：命中即不 spawn——`src/mcp/initialize.rs` 移除池条目 + 会话装配层跳过实例与消费者）
-- 自动 compact 属 `peri-agent` 执行阶段，不在本 crate 路由范围（见 `docs/code-index/peri-agent.md`）
+- Async Compact 属 `peri-agent` 执行阶段，不在本 crate 路由范围（见 `docs/code-index/peri-agent.md`）
 
 ## 速查表
 
