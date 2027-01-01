@@ -64,6 +64,67 @@ fn test_auto_compact_completed_injects_detailed_system_note() {
 
 #[test]
 #[serial]
+fn test_async_compact_completed_shows_async_type_and_measured_token_saving() {
+    let mut state = BridgeState {
+        child_runs: Default::default(),
+        variant: 0,
+        committed: im::Vector::new(),
+        current_turn: CurrentTurn::new(),
+        phase: SessionPhase::PromptRunning,
+        popup_kind: None,
+        generation: 0,
+        active_session_id: "test-session".to_string(),
+        compact_just_completed: false,
+        last_submitted_text: None,
+        last_pushed_text_len: 0,
+        last_pushed_reasoning_len: 0,
+        last_successful_todos: None,
+        todo_baseline_sequence: None,
+        next_todo_sequence: 0,
+        todo_call_inputs: std::collections::HashMap::new(),
+        turn_generation: 0,
+        last_prompt_generation: 0,
+        current_request_id: None,
+        pending_cache_usage: None,
+        publication_intent: Default::default(),
+        folded_history: Default::default(),
+        window: Default::default(),
+    };
+
+    super::super::compact::handle_compact_completed(&mut state, "", "auto", "async", 7, 2048, 2, 1);
+
+    let note = state
+        .current_turn
+        .view_models()
+        .iter()
+        .find_map(|unit| match unit {
+            crate::kit::tui_render_unit::TuiRenderUnit::TuiSystemNote(note) => Some(&note.text),
+            _ => None,
+        })
+        .expect("async compact 应注入 system note");
+    assert!(
+        note.contains("Async compaction"),
+        "async 应使用异步压缩类型文案: {note}"
+    );
+    assert!(
+        note.contains("2048"),
+        "应展示事件携带的 token 节省量: {note}"
+    );
+    assert!(note.contains("tokens saved"), "应展示真实节省口径: {note}");
+    for forbidden in ["完整压缩", "Full compaction", "unmeasured", "未测量"] {
+        assert!(
+            !note.contains(forbidden),
+            "async 不得显示 {forbidden}: {note}"
+        );
+    }
+
+    let zh = crate::i18n::LcRegistry::new(Some("zh-CN"));
+    assert_eq!(zh.tr("app-note-compact-type-async"), "异步压缩");
+    assert_eq!(zh.tr("app-note-compact-type-legacy"), "旧版压缩");
+}
+
+#[test]
+#[serial]
 fn test_full_compact_completed_shows_unmeasured_token_saving() {
     let mut state = BridgeState {
         child_runs: Default::default(),
@@ -102,6 +163,10 @@ fn test_full_compact_completed_shows_unmeasured_token_saving() {
             _ => None,
         })
         .expect("Full compact 应注入 system note");
+    assert!(
+        note.contains("Full compaction"),
+        "旧 full 事件应保持 Full 兼容展示: {note}"
+    );
     assert!(note.contains("unmeasured"), "Full 应显示未测量: {note}");
     assert!(
         !note.contains("0 tokens saved"),
@@ -111,7 +176,7 @@ fn test_full_compact_completed_shows_unmeasured_token_saving() {
 
 #[test]
 #[serial]
-fn test_unknown_and_empty_compact_strategy_use_full_unmeasured_detail() {
+fn test_unknown_and_empty_compact_strategy_use_legacy_unmeasured_detail() {
     for strategy in ["unknown", ""] {
         let mut state = BridgeState {
             child_runs: Default::default(),
@@ -151,15 +216,53 @@ fn test_unknown_and_empty_compact_strategy_use_full_unmeasured_detail() {
                 crate::kit::tui_render_unit::TuiRenderUnit::TuiSystemNote(note) => Some(&note.text),
                 _ => None,
             })
-            .expect("legacy Full compact 应注入 system note");
+            .expect("未知或空策略的 legacy compact 应注入 system note");
+        assert!(
+            note.contains("Legacy compaction"),
+            "strategy={strategy:?} 应使用通用旧策略文案: {note}"
+        );
+        for forbidden in ["完整压缩", "Full compaction"] {
+            assert!(
+                !note.contains(forbidden),
+                "strategy={strategy:?} 不得伪装为 Full（{forbidden}）: {note}"
+            );
+        }
         assert!(
             note.contains("unmeasured"),
-            "strategy={strategy:?} 应使用 Full 未测量模板: {note}"
+            "strategy={strategy:?} 应保留未测量模板: {note}"
         );
         assert!(
             !note.contains("0 tokens saved"),
             "strategy={strategy:?} 不得显示 legacy numeric 0: {note}"
         );
+    }
+}
+
+#[test]
+fn test_legacy_full_compact_completed_event_decodes_with_outcome_field() {
+    let event: peri_acp_types::event::ExecutorEvent = serde_json::from_value(serde_json::json!({
+        "type": "compact_completed",
+        "value": {
+            "summary": "legacy full summary",
+            "messages": [],
+            "trigger": "manual",
+            "strategy": "full",
+            "affected_count": 4,
+            "estimated_tokens_saved": 0,
+            "files": [],
+            "skills": [],
+            "outcome": "full_applied"
+        }
+    }))
+    .expect("旧 CompactCompleted 事件应保持可解码");
+    match event {
+        peri_acp_types::event::ExecutorEvent::CompactCompleted {
+            strategy, trigger, ..
+        } => {
+            assert_eq!(strategy, peri_acp_types::event::CompactStrategy::Full);
+            assert_eq!(trigger, peri_acp_types::event::CompactTrigger::Manual);
+        }
+        other => panic!("应为 CompactCompleted，实际: {other:?}"),
     }
 }
 

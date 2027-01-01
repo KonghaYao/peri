@@ -33,11 +33,11 @@ impl FrozenRefresh {
         match peri_time::timeout(std::time::Duration::from_secs(10), (self.0)()).await {
             Ok(Ok(snapshot)) => Some(snapshot),
             Ok(Err(reason)) => {
-                tracing::warn!(%reason, "Full Compact 未更新热态快照");
+                tracing::warn!(%reason, "Compact 未更新热态快照");
                 None
             }
             Err(_) => {
-                tracing::warn!("Full Compact 刷新超时");
+                tracing::warn!("Compact 刷新超时");
                 None
             }
         }

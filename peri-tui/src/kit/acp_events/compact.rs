@@ -37,17 +37,19 @@ pub(super) fn handle_compact_completed(
         state.compact_just_completed = true;
     }
 
-    let is_full = !matches!(strategy, "micro" | "smart");
-    let compact_type = match strategy {
-        "micro" => i18n::tr("app-note-compact-type-micro"),
-        "smart" => i18n::tr("app-note-compact-type-smart"),
-        _ => i18n::tr("app-note-compact-type-full"),
+    let (type_key, detail_key) = match strategy {
+        "async" => ("app-note-compact-type-async", "app-note-compact-detail"),
+        "micro" => ("app-note-compact-type-micro", "app-note-compact-detail"),
+        "smart" => ("app-note-compact-type-smart", "app-note-compact-detail"),
+        // 旧 Full 事件保留原展示：未测量收益，不显示数值 0。
+        "full" => ("app-note-compact-type-full", "app-note-compact-detail-full"),
+        // 未知或空策略来自历史事件，不能冒充 Full。
+        _ => (
+            "app-note-compact-type-legacy",
+            "app-note-compact-detail-full",
+        ),
     };
-    let detail_key = if is_full {
-        "app-note-compact-detail-full"
-    } else {
-        "app-note-compact-detail"
-    };
+    let compact_type = i18n::tr(type_key);
     let detail = i18n::tr_args(
         detail_key,
         &[

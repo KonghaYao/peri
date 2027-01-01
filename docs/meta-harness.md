@@ -44,10 +44,10 @@ middleware 关闭与内置 Agent 定义策略。
 
 - 全局与项目配置按 key 合并，项目同名 key 覆盖全局值。
 - 未知 key 记录 warning 后忽略；请使用声明表中的现行名称。
-- 配置与覆盖正文在 `session/new` 冻结期读取，会话内不热更新；唯一例外是已提交 Full Compact 后主会话按整份快照刷新重读启用段落正文（见 [Compact 设计](design/18-context-compaction.md)）。
+- 配置与覆盖正文在 `session/new` 冻结期读取，会话内不热更新；唯一例外是已提交 Compact 后主会话按整份快照刷新重读启用段落正文（见 [Compact 设计](design/18-context-compaction.md)）。
   修改配置或文件后创建新会话；子 Agent、fork 与 workflow 子面复用冻结状态。
 - 覆盖正文经受信 workspace 的 `peri-meta://workspace/<ID>` 资源读取。
-  workspace 不可用、正文缺失或读取失败时告警并保留内置段落，不回落计算实例本机读盘；Full 刷新中读取或校验失败使整份刷新失败（见 [冻结快照](design/18-context-compaction.md)）。
+  workspace 不可用、正文缺失或读取失败时告警并保留内置段落，不回落计算实例本机读盘；刷新中读取或校验失败使整份刷新失败（见 [冻结快照](design/18-context-compaction.md)）。
 - 全文替换保留段落原有渲染位置；空白正文不做 trim。
 
 ## 能力与连接管理
