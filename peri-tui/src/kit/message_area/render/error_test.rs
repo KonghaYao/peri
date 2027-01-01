@@ -10,6 +10,7 @@ fn note(text: &str, level: TuiNoteLevel) -> TuiRenderUnit {
         text: text.into(),
         level,
         content_hash: 17,
+        standalone: false,
     })
 }
 

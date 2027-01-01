@@ -371,6 +371,8 @@ pub enum AcpEventData {
         affected_count: usize,
         /// 估算节省的 token 数量。
         estimated_tokens_saved: u64,
+        /// 压缩后估算 token 数（旧事件缺省 0）。
+        estimated_tokens_after: u64,
         /// 压缩完成时从有效消息中提取的文件信息。
         files: Vec<peri_acp_types::summary::CompactFileInfoDto>,
         /// 压缩完成时从有效消息中提取的 Skill 名称。

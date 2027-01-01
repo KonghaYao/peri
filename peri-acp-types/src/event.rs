@@ -812,6 +812,9 @@ pub enum ExecutorEvent {
         /// 估算节省的 token 数量。
         #[serde(default)]
         estimated_tokens_saved: u64,
+        /// 压缩后估算 token 数（用于完成时立即刷新上下文占用展示）。
+        #[serde(default)]
+        estimated_tokens_after: u64,
         /// 压缩完成时从有效消息中提取的文件信息。
         #[serde(default)]
         files: Vec<CompactFileInfo>,

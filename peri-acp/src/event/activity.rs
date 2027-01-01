@@ -469,6 +469,7 @@ mod tests {
             strategy: CompactStrategy::Smart,
             affected_count: 3,
             estimated_tokens_saved: 100,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         };

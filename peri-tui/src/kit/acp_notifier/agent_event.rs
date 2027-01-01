@@ -67,6 +67,7 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
         } => Some(AcpEventData::CompactCompleted {
@@ -76,6 +77,7 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
         }),
@@ -256,6 +258,59 @@ mod tests {
             payload["value"]["messages"] = serde_json::json!("[]");
             assert!(serde_json::from_value::<AcpEvent>(payload).is_err());
         }
+    }
+
+    #[test]
+    fn compact_completed_wire_preserves_estimated_tokens_after() {
+        let event: AcpEvent = serde_json::from_value(serde_json::json!({
+            "type": "compact_completed",
+            "value": {
+                "summary": "compacted",
+                "messages": [],
+                "trigger": "auto",
+                "strategy": "async",
+                "affected_count": 97,
+                "estimated_tokens_saved": 121933,
+                "estimated_tokens_after": 72780,
+                "files": [],
+                "skills": []
+            }
+        }))
+        .expect("compact_completed wire event");
+        match decode_agent_event(event) {
+            Some(AcpEventData::CompactCompleted {
+                estimated_tokens_saved,
+                estimated_tokens_after,
+                ..
+            }) => {
+                assert_eq!(estimated_tokens_saved, 121_933);
+                assert_eq!(estimated_tokens_after, 72_780);
+            }
+            _ => panic!("missing CompactCompleted mapping"),
+        }
+
+        // 旧服务端事件缺省 estimated_tokens_after 时按 0 解码。
+        let legacy: AcpEvent = serde_json::from_value(serde_json::json!({
+            "type": "compact_completed",
+            "value": {
+                "summary": "legacy",
+                "messages": [],
+                "trigger": "manual",
+                "strategy": "full",
+                "affected_count": 2,
+                "estimated_tokens_saved": 0,
+                "files": [],
+                "skills": []
+            }
+        }))
+        .expect("legacy compact_completed wire event");
+        assert!(matches!(
+            decode_agent_event(legacy),
+            Some(AcpEventData::CompactCompleted {
+                estimated_tokens_after: 0,
+                ..
+            })
+        ));
     }
 
     #[test]

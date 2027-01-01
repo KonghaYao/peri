@@ -260,6 +260,7 @@ fn test_display_retention_disabled_window_keeps_units_inside_legacy_spans() {
         text: "page-note".into(),
         level: TuiNoteLevel::Info,
         content_hash: 0,
+        standalone: false,
     });
     let page = PageEntry {
         entry_id: "legacy:page".into(),

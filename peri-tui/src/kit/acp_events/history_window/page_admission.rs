@@ -327,6 +327,7 @@ pub(in super::super) fn handle_window_page_loaded(
                     ),
                     text,
                     level: TuiNoteLevel::Info,
+                    standalone: false,
                 }));
             }
             views.push((key, item, units, descriptor));

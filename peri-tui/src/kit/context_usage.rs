@@ -37,6 +37,30 @@ pub(crate) fn apply_state_snapshot(tokens: u64, has_usage: bool, window: Option<
     touch();
 }
 
+/// 压缩完成后用事件携带的压缩后估算立即刷新展示值，避免等待下一次 Act 的
+/// `StateSnapshotMeta`。旧事件缺省 `estimated_tokens_after` 为 0 时退化为按节省量扣减。
+pub(crate) fn apply_compact_estimate(estimated_tokens_after: u64, estimated_tokens_saved: u64) {
+    let current = *CONTEXT_USAGE.state().read();
+    let Some(ContextUsage::Known { tokens, window }) = current else {
+        return;
+    };
+    if window == 0 {
+        return;
+    }
+    let next_tokens = if estimated_tokens_after > 0 {
+        estimated_tokens_after
+    } else if estimated_tokens_saved > 0 && estimated_tokens_saved <= tokens {
+        tokens - estimated_tokens_saved
+    } else {
+        return;
+    };
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: next_tokens,
+        window,
+    });
+    touch();
+}
+
 fn touch() {
     RENDER_HEARTBEAT.set(RENDER_HEARTBEAT.get().wrapping_add(1));
 }

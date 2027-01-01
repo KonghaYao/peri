@@ -582,7 +582,7 @@ pub(super) fn is_body_unit(
         TuiRenderUnit::TuiAssistantBubble(bubble) => {
             vm.has_assistant_text() || bubble.reasoning.is_none()
         }
-        TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error,
+        TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error || note.standalone,
         TuiRenderUnit::TuiSystemReminder(reminder) => {
             reminder.required
                 || reminder.severity >= peri_acp_types::system_reminder::ReminderSeverity::Warning

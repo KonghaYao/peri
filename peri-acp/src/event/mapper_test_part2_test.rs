@@ -358,6 +358,7 @@ fn test_compact_completed_no_session_update() {
             strategy: CompactStrategy::Micro,
             affected_count: 2,
             estimated_tokens_saved: 128,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         },

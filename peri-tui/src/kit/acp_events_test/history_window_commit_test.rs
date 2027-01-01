@@ -758,6 +758,7 @@ fn test_compact_completed_does_not_seal_or_release_window_segments() {
             strategy: "full".into(),
             affected_count: 10,
             estimated_tokens_saved: 100,
+            estimated_tokens_after: 0,
             files: Vec::new(),
             skills: Vec::new(),
         },

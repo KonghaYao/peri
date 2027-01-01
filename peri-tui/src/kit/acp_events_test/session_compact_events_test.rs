@@ -40,7 +40,9 @@ fn test_auto_trigger_compact_completed_injects_detailed_system_note() {
         window: Default::default(),
     };
 
-    super::super::compact::handle_compact_completed(&mut state, "", "auto", "micro", 7, 2048, 2, 1);
+    super::super::compact::handle_compact_completed(
+        &mut state, "", "auto", "micro", 7, 2048, 0, 2, 1,
+    );
 
     let notes: Vec<_> = state
         .current_turn
@@ -91,7 +93,9 @@ fn test_async_compact_completed_shows_async_type_and_measured_token_saving() {
         window: Default::default(),
     };
 
-    super::super::compact::handle_compact_completed(&mut state, "", "auto", "async", 7, 2048, 2, 1);
+    super::super::compact::handle_compact_completed(
+        &mut state, "", "auto", "async", 7, 2048, 0, 2, 1,
+    );
 
     let note = state
         .current_turn
@@ -152,7 +156,7 @@ fn test_full_compact_completed_shows_unmeasured_token_saving() {
         window: Default::default(),
     };
 
-    super::super::compact::handle_compact_completed(&mut state, "", "auto", "full", 7, 0, 2, 1);
+    super::super::compact::handle_compact_completed(&mut state, "", "auto", "full", 7, 0, 0, 2, 1);
 
     let note = state
         .current_turn
@@ -205,7 +209,7 @@ fn test_unknown_and_empty_compact_strategy_use_legacy_unmeasured_detail() {
         };
 
         super::super::compact::handle_compact_completed(
-            &mut state, "", "auto", strategy, 7, 0, 2, 1,
+            &mut state, "", "auto", strategy, 7, 0, 0, 2, 1,
         );
 
         let note = state
@@ -429,6 +433,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
             strategy: "micro".into(),
             affected_count: 2,
             estimated_tokens_saved: 512,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         },
@@ -494,6 +499,7 @@ async fn test_compact_turndone_keeps_window_without_reload() {
             strategy: "full".into(),
             affected_count: 4,
             estimated_tokens_saved: 1024,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         },
@@ -586,6 +592,72 @@ fn published_note_texts() -> Vec<String> {
     texts
 }
 
+/// 顶层可见的 SystemNote 文本（不递归展开 CollapsedGroup）。
+fn top_level_note_texts() -> Vec<String> {
+    crate::kit::atoms::VIEW_MODELS
+        .state()
+        .read()
+        .items
+        .iter()
+        .filter_map(|unit| match unit {
+            TuiRenderUnit::TuiSystemNote(note) => Some(note.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 被折进正文空档折叠组的 SystemNote 文本。
+fn grouped_note_texts() -> Vec<String> {
+    let mut texts = Vec::new();
+    for unit in &crate::kit::atoms::VIEW_MODELS.state().read().items {
+        if let TuiRenderUnit::TuiCollapsedGroup(group) = unit {
+            for inner in &group.view_models {
+                if let TuiRenderUnit::TuiSystemNote(note) = inner {
+                    texts.push(note.text.clone());
+                }
+            }
+        }
+    }
+    texts
+}
+
+fn dispatch_tool_round(state: &mut BridgeState, id: &str) {
+    super::dispatch_and_notify(
+        state,
+        &AcpEventData::ToolStarted(crate::kit::stream_data::TuiToolStarted {
+            tool_id: id.into(),
+            tool_name: "Read".into(),
+            input_summary: format!("{id}.rs"),
+            raw_input: serde_json::json!({ "path": format!("{id}.rs") }),
+            agent_id: None,
+            origin_message_id: None,
+            origin_readable: None,
+        }),
+    );
+    super::dispatch_and_notify(
+        state,
+        &AcpEventData::ToolEnded(crate::kit::stream_data::TuiToolEnded {
+            images: Vec::new(),
+            images_omitted: 0,
+            tool_id: id.into(),
+            output_summary: "ok".into(),
+            is_error: false,
+            agent_id: None,
+        }),
+    );
+}
+
+fn dispatch_text(state: &mut BridgeState, text: &str, message_id: &str) {
+    super::dispatch_and_notify(
+        state,
+        &AcpEventData::TextChunk(crate::kit::stream_data::TuiTextChunk {
+            text: text.into(),
+            message_id: Some(message_id.into()),
+            agent_id: None,
+        }),
+    );
+}
+
 fn async_completed(tokens: u64) -> AcpEventData {
     AcpEventData::CompactCompleted {
         summary: String::new(),
@@ -594,6 +666,7 @@ fn async_completed(tokens: u64) -> AcpEventData {
         strategy: "async".into(),
         affected_count: 5,
         estimated_tokens_saved: tokens,
+        estimated_tokens_after: 0,
         files: vec![],
         skills: vec![],
     }
@@ -856,6 +929,156 @@ fn test_rewind_and_agent_failure_clear_compacting_row() {
 
 #[test]
 #[serial]
+fn test_compact_scheduled_row_is_top_level_visible_amid_process_units() {
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    dispatch_text(&mut state, "正文 A", "m1");
+    dispatch_tool_round(&mut state, "t1");
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    // 后续过程单元与正文包围提示行：旧实现会把压缩中行折进 CollapsedGroup。
+    dispatch_tool_round(&mut state, "t2");
+    dispatch_text(&mut state, "正文 B", "m2");
+
+    assert_eq!(
+        top_level_note_texts(),
+        vec![compacting.clone()],
+        "压缩中行必须作为顶层可见行出现"
+    );
+    assert!(
+        !grouped_note_texts().contains(&compacting),
+        "压缩中行不得被折进过程折叠组"
+    );
+    assert!(
+        crate::kit::atoms::VIEW_MODELS
+            .state()
+            .read()
+            .items
+            .iter()
+            .any(|unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting && note.standalone)),
+        "压缩中行应携带 standalone 标记"
+    );
+}
+
+#[test]
+#[serial]
+fn test_auto_compact_completed_shows_top_level_note_with_async_strategy_and_saved() {
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let async_type = crate::i18n::tr("app-note-compact-type-async");
+    let mut state = compact_test_state();
+    dispatch_text(&mut state, "正文 A", "m1");
+    dispatch_tool_round(&mut state, "t1");
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    dispatch_tool_round(&mut state, "t2");
+    dispatch_text(&mut state, "正文 B", "m2");
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactCompleted {
+            summary: "新摘要".into(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "async".into(),
+            affected_count: 97,
+            estimated_tokens_saved: 121_933,
+            estimated_tokens_after: 72_780,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+    );
+    dispatch_tool_round(&mut state, "t3");
+
+    let notes = top_level_note_texts();
+    assert_eq!(notes.len(), 1, "完成应替换压缩中行: {notes:?}");
+    let note = &notes[0];
+    assert!(!note.contains(&compacting), "压缩中行应被移除: {note}");
+    assert!(
+        note.contains(&async_type),
+        "auto async 完成应使用异步压缩文案: {note}"
+    );
+    assert!(
+        note.contains("121933"),
+        "完成提示应含估算节省 token: {note}"
+    );
+    assert!(note.contains("97"), "完成提示应含受影响消息数: {note}");
+    for forbidden in ["完整压缩", "Full compaction", "unmeasured", "未测量"] {
+        assert!(
+            !note.contains(forbidden),
+            "async 完成提示不得显示 {forbidden}: {note}"
+        );
+    }
+    assert!(
+        !grouped_note_texts()
+            .iter()
+            .any(|text| text.contains(&compacting)),
+        "压缩中行不得残留在折叠组中"
+    );
+    assert!(
+        !grouped_note_texts()
+            .iter()
+            .any(|text| text.contains("121933")),
+        "完成提示不得被折进过程折叠组"
+    );
+
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert!(
+        top_level_note_texts()
+            .iter()
+            .any(|text| text.contains("121933")),
+        "TurnDone 归档后完成提示仍应作为顶层可见行保留"
+    );
+}
+
+#[test]
+#[serial]
+fn test_compact_completed_refreshes_context_usage_immediately() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    let previous = *CONTEXT_USAGE.state().read();
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 194_713,
+        window: 204_800,
+    });
+    let mut state = compact_test_state();
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactCompleted {
+            summary: String::new(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "async".into(),
+            affected_count: 97,
+            estimated_tokens_saved: 121_933,
+            estimated_tokens_after: 72_780,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+    );
+
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 72_780,
+            window: 204_800,
+        }),
+        "CompactCompleted 应立即用压缩后估算刷新上下文占用"
+    );
+    *CONTEXT_USAGE.state().write() = previous;
+}
+
+#[test]
+#[serial]
 fn test_compacting_note_in_legacy_span_is_hidden_and_allows_next_schedule() {
     use crate::kit::history_paging::{
         close_own_entry, mark_own_entry, note_own_entry_unit, reset_browsing_state,
@@ -911,8 +1134,26 @@ fn test_compacting_note_in_legacy_span_is_hidden_and_allows_next_schedule() {
     assert_eq!(current_note_texts(&mut state), vec![compacting.clone()]);
     assert_eq!(
         published_note_texts(),
-        vec![compacting],
+        vec![compacting.clone()],
         "隐藏哨兵不得抑制后续压缩提示"
+    );
+    assert_eq!(
+        top_level_note_texts(),
+        vec![compacting.clone()],
+        "隐藏哨兵之后的新压缩中行必须顶层可见"
+    );
+    state.inject_system_note(
+        "普通通知".into(),
+        crate::kit::tui_render_unit::TuiNoteLevel::Info,
+    );
+    let notes = published_note_texts();
+    assert!(
+        notes.iter().any(|text| text == "普通通知"),
+        "隐藏哨兵不得误隐藏正常行: {notes:?}"
+    );
+    assert!(
+        notes.iter().all(|text| !text.is_empty()),
+        "隐藏哨兵不得作为空行发布: {notes:?}"
     );
     reset_browsing_state();
 }

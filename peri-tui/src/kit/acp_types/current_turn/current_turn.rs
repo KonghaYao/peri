@@ -235,6 +235,7 @@ pub(super) struct PendingNote {
     pub(super) text: String,
     pub(super) level: TuiNoteLevel,
     pub(super) content_hash: u64,
+    pub(super) standalone: bool,
 }
 
 /// A single entry in the chronological ordering of a turn's streaming events.
@@ -267,6 +268,7 @@ pub(super) enum TurnSegment {
         text: String,
         level: TuiNoteLevel,
         content_hash: u64,
+        standalone: bool,
     },
     /// A forwarded child reminder belongs to that child's bounded display timeline.
     SystemReminder(Box<crate::kit::tui_render_unit::TuiSystemReminder>),

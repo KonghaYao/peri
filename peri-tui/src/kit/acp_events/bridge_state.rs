@@ -362,6 +362,15 @@ impl BridgeState {
         self.publish_barrier();
         render::push_acp_state(self);
     }
+
+    /// 注入独立展示的 SystemNote（不折进正文空档过程组），用于压缩完成提示等状态行。
+    pub(crate) fn inject_standalone_system_note(&mut self, text: String, level: TuiNoteLevel) {
+        let content_hash = crate::kit::tui_render_unit::tui_hash_str(&text);
+        self.current_turn
+            .push_standalone_system_note(text, level, content_hash);
+        self.publish_barrier();
+        render::push_acp_state(self);
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +539,7 @@ pub(crate) fn dispatch_for_bridge(
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
             ..
@@ -540,6 +550,7 @@ pub(crate) fn dispatch_for_bridge(
             strategy,
             *affected_count,
             *estimated_tokens_saved,
+            *estimated_tokens_after,
             files.len(),
             skills.len(),
         ),

@@ -35,8 +35,8 @@
 ## 压缩中状态与可观察事件
 
 - `PendingCompact` 成功调度新的后台摘要任务时发出 `CompactScheduled`（`peri/agent_event` 为 `compact_scheduled`）；复用已有在途任务、调度失败、取消或没有可用压缩内容时不重发。它与提交发布阶段才发出的 `CompactStarted` 区分：Langfuse compact span 仍以发布阶段为起点，`CompactScheduled` 只驱动客户端的压缩中状态。
-- 提交成功发 `MessagesCompacted`（客户端 `compact_completed`）；未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
-- TUI 在消息流/当前回合的 SystemNote 区域显示一条本地压缩中行（`app-compact-compressing`，按稳定内容标记识别，不进入 transcript）。`compact_completed` 清除该行并显示完成提示，`compact_ended`、回退、执行失败或会话重置清除该行。仅收到发布阶段 `CompactStarted`（旧端或调度事件缺失）时不注入该行，安全降级为只显示既有完成提示。
+- 提交成功发 `MessagesCompacted`（客户端 `compact_completed`，携带 `estimated_tokens_saved` 与压缩后估算 `estimated_tokens_after`）；未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
+- TUI 在消息流/当前回合的 SystemNote 区域显示一条本地压缩中行（`app-compact-compressing`，按稳定内容标记识别，不进入 transcript），压缩中行与完成提示作为独立可见行展示、不折进正文空档过程折叠组。`compact_completed` 清除该行并显示完成提示，`compact_ended`、回退、执行失败或会话重置清除该行。仅收到发布阶段 `CompactStarted`（旧端或调度事件缺失）时不注入该行，安全降级为只显示既有完成提示。完成时 TUI 用 `estimated_tokens_after` 立即刷新状态栏上下文占用（旧事件缺省时按 `estimated_tokens_saved` 扣减），后续 Act 的 `StateSnapshotMeta` 再以实际用量校正。
 - 后台任务跨 turn 存活，其压缩中行随 turn 结束归档到已提交展示区并保持可见，直到上述终态事件到达。事件出口按 turn 订阅，不跨 turn 保留发送权：若任务在 turn 结束后失败/超时，其终态在下一次进入同一会话的 Compact 边界发布时以 `CompactEnded` 收敛；期间回退、`/clear` 或会话重置会直接清除该行。
 
 ## 存储、fork 与 rewind

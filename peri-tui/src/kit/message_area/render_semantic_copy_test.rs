@@ -554,6 +554,7 @@ fn test_semantic_process_note_and_todo_strip_prefix() {
         text: "warning line\nsecond line".to_string(),
         level: TuiNoteLevel::Warning,
         content_hash: 7,
+        standalone: false,
     });
     let mut cache = crate::kit::markdown::MarkdownRenderCache::default();
     let (lines, ..) = render::vm_to_lines_with_options(

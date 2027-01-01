@@ -71,6 +71,7 @@ fn test_vm_to_lines_all_variants_width_1() {
         text: "系统通知".to_string(),
         level: TuiNoteLevel::Info,
         content_hash: 45,
+        standalone: false,
     });
 
     let divider = TuiRenderUnit::TuiDivider(TuiDivider {

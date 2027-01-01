@@ -599,7 +599,7 @@ fn test_observe_messages_compacted_maps() {
         affected_count: 0,
         estimated_tokens_saved: 0,
         estimated_tokens_before: 0,
-        estimated_tokens_after: 0,
+        estimated_tokens_after: 700,
         changed_messages: 0,
         changed_fields: 0,
         no_op_candidates: 0,
@@ -610,10 +610,14 @@ fn test_observe_messages_compacted_maps() {
     // Phase 5 Step 4：映射收敛为重建信号三字段（summary/messages/trigger）。
     match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
         ExecutorEvent::CompactCompleted {
-            summary, trigger, ..
+            summary,
+            trigger,
+            estimated_tokens_after,
+            ..
         } => {
             assert_eq!(summary, "compressed");
             assert_eq!(trigger, CompactTrigger::Auto);
+            assert_eq!(estimated_tokens_after, 700);
         }
         _ => panic!("应为 CompactCompleted"),
     }

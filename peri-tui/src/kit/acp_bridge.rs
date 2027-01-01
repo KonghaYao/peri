@@ -427,9 +427,11 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     atoms::INPUT_BUFFER.state().write().clear();
     if let Some(text) = pending_note {
         use crate::kit::tui_render_unit::{TuiNoteLevel, tui_hash_str};
-        state
-            .current_turn
-            .push_system_note(text.clone(), TuiNoteLevel::Info, tui_hash_str(&text));
+        state.current_turn.push_standalone_system_note(
+            text.clone(),
+            TuiNoteLevel::Info,
+            tui_hash_str(&text),
+        );
         atoms::PENDING_COMPACT_NOTE.set(None);
     } else if !same_session_replay {
         // 提示属于另一个会话里已完成的 compact，普通线程切换后绝不能重现。

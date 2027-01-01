@@ -210,6 +210,7 @@ fn fold_key_parity_all_variants() {
                 text: "note".into(),
                 level: TuiNoteLevel::Info,
                 content_hash: 0,
+                standalone: false,
             }),
             None,
         ),

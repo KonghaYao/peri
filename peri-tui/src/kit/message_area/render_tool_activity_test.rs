@@ -447,6 +447,7 @@ fn test_system_note_levels() {
         text: "Context compacted \u{273b} 18k \u{2192} 7k".to_string(),
         level: TuiNoteLevel::Info,
         content_hash: 200,
+        standalone: false,
     });
     let info_lines = render::vm_to_lines(&info_vm, &grid);
     assert_eq!(info_lines.len(), 1, "Info 单行注记");
@@ -464,6 +465,7 @@ fn test_system_note_levels() {
         text: "Model switched to claude-sonnet-4-5".to_string(),
         level: TuiNoteLevel::Warning,
         content_hash: 201,
+        standalone: false,
     });
     let warn_lines = render::vm_to_lines(&warn_vm, &grid);
     let header = super::header_of(&warn_lines);
@@ -486,6 +488,7 @@ fn test_system_note_levels() {
         text: "Connection lost \u{b7} retrying in 3s".to_string(),
         level: TuiNoteLevel::Error,
         content_hash: 202,
+        standalone: false,
     });
     let err_lines = render::vm_to_lines(&err_vm, &grid);
     let header = super::header_of(&err_lines);

@@ -30,6 +30,7 @@ fn group(is_working: bool, failed_count: u32) -> TuiCollapsedGroup {
                 text: "通知".into(),
                 level: TuiNoteLevel::Info,
                 content_hash: 1,
+                standalone: false,
             },
         )],
         fold: FoldState::Collapsed,

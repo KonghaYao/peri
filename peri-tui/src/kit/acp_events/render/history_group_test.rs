@@ -11,6 +11,7 @@ fn history_page_rebuilt_process_group_before_todo_keeps_live_working_state() {
             text: format!("note {n}"),
             level: TuiNoteLevel::Info,
             content_hash: n,
+            standalone: false,
         })
     };
     let raw = im::vector![

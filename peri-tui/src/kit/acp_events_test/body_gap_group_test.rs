@@ -824,6 +824,7 @@ fn history_page_regroups_only_the_seam_and_matches_a_cold_publication() {
             text: format!("note {n}"),
             level: TuiNoteLevel::Info,
             content_hash: n,
+            standalone: false,
         })
     };
     let user = |n| TuiRenderUnit::TuiUserBubble(TuiUserBubble::new(format!("user {n}")));

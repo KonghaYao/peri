@@ -64,6 +64,7 @@ async fn async_compact_completion_notifies_commit_observer_but_legacy_strategies
             strategy,
             affected_count: 1,
             estimated_tokens_saved: 0,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         }

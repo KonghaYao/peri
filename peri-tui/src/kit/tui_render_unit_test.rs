@@ -150,6 +150,7 @@ fn test_content_hash_returns_inner_field_for_each_variant() {
         text: "n".into(),
         level: TuiNoteLevel::Info,
         content_hash: 44,
+        standalone: false,
     });
     assert_eq!(note.content_hash(), 44);
 }
@@ -833,6 +834,7 @@ fn subagent_group_constructor_maps_status_and_hash_once() {
         text: "child note".into(),
         level: TuiNoteLevel::Info,
         content_hash: 7,
+        standalone: false,
     });
     let group = TuiSubAgentGroup::new(
         "inst-1".into(),

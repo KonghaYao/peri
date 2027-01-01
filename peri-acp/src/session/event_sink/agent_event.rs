@@ -88,6 +88,7 @@ impl TransportEventSink {
                 strategy,
                 affected_count,
                 estimated_tokens_saved,
+                estimated_tokens_after,
                 files,
                 skills,
             } => Some(AcpEvent::CompactCompleted {
@@ -97,6 +98,7 @@ impl TransportEventSink {
                 strategy: to_serde_str(strategy),
                 affected_count: *affected_count,
                 estimated_tokens_saved: *estimated_tokens_saved,
+                estimated_tokens_after: *estimated_tokens_after,
                 files: files
                     .iter()
                     .map(|file| crate::event::CompactFileInfoDto {

@@ -257,6 +257,7 @@ async fn push_event_forwards_compact_completed_details() {
                 strategy: peri_acp_types::event::CompactStrategy::Micro,
                 affected_count: 7,
                 estimated_tokens_saved: 2048,
+                estimated_tokens_after: 4096,
                 files: vec![],
                 skills: vec!["tdd".into()],
             },
@@ -272,6 +273,7 @@ async fn push_event_forwards_compact_completed_details() {
             strategy,
             affected_count: 7,
             estimated_tokens_saved: 2048,
+            estimated_tokens_after: 4096,
             skills,
             ..
         } if strategy == "micro" && skills == ["tdd"]

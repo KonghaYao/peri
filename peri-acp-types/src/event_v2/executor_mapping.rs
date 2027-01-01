@@ -239,6 +239,7 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             ..
         } => Some(ExecutorEvent::CompactCompleted {
             summary,
@@ -247,6 +248,7 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
         }),

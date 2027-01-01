@@ -56,7 +56,7 @@ pub(super) fn push_compacting_note(state: &mut BridgeState) -> bool {
     if has_compacting_note(state) {
         return false;
     }
-    state.current_turn.push_system_note(
+    state.current_turn.push_standalone_system_note(
         compacting_note_text(),
         TuiNoteLevel::Info,
         compacting_note_hash(),
@@ -124,6 +124,7 @@ pub(super) fn clear_compacting_note(state: &mut BridgeState) -> bool {
                     text: String::new(),
                     level: TuiNoteLevel::Info,
                     content_hash: hidden_compacting_note_hash(),
+                    standalone: false,
                 }),
             );
             committed_changed = true;
@@ -162,6 +163,7 @@ pub(super) fn handle_compact_completed(
     strategy: &str,
     affected_count: usize,
     estimated_tokens_saved: u64,
+    estimated_tokens_after: u64,
     file_count: usize,
     skill_count: usize,
 ) {
@@ -171,6 +173,7 @@ pub(super) fn handle_compact_completed(
         %strategy,
         affected_count,
         estimated_tokens_saved,
+        estimated_tokens_after,
         file_count,
         skill_count,
         "bridge: CompactCompleted"
@@ -178,6 +181,12 @@ pub(super) fn handle_compact_completed(
     if trigger == "manual" {
         state.compact_just_completed = true;
     }
+
+    // 压缩完成后立即按压缩后估算刷新状态栏上下文占用，不等下一轮 Act 的 StateSnapshotMeta。
+    crate::kit::context_usage::apply_compact_estimate(
+        estimated_tokens_after,
+        estimated_tokens_saved,
+    );
 
     // 完成事件替换压缩中行；若旧端未发 CompactScheduled，清理是 no-op。
     clear_compacting_note(state);
@@ -229,5 +238,5 @@ pub(super) fn handle_compact_completed(
     if trigger == "manual" {
         crate::kit::atoms::PENDING_COMPACT_NOTE.set(Some(text.clone()));
     }
-    state.inject_system_note(text, TuiNoteLevel::Info);
+    state.inject_standalone_system_note(text, TuiNoteLevel::Info);
 }

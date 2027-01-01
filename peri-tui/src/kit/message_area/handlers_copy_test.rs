@@ -12,6 +12,7 @@ fn snapshot(text: &str, content_hash: u64) -> ViewModelsSnapshot {
             text: text.to_owned(),
             level: TuiNoteLevel::Error,
             content_hash,
+            standalone: false,
         })]
         .into(),
     }
