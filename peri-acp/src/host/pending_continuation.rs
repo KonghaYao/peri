@@ -7,6 +7,20 @@ use super::activation::{self, PendingRequest, PendingState};
 use super::{AcpServerConfig, SharedSessions};
 use crate::session::SessionManager;
 
+/// 续跑探针的三态结论：查询失败是未知，不等同于已确认有待续跑工作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingContinuation {
+    Idle,
+    Pending,
+    Unknown,
+}
+
+impl PendingContinuation {
+    pub(crate) fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+}
+
 pub(crate) struct PendingContinuationProbe {
     sessions: SharedSessions,
     session_manager: SessionManager,
@@ -23,6 +37,10 @@ impl PendingContinuationProbe {
     }
 
     pub(crate) async fn pending_continuation(&self, session_id: &str) -> bool {
+        self.pending_state(session_id).await.is_pending()
+    }
+
+    pub(crate) async fn pending_state(&self, session_id: &str) -> PendingContinuation {
         let state = self
             .sessions
             .lock()
@@ -55,6 +73,7 @@ impl PendingContinuationProbe {
             delivering,
         )
         .await
+        .is_pending()
     }
 
     /// 结算复用同一次准入查询，调用方先清理执行占位和失败水位。
@@ -88,16 +107,33 @@ impl PendingContinuationProbe {
         session_id: &str,
         pending: &PendingRequest,
         delivering: bool,
-    ) -> bool {
+    ) -> PendingContinuation {
         match pending {
-            PendingRequest::Ready(_) => return true,
+            PendingRequest::Ready(_) => return PendingContinuation::Pending,
             PendingRequest::Retry(error) => {
-                tracing::warn!(%session_id, %error, "无法确认自动续跑，保守上报 pendingContinuation");
-                return true;
+                tracing::warn!(%session_id, %error, "无法确认续跑资格，不折算为待续跑工作");
+                request_recheck(manager, session_id);
+                return PendingContinuation::Unknown;
             }
             PendingRequest::Idle => {}
         }
-        delivering
-            || super::recovery::has_pending_child_results(manager, resources, session_id).await
+        if delivering {
+            return PendingContinuation::Pending;
+        }
+        match super::recovery::has_pending_child_results(manager, resources, session_id).await {
+            Ok(true) => PendingContinuation::Pending,
+            Ok(false) => PendingContinuation::Idle,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "无法确认下级恢复结算，不折算为待续跑工作");
+                request_recheck(manager, session_id);
+                PendingContinuation::Unknown
+            }
+        }
+    }
+}
+
+fn request_recheck(manager: &SessionManager, session_id: &str) {
+    if let Some(queue) = manager.v2_queue_for(session_id) {
+        queue.request_recheck();
     }
 }

@@ -152,6 +152,7 @@ fn start_listener(
         task_scope::HostTaskKind::SessionActivation,
         async move {
             let mut retry_delay = ACTIVATION_RETRY_INITIAL;
+            let mut cancel_notified: Option<tokio_util::sync::CancellationToken> = None;
             loop {
                 if cancellation.is_cancelled() || shutdown.is_cancelled() {
                     return;
@@ -173,7 +174,10 @@ fn start_listener(
                     if !Arc::ptr_eq(&runtime.activation, &listener_activation) {
                         return;
                     }
-                    (PendingState::from_state(state), runtime.recovery_task_cancel())
+                    (
+                        PendingState::from_state(state),
+                        runtime.recovery_task_cancel(),
+                    )
                 };
                 let mut lookup_failure = None;
                 if dormant {
@@ -235,23 +239,42 @@ fn start_listener(
                         continue;
                     }
                 }
-                // 冷恢复 child 在两次 Loop 之间也能被父级取消。通知调度器复核，
-                // 随后只等新的 MQ 信号，已取消的令牌不能导致忙等。
+                // 父级取消只在取消边沿提示调度器一次；重复唤醒不再重发请求。
+                let cancelled_recovery = recovery_cancel
+                    .as_ref()
+                    .filter(|token| token.is_cancelled())
+                    .cloned();
+                if cancelled_recovery.is_none() {
+                    cancel_notified = None;
+                } else if cancel_notified.as_ref() != cancelled_recovery.as_ref()
+                    && !pending.cancel_active
+                    && !pending.continuation_in_flight
+                    && !pending.closing
+                {
+                    cancel_notified = cancelled_recovery;
+                    if sender
+                        .send(ContinuationRequest {
+                            session_id: session_id.clone(),
+                            recovery: false,
+                        })
+                        .is_err()
+                    {
+                        tracing::error!(%session_id, "recovery cancellation channel closed");
+                        return;
+                    }
+                }
+                // 冷恢复 child 在两次 Loop 之间也能被父级取消。取消发生前等待取消
+                // 边沿并回到循环顶部发送一次；已发送后只等新的 MQ 信号。
                 let wait_for_wake = async {
-                    if let Some(token) = recovery_cancel.filter(|_| {
-                        !pending.cancel_active && !pending.continuation_in_flight && !pending.closing
+                    if let Some(token) = recovery_cancel.filter(|token| {
+                        !token.is_cancelled()
+                            && !pending.cancel_active
+                            && !pending.continuation_in_flight
+                            && !pending.closing
                     }) {
                         tokio::select! {
                             changed = wake.changed() => return changed.is_ok(),
-                            _ = token.cancelled() => {
-                                if sender.send(ContinuationRequest {
-                                    session_id: session_id.clone(),
-                                    recovery: false,
-                                }).is_err() {
-                                    tracing::error!(%session_id, "recovery cancellation channel closed");
-                                    return false;
-                                }
-                            }
+                            _ = token.cancelled() => return true,
                         }
                     }
                     wake.changed().await.is_ok()
@@ -277,13 +300,14 @@ fn start_listener(
     Ok(())
 }
 
-/// 测试面便捷断言；生产路径使用可区分查询错误的 [`mq_allowed_checked`]。
+/// 测试面便捷断言；生产路径直接使用推进器与锁内 `activation_ids` 复核。
 #[cfg(test)]
 pub(super) async fn mq_allowed(cfg: &AcpServerConfig, session_id: &str) -> bool {
     mq_allowed_checked(cfg, session_id).await.unwrap_or(false)
 }
 
 /// MQ 唤醒门禁的可失败形态：`Err` 表示无法判断，调用方必须保留重查责任。
+#[cfg(test)]
 pub(super) async fn mq_allowed_checked(
     cfg: &AcpServerConfig,
     session_id: &str,

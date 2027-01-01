@@ -1,5 +1,7 @@
 //! Durable work-state settlement shared by turn admission and completion.
-use peri_acp_types::session_resources::SessionResources;
+use peri_acp_types::session_resources::{
+    SessionResourceError, SessionResourceErrorKind, SessionResources,
+};
 use peri_acp_types::thread::{ThreadId, WorkState};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -38,8 +40,18 @@ pub(super) async fn begin_work(
     }
 }
 
-/// 收尾写入的有限重试：turn 已执行并提交正文，失败不能再拒绝执行，只能重试一次
-/// 并让调用方记录可诊断错误。
+/// 仅瞬时存储故障适合立即重试；确定性拒绝（只读、冲突、损坏）重试只会重复无效 IO。
+fn work_state_retryable(error: &SessionResourceError) -> bool {
+    matches!(
+        error.kind(),
+        SessionResourceErrorKind::Unavailable { .. }
+            | SessionResourceErrorKind::Timeout
+            | SessionResourceErrorKind::PersistenceUncertain { .. }
+    )
+}
+
+/// 收尾写入的有限重试：turn 已执行并提交正文，失败不能再拒绝执行，只能对可重试
+/// 故障重试一次并让调用方记录可诊断错误。
 pub(super) async fn stop_work_with_retry(
     resources: &Arc<dyn SessionResources>,
     thread_id: &ThreadId,
@@ -47,6 +59,7 @@ pub(super) async fn stop_work_with_retry(
 ) -> Result<(), String> {
     match resources.stop_work_for_inputs(thread_id, inputs).await {
         Ok(()) => Ok(()),
+        Err(first) if !work_state_retryable(&first) => Err(first.to_string()),
         Err(first) => match resources.stop_work_for_inputs(thread_id, inputs).await {
             Ok(()) => Ok(()),
             Err(second) => Err(format!("{second} (first attempt: {first})")),
@@ -62,9 +75,41 @@ pub(super) async fn settle_work_state_with_retry(
 ) -> Result<bool, String> {
     match resources.settle_work_state_after_turn(thread_id).await {
         Ok(written) => Ok(written),
+        Err(first) if !work_state_retryable(&first) => Err(first.to_string()),
         Err(first) => match resources.settle_work_state_after_turn(thread_id).await {
             Ok(written) => Ok(written),
             Err(second) => Err(format!("{second} (first attempt: {first})")),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::work_state_retryable;
+    use peri_acp_types::session_resources::{SessionResourceError, SessionResourceErrorKind};
+
+    #[test]
+    fn only_transient_storage_errors_are_retried() {
+        for kind in [
+            SessionResourceErrorKind::Unavailable {
+                detail: "busy".into(),
+            },
+            SessionResourceErrorKind::Timeout,
+            SessionResourceErrorKind::PersistenceUncertain { thread_id: None },
+        ] {
+            assert!(work_state_retryable(&SessionResourceError::new(kind)));
+        }
+        for kind in [
+            SessionResourceErrorKind::ReadOnlyStore,
+            SessionResourceErrorKind::Conflict {
+                detail: "stopped".into(),
+            },
+            SessionResourceErrorKind::Corrupt {
+                detail: "bad".into(),
+            },
+            SessionResourceErrorKind::Unsupported,
+        ] {
+            assert!(!work_state_retryable(&SessionResourceError::new(kind)));
+        }
     }
 }

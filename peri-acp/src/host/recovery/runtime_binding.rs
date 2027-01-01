@@ -9,10 +9,9 @@
 use peri_acp_types::event::BackgroundTaskResult;
 use peri_acp_types::tasks::NoopTaskManager;
 use peri_acp_types::thread::{completion_target, AgentStatus, ThreadId, WorkState};
-use peri_agent::session::subagent::TerminalMqRoute;
 use tokio_util::sync::CancellationToken;
 
-use super::super::{activation, AcpServerConfig, SharedSessions};
+use super::super::{AcpServerConfig, SharedSessions};
 use crate::session::RecoveryDelivery;
 
 /// 恢复 child 的父级任务终态；`None`（早失败/结算未提交）按取消收尾。
@@ -23,7 +22,12 @@ pub(in crate::host) enum RecoveryTaskTerminal {
 
 /// 冷恢复的中间线程只结算一次。先保留原提醒，最后一个直属子任务提交终态和
 /// 结果消息后，现有 MQ 监听器会再次检查；此时即使任务运行登记尚未移除也能放行。
-pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id: &str) -> bool {
+///
+/// `Err` 表示查询失败，无法确认是否仍有下级回报；它与「仍有待回报」不同。
+pub(crate) async fn waiting_for_child_results(
+    cfg: &AcpServerConfig,
+    session_id: &str,
+) -> Result<bool, String> {
     has_pending_child_results(
         &cfg.session_manager,
         cfg.session_resources.as_ref(),
@@ -32,52 +36,27 @@ pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id:
     .await
 }
 
+/// 是否仍有应向本线程回报的已恢复下级；查询失败返回 `Err`，不折叠成有待回报。
 pub(crate) async fn has_pending_child_results(
     manager: &crate::session::SessionManager,
     resources: &dyn peri_acp_types::session_resources::SessionResources,
     session_id: &str,
-) -> bool {
-    let Some((thread, children, queue)) = manager.get_session(session_id).and_then(|runtime| {
+) -> Result<bool, String> {
+    let Some((thread, children)) = manager.get_session(session_id).and_then(|runtime| {
         let slot = runtime.recovery_parent.lock();
         slot.as_ref()
             .filter(|delivery| !delivery.children.is_empty())
-            .map(|delivery| {
-                (
-                    runtime.thread_id.clone(),
-                    delivery.children.clone(),
-                    runtime.v2_message_queue.clone(),
-                )
-            })
+            .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
     }) else {
-        return false;
+        return Ok(false);
     };
-    let deadline = tokio::time::Instant::now() + activation::DISPATCH_RECHECK_BUDGET;
     for child in children.iter() {
-        // 结算后可能只剩本次唤醒。短暂失败先退避重读，耗尽预算再交回原监听器。
-        let lookup = activation::checked_dispatch_query(
-            session_id,
-            "recovered child terminal",
-            deadline,
-            || async {
-                match resources.load_session_meta(child).await {
-                    Err(error) if TerminalMqRoute::can_retry(&error) => Err(error),
-                    result => Ok(result),
-                }
-            },
-        )
-        .await;
-        let meta = match lookup {
-            Ok(Ok(meta)) => meta,
-            Ok(Err(error)) => {
-                tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
-                    "recovery: cannot confirm child settlement; retry with session/resume");
-                return true;
-            }
+        let meta = match resources.load_session_meta(child).await {
+            Ok(meta) => meta,
             Err(error) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
-                    "recovery: child settlement lookup deferred to listener");
-                queue.request_recheck();
-                return true;
+                    "recovery: cannot confirm child settlement");
+                return Err(error.to_string());
             }
         };
         // 准入已排除回报环。显式 resume 的收件人可能不是历史父级。
@@ -88,15 +67,15 @@ pub(crate) async fn has_pending_child_results(
         }
         match completion_target(meta.config.as_deref()) {
             Ok(target) if target != thread => continue,
-            Ok(_) => return true,
+            Ok(_) => return Ok(true),
             Err(error) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
-                    "recovery: invalid child route; retry with session/resume");
-                return true;
+                    "recovery: invalid child route");
+                return Err(error.to_string());
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// 恢复 turn 准入后的登记入口：读取该 child 的实际收件人与本轮取消令牌。

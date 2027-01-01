@@ -1,7 +1,8 @@
 //! MQ 监听和恢复协调共用调度入口。请求只是重查提示，调度权来自当前 MQ。
 //! 取得 prompt lock 后还要复核会话代次，避免已消费的消息触发空跑。
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use crate::session::executor::ContinuationRequest;
 use peri_acp_types::cron;
@@ -292,6 +293,19 @@ pub(crate) async fn run_continuation_scheduler(
     task_spawner: HostTaskSpawner,
     shutdown: CancellationToken,
 ) {
+    struct SettleGuard {
+        settling: Arc<Mutex<HashSet<String>>>,
+        session_id: String,
+    }
+    impl Drop for SettleGuard {
+        fn drop(&mut self) {
+            if let Ok(mut settling) = self.settling.lock() {
+                settling.remove(&self.session_id);
+            }
+        }
+    }
+
+    let cancel_settling: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     loop {
         let Some(req) = recv_until_shutdown(&mut rx, &shutdown).await else {
             break;
@@ -315,14 +329,27 @@ pub(crate) async fn run_continuation_scheduler(
         if let Some(cancel) = cancellation {
             // 取消结算无需等下属回报或消费 MQ，也不启动模型。
             let session_id = req.session_id;
+            let inserted = cancel_settling
+                .lock()
+                .map(|mut settling| settling.insert(session_id.clone()))
+                .unwrap_or(true);
+            if !inserted {
+                continue;
+            }
+            let settling = Arc::clone(&cancel_settling);
             let sessions = sessions.clone();
             let locks = prompt_locks.clone();
             let cfg = Arc::clone(&cfg);
+            let spawn_session = session_id.clone();
             if let Err(error) = task_spawner.spawn(
                 HostTaskOwnerKind::Session,
                 HostTaskKind::ContinuationTurn,
                 async move {
                     let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg);
+                    let _guard = SettleGuard {
+                        settling,
+                        session_id: session_id.clone(),
+                    };
                     super::prompt_dispatch::settle_cancelled_recovery(
                         local,
                         &sessions,
@@ -333,23 +360,12 @@ pub(crate) async fn run_continuation_scheduler(
                     .await;
                 },
             ) {
+                if let Ok(mut settling) = cancel_settling.lock() {
+                    settling.remove(&spawn_session);
+                }
                 tracing::warn!(?error, "recovered child cancellation admission failed");
             }
             continue;
-        }
-        match super::activation::mq_allowed_checked(local, &req.session_id).await {
-            Ok(true) => {}
-            Ok(false) => {
-                allow_recovery_readmission(local, &req);
-                continue;
-            }
-            Err(error) => {
-                warn!(session_id = %req.session_id, %error, "continuation eligibility check failed; requesting listener recheck");
-                if let Some(queue) = local.session_manager.v2_queue_for(&req.session_id) {
-                    queue.request_recheck();
-                }
-                continue;
-            }
         }
         let epoch = {
             let mut sessions = sessions.lock().await;
@@ -384,9 +400,23 @@ pub(crate) async fn run_continuation_scheduler(
                 };
                 // 子终态读取可能退避，不能卡住其他会话的调度。
                 let local = environment.as_ref().map(|env| &env.cfg).unwrap_or(&cfg2);
-                if super::recovery::waiting_for_child_results(local, &request.session_id).await {
-                    allow_recovery_readmission(local, &request);
-                    return;
+                match super::recovery::waiting_for_child_results(local, &request.session_id).await {
+                    Ok(true) => {
+                        allow_recovery_readmission(local, &request);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        // 查询失败不等于仍有下级回报；保留重查责任，由锁内资格决定本轮。
+                        tracing::warn!(
+                            session_id = %request.session_id,
+                            %error,
+                            "无法确认下级恢复结算；继续按锁内资格判定并请求重查"
+                        );
+                        if let Some(queue) = local.session_manager.v2_queue_for(&request.session_id) {
+                            queue.request_recheck();
+                        }
+                    }
                 }
                 let session_id = request.session_id;
                 // dispatch_prompt_turn 在获取同一把 prompt lock 后校验 epoch 和

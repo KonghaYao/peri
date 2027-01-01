@@ -59,6 +59,119 @@ async fn offline_recipient_retries_frozen_result_without_running_leaf_again() {
     harness._mock.assert_async().await;
 }
 
+/// 宿主侧存储长期不可用时，离线收件人的终态重试有界返回，不长期占住 prompt/dispatch 锁。
+#[tokio::test]
+async fn offline_recipient_terminal_retry_is_bounded() {
+    let fault = std::sync::Arc::new(RecoveryFault {
+        child: "stuck-leaf".into(),
+        fail_writes: usize::MAX,
+        ..Default::default()
+    });
+    let harness = fault_harness(&fault).await;
+    let root = harness.thread_id.clone();
+    harness.add_child(&root, &fault.child, &root).await;
+    harness.set_working(&fault.child).await;
+    let target = delivery(&root, Some(MessageId::new()));
+    let result = Ok(json!({"stopReason":"end_turn"}));
+    let started = std::time::Instant::now();
+    recovery::deliver_child_turn(
+        &harness.cfg,
+        &harness.sessions,
+        &fault.child,
+        &target,
+        recovery::turn_outcome(&result, Some("recovered")),
+    )
+    .await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "terminal retry must finish within a bounded budget"
+    );
+    let writes = fault.writes.lock().len();
+    assert!(
+        (2..=8).contains(&writes),
+        "terminal settlement retries must be bounded, got {writes} writes"
+    );
+    assert!(parent_notices(&harness, &root).await.is_empty());
+}
+
+/// 普通 prompt 的 MQ 资格查询瞬时失败时，有界重试吸收抖动而不是直接拒绝输入。
+#[tokio::test]
+async fn foreground_prompt_survives_transient_mq_admission_query_failure() {
+    let fault = std::sync::Arc::new(RecoveryFault {
+        fail_mq_headers: std::sync::atomic::AtomicUsize::new(1),
+        ..Default::default()
+    });
+    let harness = fault_harness(&fault).await;
+    let root = harness.thread_id.clone();
+    harness
+        .cfg
+        .session_resources
+        .set_title_if_absent(&root, "fixture session")
+        .await
+        .unwrap();
+    let response = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": root, "message": {"role": "user", "content": "hello"}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .expect("a transient MQ qualification failure must not reject the prompt");
+    assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(
+        fault
+            .mq_header_failures
+            .load(std::sync::atomic::Ordering::Acquire),
+        1
+    );
+    harness._mock.assert_async().await;
+}
+
+/// 资格查询在预算内始终无法回答时降级继续，由随后权威工作意图写入决定成败。
+#[tokio::test]
+async fn foreground_prompt_degrades_when_mq_admission_query_stays_unavailable() {
+    let fault = std::sync::Arc::new(RecoveryFault {
+        // 有界预算（50+100+200+400ms）内共 5 次尝试；耗尽后恢复，证明降级路径。
+        fail_mq_headers: std::sync::atomic::AtomicUsize::new(5),
+        ..Default::default()
+    });
+    let harness = fault_harness(&fault).await;
+    let root = harness.thread_id.clone();
+    harness
+        .cfg
+        .session_resources
+        .set_title_if_absent(&root, "fixture session")
+        .await
+        .unwrap();
+    let response = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": root, "message": {"role": "user", "content": "hello"}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .expect(
+        "an unverifiable admission query must degrade instead of rejecting before writing state",
+    );
+    assert_eq!(response["stopReason"], "end_turn");
+    assert_eq!(
+        fault
+            .mq_header_failures
+            .load(std::sync::atomic::Ordering::Acquire),
+        5,
+        "the bounded admission budget must be exhausted before degrading"
+    );
+    harness._mock.assert_async().await;
+}
+
 #[tokio::test]
 async fn last_worker_wake_survives_a_transient_terminal_read_failure() {
     use peri_acp_types::recovery::SessionRecovery;

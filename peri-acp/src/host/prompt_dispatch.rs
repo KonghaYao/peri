@@ -171,10 +171,27 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             .session_manager
             .v2_queue_for(&prompt_session_id)
             .ok_or_else(|| AcpError::new(-32602, "session runtime not found"))?;
-        Some(queue.activation_ids().await.map_err(|error| {
-            queue.request_recheck();
-            AcpError::new(-32603, format!("MQ admission failed: {error}"))
-        })?)
+        let deadline = tokio::time::Instant::now() + super::activation::DISPATCH_RECHECK_BUDGET;
+        match super::activation::checked_dispatch_query(
+            &prompt_session_id,
+            "mq_foreground",
+            deadline,
+            || queue.activation_ids(),
+        )
+        .await
+        {
+            Ok(ids) => Some(ids),
+            // 资格查询只是准入记录；存储查询失败不能越过工作意图提交直接拒绝用户输入。
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %prompt_session_id,
+                    %error,
+                    "foreground MQ admission query failed; dispatching without recorded inputs"
+                );
+                queue.request_recheck();
+                None
+            }
+        }
     } else {
         None
     };
@@ -597,8 +614,8 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     }
 
     // 启动门和监听器可以同时投递重查提示。监听器先获准并在 Receive 前
-    // 失败时，同一条恢复提醒仍在 MQ，不能按普通早失败清掉 working。
-    // 只在错误路径查询，且不持有 sessions 锁。
+    // 失败时，同一条恢复提醒仍在 MQ，需要保留 working；查询失败是未知，
+    // 不折算为已确认的恢复提醒，只交还监听器重查。
     let listener_recovery = if result.is_err()
         && matches!(origin, PromptOrigin::Continuation { recovery: false })
     {
@@ -609,8 +626,13 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             {
                 Ok(pending) => pending,
                 Err(error) => {
-                    tracing::warn!(%prompt_session_id, %error, "cannot verify recovery after failed dispatch; preserving work intent");
-                    true
+                    tracing::warn!(
+                        %prompt_session_id,
+                        %error,
+                        "cannot verify recovery after failed dispatch; requesting listener recheck"
+                    );
+                    queue.request_recheck();
+                    false
                 }
             },
             None => false,

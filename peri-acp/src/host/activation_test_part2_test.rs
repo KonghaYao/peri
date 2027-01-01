@@ -644,7 +644,7 @@ async fn long_committed_history_can_go_cold_without_disconnecting_the_inbox() {
         state.interaction_gate = environment.interaction_gate();
         state.environment = Some(environment);
     }
-    let payload = PersistedPayload::Message(BaseMessage::human("a".repeat(300_000)));
+    let payload = PersistedPayload::Message(BaseMessage::human("a".repeat(5 * 1024 * 1024)));
     let resources = harness.cfg.session_resources.as_ref();
     resources
         .append_history(id, std::slice::from_ref(&payload))
@@ -845,4 +845,35 @@ async fn independent_monitor_keeps_its_route_without_holding_the_test_report_ope
     .unwrap();
     assert_eq!(snapshot["unsettled"], 1);
     assert_eq!(snapshot["retained"], true);
+}
+
+/// 普通长历史（旧 256KiB 门槛之上、新门槛之下）的成功 turn 不卸载热态上下文。
+#[tokio::test]
+#[serial]
+async fn ordinary_long_history_stays_resident_below_defer_threshold() {
+    use crate::host::prompt::defer_long_context;
+    use crate::host::ContextOwnership;
+    use peri_acp_types::store::PersistedPayload;
+    let harness = ActivationHarness::new().await;
+    let id = &harness.session_id;
+    let (generation, structure) = {
+        let mut sessions = harness.sessions.lock().await;
+        let state = sessions.get_mut(id).unwrap();
+        state.context_ownership = ContextOwnership::Resident;
+        state.history_payloads = vec![PersistedPayload::Message(BaseMessage::human(
+            "a".repeat(300_000),
+        ))];
+        (state.session_generation, state.structure_version)
+    };
+    defer_long_context(&harness.sessions, id, generation, structure).await;
+    let sessions = harness.sessions.lock().await;
+    assert!(
+        sessions[id].owns_effective_context(),
+        "history below the raised threshold must stay resident"
+    );
+    drop(sessions);
+    harness
+        .cfg
+        .session_manager
+        .pre_close_session(&harness.session_id);
 }
