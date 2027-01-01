@@ -148,6 +148,33 @@ async fn unresolved_mcp_dispatch_stops_active_recovery_without_scheduling_anothe
 }
 
 #[tokio::test]
+async fn empty_end_turn_model_error_schedules_recovery_instead_of_stopping_active_goal() {
+    let reasoning = crate::agent::react::Reasoning::with_answer("", "");
+    let error = AgentError::ModelError(
+        reasoning
+            .completion_error()
+            .expect("empty end turn must still surface an error"),
+    );
+    assert!(!error_to_model_error(&error).is_terminal_provider_failure());
+    assert_eq!(
+        crate::goal::goal_recovery_reason(&error),
+        Some("model_error")
+    );
+    let concrete = recording_controller();
+    let controller: Arc<dyn crate::goal::GoalController> = concrete.clone();
+    crate::goal::schedule_goal_recovery_after_error(Some(&controller), &error, false).await;
+    assert_eq!(concrete.recoveries.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.stops.load(Ordering::Relaxed), 0);
+}
+
+fn error_to_model_error(error: &AgentError) -> &peri_model::ModelError {
+    let AgentError::ModelError(error) = error else {
+        panic!("expected model error");
+    };
+    error
+}
+
+#[tokio::test]
 async fn test_terminal_model_error_schedules_goal_recovery() {
     let concrete = recording_controller();
     let controller: Arc<dyn crate::goal::GoalController> = concrete.clone();

@@ -286,7 +286,7 @@ impl Reasoning {
     /// A completed transport can still describe a filtered or incomplete turn.
     /// Such a response cannot authorize tools or acknowledge the input.
     pub(crate) fn completion_error(&self) -> Option<peri_model::ModelError> {
-        use peri_model::{ModelError, ProtocolErrorKind::ProviderTerminal};
+        use peri_model::{ModelError, ProtocolErrorKind, ProtocolErrorKind::ProviderTerminal};
         match &self.stop_reason {
             StopReason::Other { value } => Some(
                 ModelError::protocol_with_summary(
@@ -301,7 +301,7 @@ impl Reasoning {
                     && !self.has_visible_answer() =>
             {
                 Some(ModelError::protocol_with_summary(
-                    ProviderTerminal,
+                    ProtocolErrorKind::Provider,
                     "Model ended the turn without an answer or tool call",
                 ))
             }

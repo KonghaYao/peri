@@ -937,6 +937,117 @@ fn local_interruption_is_not_evidence_that_a_dispatched_mcp_write_stopped() {
     }
 }
 
+#[test]
+fn guard_calls_skip_declared_read_only_tools() {
+    struct GuardTool {
+        name: &'static str,
+        read_only: bool,
+    }
+    #[async_trait::async_trait]
+    impl BaseTool for GuardTool {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn mcp_server_name(&self) -> Option<&str> {
+            Some("peri")
+        }
+        fn may_have_side_effects(&self) -> bool {
+            !self.read_only
+        }
+        async fn invoke(
+            &self,
+            _: serde_json::Value,
+            _: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(String::new())
+        }
+    }
+    let tools: HashMap<String, Arc<dyn BaseTool>> = HashMap::from([
+        (
+            "read".into(),
+            Arc::new(GuardTool {
+                name: "Read",
+                read_only: true,
+            }) as Arc<dyn BaseTool>,
+        ),
+        (
+            "write".into(),
+            Arc::new(GuardTool {
+                name: "Write",
+                read_only: false,
+            }) as Arc<dyn BaseTool>,
+        ),
+    ]);
+    let read_only_batch = vec![ToolCall::new("read", "Read", serde_json::json!({}))];
+    assert!(super::guard_calls(&read_only_batch, &tools).is_empty());
+    let mixed = vec![
+        ToolCall::new("read", "Read", serde_json::json!({})),
+        ToolCall::new("write", "Write", serde_json::json!({})),
+    ];
+    assert_eq!(
+        super::guard_calls(&mixed, &tools),
+        vec![("peri", "Write", "write")]
+    );
+}
+
+#[tokio::test]
+async fn read_only_cancel_is_not_marked_unknown_or_append_write_warning() {
+    struct ReadOnlyProbe;
+    #[async_trait::async_trait]
+    impl BaseTool for ReadOnlyProbe {
+        fn name(&self) -> &str {
+            "Read"
+        }
+        fn description(&self) -> &str {
+            "read-only cancel probe"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+        fn mcp_server_name(&self) -> Option<&str> {
+            Some("peri")
+        }
+        fn may_have_side_effects(&self) -> bool {
+            false
+        }
+        async fn invoke(
+            &self,
+            _: serde_json::Value,
+            ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            ctx.cancellation.cancel();
+            std::future::pending().await
+        }
+    }
+    let ctx = make_test_ctx();
+    let invocation = make_invocation(&ctx);
+    let targets = HashMap::from([("id".into(), Arc::new(ReadOnlyProbe) as Arc<dyn BaseTool>)]);
+    let results = super::dispatch_concurrent(
+        &invocation,
+        Some(invocation.require_turn("read-only cancel test").unwrap()),
+        &[ToolCall::new("id", "Read", serde_json::json!({}))],
+        &HashMap::new(),
+        &targets,
+        &ctx.runtime.tool_catalog.snapshot(),
+        &CancellationToken::new(),
+        &BaseMessage::ai("call"),
+        None,
+    )
+    .await;
+    let failure = results[0].as_ref().unwrap_err();
+    assert_eq!(failure.error.code, EffectiveToolErrorCode::Cancelled);
+    assert_eq!(
+        failure.execution.as_ref().unwrap().status,
+        crate::tools::ToolExecutionStatus::Cancelled
+    );
+}
+
 #[tokio::test]
 async fn cancelled_mcp_is_unknown_only_after_entering_the_target() {
     use crate::tools::ToolExecutionStatus::{Cancelled, Unknown};

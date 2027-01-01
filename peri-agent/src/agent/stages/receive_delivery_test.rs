@@ -22,6 +22,36 @@ fn make_context() -> StageContext {
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
+#[test]
+fn unavailable_reminder_flags_treat_reminder_as_active() {
+    use peri_acp_types::session_resources::{SessionResourceError, SessionResourceErrorKind};
+    use peri_acp_types::store::MessageFlags;
+    let id = crate::messages::MessageId::new();
+    let missing: Result<std::collections::HashMap<_, MessageFlags>, SessionResourceError> =
+        Ok(Default::default());
+    assert!(super::already_present_mirror(&missing, id));
+    let Ok(mut excluded) = missing else {
+        unreachable!();
+    };
+    excluded.insert(
+        id,
+        MessageFlags {
+            excluded: true,
+            ..Default::default()
+        },
+    );
+    assert!(!super::already_present_mirror(&Ok(excluded), id));
+    let error = Err(SessionResourceError::new(
+        SessionResourceErrorKind::Unavailable {
+            detail: "flags unavailable".into(),
+        },
+    ));
+    assert!(
+        super::already_present_mirror(&error, id),
+        "flags query failure must mirror instead of dropping the reminder"
+    );
+}
+
 /// 与生产同形：MQ 绑定真实资源与 thread，transcript 也绑定同一份持久化。
 fn make_bound_context(bound: &TestSession) -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");

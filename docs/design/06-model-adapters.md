@@ -32,7 +32,7 @@ Agent 的模型桥将历史、工具定义及 system prompt 组成 `ModelRequest
 | Responses 达到输出上限 | 仅明确的 `response.incomplete` / `max_output_tokens` 可投影已完成 items、部分正文与严格 usage。有完整工具调用时使用 ToolUse，否则为 MaxTokens，后续处理仍受预算限制。 |
 | 正常完成或取消 | 已有明确协议完成证据时只发一次 Completed。无效 EOF 或取消不能伪造 Completed。流持有父取消令牌的 child，停止本流不反向取消整个会话。 |
 
-普通限流和临时过载仍按原预算重试。明确的 `ProviderTerminal` 也会停止 Active Goal 已安排的周期恢复，目标状态保持不变。[配额与重试测试](../../peri-model/src/runtime/stream_test.rs) · [Goal 恢复测试](../../peri-acp/src/session/goal_state/mod_test.rs)
+普通限流和临时过载仍按原预算重试。明确的 `ProviderTerminal`（含 content_filter/refusal 与不完整 ToolUse 拒绝）也会停止 Active Goal 已安排的周期恢复，目标状态保持不变；空或仅推理的 EndTurn 仍报模型错误，但按可恢复错误交给 Goal 恢复。[配额与重试测试](../../peri-model/src/runtime/stream_test.rs) · [Goal 恢复测试](../../peri-acp/src/session/goal_state/mod_test.rs)
 
 重试和观测保留底层失败原因；观测投影按级别、大小边界截断并标明截断。诊断策略服从 [架构契约](../standards/architecture-contracts.md)。新增 adapter 应在工厂显式注册，核对失败、中断、历史切换以及最后发出的原生请求。[重试实现](../../peri-model/src/runtime/retry.rs) · [Responses 流边界测试](../../peri-model/src/openai_responses/stream_incomplete_test.rs)
 

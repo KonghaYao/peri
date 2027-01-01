@@ -333,6 +333,16 @@ impl BaseTool for McpToolBridge {
         None
     }
 
+    fn may_have_side_effects(&self) -> bool {
+        // Only builtin declarations known to be recomputable are read-only;
+        // external MCP servers keep the conservative default.
+        !matches!(
+            self.context_retention(),
+            peri_agent::tools::ContextRetention::Recomputable
+                | peri_agent::tools::ContextRetention::ArchiveRead
+        )
+    }
+
     fn visible_to_model(&self) -> bool {
         self.model_visible
     }

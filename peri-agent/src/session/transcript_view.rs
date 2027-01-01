@@ -115,6 +115,12 @@ impl MessageTranscript {
         self.flags_ref(id).is_some_and(|flags| flags.excluded)
     }
 
+    /// Cache a known-excluded reminder identity so duplicate deliveries do not
+    /// query storage again for a reminder whose hot entry was never restored.
+    pub fn remember_excluded(&mut self, id: MessageId) {
+        self.flags.entry(id).or_default().excluded = true;
+    }
+
     /// 该消息是否带有旧版投影的截断标记（不克隆 flags）。
     #[must_use]
     pub fn is_truncated(&self, id: MessageId) -> bool {
