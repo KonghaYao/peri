@@ -259,14 +259,18 @@ async fn steer_managed_turn_schedules_continuation_without_second_dispatch() {
                     .count()
                     == 1
             };
-            if staged_once && queue.is_empty().await.expect("test MQ len") {
+            let delivered =
+                mailbox.snapshot().await.terminal_items.iter().any(|item| {
+                    item.input_id == INPUT_ID && item.state == UserInputState::Delivered
+                });
+            if staged_once && queue.is_empty().await.expect("test MQ len") && delivered {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("首次点击后必须自动续跑：MQ 清空且 steer 文本恰好写入历史一次");
+    .expect("首次点击后必须自动续跑：MQ 清空、steer 文本恰好写入历史一次且输入已交付");
 
     assert!(
         observed.lock().unwrap().iter().any(|steering| *steering),
