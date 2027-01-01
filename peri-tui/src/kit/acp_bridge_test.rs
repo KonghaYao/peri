@@ -900,6 +900,22 @@ async fn test_hitl_bridge_drops_unowned_events_before_all_side_effects() {
     *VIEW_MODELS.state().write() = old_view;
 }
 
+#[test]
+fn test_compact_lifecycle_events_are_scoped_to_active_session() {
+    let scheduled = AcpEventData::CompactScheduled {
+        strategy: "async".into(),
+    };
+    let ended = AcpEventData::CompactEnded {
+        strategy: "async".into(),
+        outcome: "failed".into(),
+    };
+    for event in [&scheduled, &ended] {
+        assert!(super::accepts_event_session(event, "s1", "s1", false));
+        assert!(!super::accepts_event_session(event, "s1", "s2", false));
+        assert!(!super::accepts_event_session(event, "s1", "s2", true));
+    }
+}
+
 #[path = "acp_bridge_ask_user_test.rs"]
 mod ask_user_tests;
 

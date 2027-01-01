@@ -108,8 +108,20 @@ pub enum AcpEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_failure: Option<peri_acp_types::error::SafeSubagentFailure>,
     },
+    /// Background summary generation started (kept apart from publish-phase CompactStarted)
+    CompactScheduled {
+        /// 实际采用的压缩策略（snake_case wire string）。
+        strategy: String,
+    },
     /// Context compaction started
     CompactStarted,
+    /// Context compaction ended without commit (failure/cancel/deferral)
+    CompactEnded {
+        /// 实际采用的压缩策略（snake_case wire string）。
+        strategy: String,
+        /// 结束语义（CompactOutcome 的 snake_case wire string）。
+        outcome: String,
+    },
     /// Context compaction completed（状态重建信号 + TUI 展示信息）
     CompactCompleted {
         summary: String,

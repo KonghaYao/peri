@@ -529,3 +529,354 @@ async fn test_compact_turndone_keeps_window_without_reload() {
 }
 
 use crate::kit::atoms::{THREAD_LOAD_TX, VIEW_MODELS, ViewModelsSnapshot};
+
+fn compact_test_state() -> BridgeState {
+    let mut state = super::super::make_fold_test_state();
+    state.active_session_id = "test-session".to_string();
+    state.phase = SessionPhase::PromptRunning;
+    state
+}
+
+fn current_note_texts(state: &mut BridgeState) -> Vec<String> {
+    state
+        .current_turn
+        .view_models()
+        .iter()
+        .filter_map(|unit| match unit {
+            TuiRenderUnit::TuiSystemNote(note) => Some(note.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn all_note_texts(state: &mut BridgeState) -> Vec<String> {
+    let mut texts: Vec<String> = state
+        .committed
+        .iter()
+        .filter_map(|unit| match unit {
+            TuiRenderUnit::TuiSystemNote(note) => Some(note.text.clone()),
+            _ => None,
+        })
+        .collect();
+    texts.extend(current_note_texts(state));
+    texts
+}
+
+fn async_completed(tokens: u64) -> AcpEventData {
+    AcpEventData::CompactCompleted {
+        summary: String::new(),
+        messages: Vec::new(),
+        trigger: "auto".into(),
+        strategy: "async".into(),
+        affected_count: 5,
+        estimated_tokens_saved: tokens,
+        files: vec![],
+        skills: vec![],
+    }
+}
+
+#[test]
+#[serial]
+fn test_compact_scheduled_shows_compacting_row_and_completed_replaces_it() {
+    let mut state = compact_test_state();
+    let compacting = crate::i18n::tr("app-compact-compressing");
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec![compacting.clone()]);
+
+    // 复用同一在途任务的重复事件不得堆叠多行。
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec![compacting.clone()]);
+
+    super::dispatch_and_notify(&mut state, &async_completed(777));
+    let notes = current_note_texts(&mut state);
+    assert_eq!(notes.len(), 1, "完成应替换压缩中行: {notes:?}");
+    assert!(
+        !notes[0].contains(&compacting),
+        "压缩中行应被移除: {}",
+        notes[0]
+    );
+    assert!(
+        notes[0].contains("777"),
+        "完成提示应含真实节省估算: {}",
+        notes[0]
+    );
+}
+
+#[test]
+#[serial]
+fn test_compact_started_keeps_legacy_behavior_without_compacting_row() {
+    let mut state = compact_test_state();
+    let compacting = crate::i18n::tr("app-compact-compressing");
+
+    // 发布阶段 CompactStarted 不单独注入压缩中行：旧端（只发 CompactStarted）
+    // 失败时不产生悬挂状态；缺失调度事件时安全降级为仅显示完成提示。
+    super::dispatch_and_notify(&mut state, &AcpEventData::CompactStarted);
+    assert!(current_note_texts(&mut state).is_empty());
+    assert_eq!(state.phase, SessionPhase::PromptRunning);
+
+    // 正常新链路：调度行已存在时 CompactStarted 不重复注入。
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::CompactStarted);
+    assert_eq!(current_note_texts(&mut state), vec![compacting]);
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactEnded {
+            strategy: "async".into(),
+            outcome: "failed".into(),
+        },
+    );
+    assert!(current_note_texts(&mut state).is_empty());
+}
+
+#[test]
+#[serial]
+fn test_compact_ended_clears_compacting_row_for_failure_and_cancel() {
+    for outcome in ["failed", "interrupted", "deferred"] {
+        let mut state = compact_test_state();
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::CompactScheduled {
+                strategy: "async".into(),
+            },
+        );
+        assert_eq!(current_note_texts(&mut state).len(), 1);
+
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::CompactEnded {
+                strategy: "async".into(),
+                outcome: outcome.into(),
+            },
+        );
+        assert!(
+            current_note_texts(&mut state).is_empty(),
+            "outcome={outcome} 应清除压缩中行"
+        );
+
+        // 无前置 Scheduled 的终态（事件缺失）也必须安全收敛。
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::CompactEnded {
+                strategy: "async".into(),
+                outcome: outcome.into(),
+            },
+        );
+        assert!(current_note_texts(&mut state).is_empty());
+    }
+}
+
+#[test]
+#[serial]
+fn test_compacting_row_persists_across_turn_and_clears_from_committed() {
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert!(current_note_texts(&mut state).is_empty());
+    assert!(
+        state.committed.iter().any(
+            |unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        ),
+        "TurnDone 应把压缩中行归档进 committed"
+    );
+
+    super::dispatch_and_notify(&mut state, &async_completed(1234));
+    let notes = all_note_texts(&mut state);
+    assert!(
+        notes.iter().all(|text| !text.contains(&compacting)),
+        "完成应从 committed 清除压缩中行: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|text| text.contains("1234")),
+        "完成提示应落在当前视图: {notes:?}"
+    );
+}
+
+#[test]
+#[serial]
+fn test_compacting_row_in_committed_clears_on_failure() {
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert!(
+        all_note_texts(&mut state)
+            .iter()
+            .any(|text| text.contains(&compacting))
+    );
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactEnded {
+            strategy: "async".into(),
+            outcome: "failed".into(),
+        },
+    );
+    assert!(all_note_texts(&mut state).is_empty());
+}
+
+#[test]
+#[serial]
+fn test_compacting_row_is_removed_with_history_window_enabled() {
+    use crate::kit::history_window::{HistoryWindow, HistoryWindowConfig, WindowIdentity};
+
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    state.window = HistoryWindow::new(HistoryWindowConfig::enabled());
+    state
+        .window
+        .begin_window(WindowIdentity::new("test-session", "gen-1", 1, "snap-1"));
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert!(
+        state.committed.iter().any(
+            |unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        )
+    );
+
+    super::dispatch_and_notify(&mut state, &async_completed(55));
+    assert!(
+        state.committed.iter().all(
+            |unit| !matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        ),
+        "窗口开启时也应移除已归档的压缩中行"
+    );
+    assert!(
+        all_note_texts(&mut state)
+            .iter()
+            .any(|text| text.contains("55"))
+    );
+}
+
+#[test]
+#[serial]
+fn test_rewind_and_agent_failure_clear_compacting_row() {
+    let compacting = crate::i18n::tr("app-compact-compressing");
+
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::RewindCompleted {
+            messages: vec![serde_json::json!({
+                "role": "user",
+                "id": "m1",
+                "content": "kept",
+            })],
+        },
+    );
+    assert!(
+        all_note_texts(&mut state)
+            .iter()
+            .all(|text| !text.contains(&compacting)),
+        "回退应清除压缩中行"
+    );
+
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::AgentExecutionFailed {
+            message: "provider down".into(),
+        },
+    );
+    let notes = all_note_texts(&mut state);
+    assert!(
+        notes.iter().all(|text| !text.contains(&compacting)),
+        "执行失败应清除压缩中行: {notes:?}"
+    );
+    assert!(notes.iter().any(|text| text.contains("provider down")));
+}
+
+#[test]
+#[serial]
+fn test_compacting_row_does_not_block_zero_output_rollback() {
+    if let Some(mu) = crate::kit::atoms::INPUT_RESTORE_TEXT.get() {
+        mu.lock().take();
+    }
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::LocalUserBubble {
+            text: "A".into(),
+            attachments: Vec::new(),
+        },
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::PromptSubmitted { request_id: None },
+    );
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::TurnInterrupted {
+            reason: "user cancelled".into(),
+            request_id: None,
+        },
+    );
+    assert!(
+        state.committed.is_empty(),
+        "压缩中行不应阻止零产出回滚移除用户气泡"
+    );
+    assert_eq!(
+        crate::kit::atoms::INPUT_RESTORE_TEXT
+            .get()
+            .and_then(|mu| mu.lock().clone())
+            .as_deref(),
+        Some("A"),
+        "压缩中行不应阻止恢复提交文本"
+    );
+    // 普通取消不拥有后台摘要任务：压缩中行仍保留。
+    assert_eq!(
+        current_note_texts(&mut state),
+        vec![crate::i18n::tr("app-compact-compressing")]
+    );
+}

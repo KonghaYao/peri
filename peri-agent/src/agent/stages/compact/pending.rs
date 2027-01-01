@@ -13,6 +13,8 @@ use crate::agent::compact_v2::{
     selection::{RejectedRanges, Retention, Segment},
     CompactConfig,
 };
+use crate::agent::events::CompactStrategy;
+use crate::agent::events_v2::ObserveEvent;
 use crate::agent::model_call::ScopedModel;
 use crate::agent::stages::StageContext;
 use crate::error::{AgentError, AgentResult};
@@ -95,11 +97,15 @@ impl PendingCompact {
     }
 
     /// Explicit session invalidation. The normal turn Stop does not own this job.
-    pub fn cancel(&self) {
+    ///
+    /// Returns whether an unpublished job was discarded so callers with a
+    /// session event outlet can notify the client to clear its compacting row.
+    pub fn cancel(&self) -> bool {
         let mut state = self.state.lock();
         state.epoch = state.epoch.wrapping_add(1);
-        state.job.take();
+        let discarded = state.job.take().is_some();
         state.rejected = Arc::default();
+        discarded
     }
 
     pub(super) fn validate(&self, job: &Job) -> AgentResult<()> {
@@ -208,6 +214,16 @@ impl PendingCompact {
             .map_err(|_| AgentError::LlmError("background compact timed out".into()))?
         });
         tracing::debug!(step, operation, "scheduled asynchronous compact");
+        // CompactScheduled must be emitted before the job becomes visible so a
+        // follow-up publish (CompactStarted) can never be observed first.
+        ctx.runtime
+            .event_bus
+            .emit_observe(ObserveEvent::CompactScheduled {
+                attempt_id: ctx.attempt_id().clone(),
+                agent_id: ctx.session.agent_id,
+                step,
+                strategy: CompactStrategy::Async,
+            });
         state.job = Some(Job {
             session,
             epoch,

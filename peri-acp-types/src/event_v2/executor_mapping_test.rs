@@ -539,6 +539,50 @@ fn test_observe_llm_call_start_maps_with_messages_tools() {
 }
 
 #[test]
+fn test_observe_compact_scheduled_maps_to_executor() {
+    let (attempt_id, agent_id) = ids();
+    let o = ObserveEvent::CompactScheduled {
+        attempt_id,
+        agent_id,
+        step: 4,
+        strategy: crate::event::CompactStrategy::Async,
+    };
+    match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
+        ExecutorEvent::CompactScheduled {
+            step,
+            strategy,
+            trigger,
+            ..
+        } => {
+            assert_eq!(step, 4);
+            assert_eq!(strategy, crate::event::CompactStrategy::Async);
+            assert_eq!(trigger, CompactTrigger::Auto);
+        }
+        _ => panic!("应为 CompactScheduled"),
+    }
+}
+
+#[test]
+fn test_observe_compact_ended_maps_to_executor() {
+    let (attempt_id, agent_id) = ids();
+    let o = ObserveEvent::CompactEnded {
+        attempt_id,
+        agent_id,
+        step: 4,
+        strategy: crate::event::CompactStrategy::Async,
+        outcome: crate::compact::CompactOutcome::Interrupted,
+        deferral: None,
+    };
+    match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
+        ExecutorEvent::CompactEnded { strategy, outcome } => {
+            assert_eq!(strategy, crate::event::CompactStrategy::Async);
+            assert_eq!(outcome, crate::compact::CompactOutcome::Interrupted);
+        }
+        _ => panic!("应为 CompactEnded"),
+    }
+}
+
+#[test]
 fn test_observe_messages_compacted_maps() {
     let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::MessagesCompacted {

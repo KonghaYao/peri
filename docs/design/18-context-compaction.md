@@ -34,11 +34,18 @@
 
 ## 生成、发布与让出
 
-1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、版本、相邻边界和有效前缀。执行器仅收到选段副本与生成配置，不持有历史写入权。跳过和生成期间都不会预写占位行。
+1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、版本、相邻边界和有效前缀。执行器仅收到选段副本与生成配置，不持有历史写入权。跳过和生成期间都不会在 transcript 预写占位行；TUI 的压缩中提示只是本地展示层状态，不进入历史。
 2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
 3. 发布前重查归属、配置、区间、边界、保护和工具配对。允许无关的尾部追加。内容改变、任务失效、回退、空摘要或加入续接提示后没有净节省，均保留原内容。已发出的请求继续持有原快照。
 4. [Transcript](../../peri-agent/src/session/transcript/message_transcript.rs) 等待已有写入后提交摘要消息和替换关系。确认提交后才更新热态、释放已归档的自有正文并重建索引。结果不确定时必须重载。易失会话仍保留被排除的原文。
 5. [Runtime](../../peri-agent/src/agent/stages/compact/runtime.rs) 保留受阻请求的执行身份、Loop 入口已获准的输入 ID 和已耗迭代预算。停止当前请求撤销续跑，回退和关闭使任务失效。若重算后的实际估计值严格下降，无论仍超窗还是仍高于目标水位，都可继续选择另一段历史，已经发布的摘要不会被再次选取。普通摘要结果只在可发布的执行边界处理，不单独启动推理。会话结束当前轮时尚未完成的工作可在下一次进入同一会话时发布；收尾发布后若仍高于目标水位，已启动的后续后台工作同样留待下一次进入时继续。
+
+## 压缩中状态与可观察事件
+
+- `PendingCompact` 成功调度新的后台摘要任务时发出 `CompactScheduled`（`peri/agent_event` 为 `compact_scheduled`）；复用已有在途任务、调度失败、取消或没有安全选段时不重发。它与提交发布阶段才发出的 `CompactStarted` 区分：Langfuse compact span 仍以发布阶段为起点，`CompactScheduled` 只驱动客户端的压缩中状态。
+- 提交成功发 `MessagesCompacted`（客户端 `compact_completed`）；未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
+- TUI 在消息流/当前回合的 SystemNote 区域显示一条本地压缩中行（`app-compact-compressing`，按稳定内容标记识别，不进入 transcript）。`compact_completed` 清除该行并显示完成提示，`compact_ended`、回退、执行失败或会话重置清除该行。仅收到发布阶段 `CompactStarted`（旧端或调度事件缺失）时不注入该行，安全降级为只显示既有完成提示。
+- 后台任务跨 turn 存活，其压缩中行随 turn 结束归档到已提交展示区并保持可见，直到上述终态事件到达。事件出口按 turn 订阅，不跨 turn 保留发送权：若任务在 turn 结束后失败/超时，其终态在下一次进入同一会话的 Compact 边界发布时以 `CompactEnded` 收敛；期间回退、`/clear` 或会话重置会直接清除该行。
 
 ## 存储、fork 与 rewind
 

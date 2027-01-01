@@ -339,7 +339,25 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
                 .count();
             if result.history_replaced_by_compaction || result.messages.len() < original_messages {
                 if let Some(pending) = ctx.pending_compact.as_ref() {
-                    pending.cancel();
+                    if pending.cancel() {
+                        if let Err(error) = event_sink
+                            .push_event(
+                                &ctx.session_id,
+                                &ExecutorEvent::CompactEnded {
+                                    strategy: peri_acp_types::event::CompactStrategy::Async,
+                                    outcome: peri_acp_types::compact::CompactOutcome::Interrupted,
+                                },
+                                0,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                session_id = %ctx.session_id,
+                                %error,
+                                "failed to emit CompactEnded after cancelling pending compact"
+                            );
+                        }
+                    }
                 }
             }
             return *result;

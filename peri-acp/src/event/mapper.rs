@@ -310,8 +310,10 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32, caps: &PeriCaps) ->
         | ExecutorEvent::BackgroundTaskCompleted(_)
         | ExecutorEvent::SubagentStarted { .. }
         | ExecutorEvent::SubagentStopped { .. }
+        | ExecutorEvent::CompactScheduled { .. }
         | ExecutorEvent::CompactStarted { .. }
         | ExecutorEvent::SystemReminder { .. }
+        | ExecutorEvent::CompactEnded { .. }
         | ExecutorEvent::CompactCompleted { .. }
         | ExecutorEvent::RewindCompleted { .. }
         | ExecutorEvent::AgentExecutionFailed { .. }

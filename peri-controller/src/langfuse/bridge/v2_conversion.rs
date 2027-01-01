@@ -97,6 +97,8 @@ impl UnifiedLangfuseEvent {
                 step,
                 body,
             }),
+            // 后台摘要调度开始只驱动客户端压缩中状态；compact span 仍以发布阶段的 CompactStarted 为起点。
+            ObserveEvent::CompactScheduled { .. } => None,
             ObserveEvent::CompactStarted { strategy, .. } => {
                 Some(UnifiedLangfuseEvent::CompactStarted {
                     strategy,

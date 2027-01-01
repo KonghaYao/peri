@@ -549,3 +549,28 @@ async fn reliable_state_waiter_reports_receiver_closed() {
     assert_eq!(bus.health().state_dropped, 1);
     assert!(bus.health().dirty);
 }
+
+#[tokio::test]
+async fn observe_compact_scheduled_is_delivered_on_observe_layer() {
+    let (bus, mut handles) = EventBus::new(EventBusConfig::default());
+    let (attempt_id, agent_id) = make_ids();
+    bus.emit_observe(ObserveEvent::CompactScheduled {
+        attempt_id: attempt_id.clone(),
+        agent_id,
+        step: 2,
+        strategy: crate::event::CompactStrategy::Async,
+    });
+    let received = handles
+        .try_observe()
+        .expect("CompactScheduled 应经观测层广播送达");
+    assert_eq!(received.attempt_id(), &attempt_id);
+    assert_eq!(received.agent_id(), agent_id);
+    assert!(matches!(
+        received,
+        ObserveEvent::CompactScheduled {
+            step: 2,
+            strategy: crate::event::CompactStrategy::Async,
+            ..
+        }
+    ));
+}

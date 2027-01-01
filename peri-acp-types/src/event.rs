@@ -761,7 +761,20 @@ pub enum ExecutorEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_failure: Option<crate::error::SafeSubagentFailure>,
     },
-    /// 上下文压缩开始
+    /// 后台异步摘要已调度成功并开始生成（与发布阶段 CompactStarted 区分）
+    CompactScheduled {
+        /// 所属 Turn ID
+        attempt_id: String,
+        /// 触发压缩的 Agent ID
+        agent_id: String,
+        /// 当前 ReAct 步数
+        step: usize,
+        /// 压缩策略
+        strategy: CompactStrategy,
+        /// 压缩触发方式
+        trigger: CompactTrigger,
+    },
+    /// 上下文压缩开始（进入提交发布阶段）
     CompactStarted {
         /// 所属 Turn ID
         attempt_id: String,
@@ -773,6 +786,13 @@ pub enum ExecutorEvent {
         strategy: CompactStrategy,
         /// 压缩触发方式
         trigger: CompactTrigger,
+    },
+    /// 上下文压缩未提交结束（失败/取消/延后），关闭客户端的压缩中状态
+    CompactEnded {
+        /// 实际采用的压缩策略
+        strategy: CompactStrategy,
+        /// 结束语义（Failed / Interrupted / Deferred 等）
+        outcome: crate::compact::CompactOutcome,
     },
     /// 上下文压缩完成（状态重建信号 + TUI 展示信息）
     CompactCompleted {
