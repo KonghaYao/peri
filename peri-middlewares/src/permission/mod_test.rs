@@ -516,7 +516,11 @@ async fn test_process_batch_broker_timeout_returns_one_result_per_call() {
 
     let mw = PermissionMiddleware::new(Arc::new(HangingBroker), default_requires_approval)
         .with_broker_timeout(std::time::Duration::from_millis(50));
-    let calls = vec![make_tool_call("Bash"), make_tool_call("Write")];
+    let calls = vec![
+        make_tool_call("Bash"),
+        make_tool_call("Read"),
+        make_tool_call("Write"),
+    ];
 
     let mut state = approval_state();
     let results = mw.before_tools_batch(&mut state, &calls).await;
@@ -525,6 +529,13 @@ async fn test_process_batch_broker_timeout_returns_one_result_per_call() {
     {
         let paired_results = results.iter().zip(calls.iter());
         for (result, call) in paired_results {
+            if call.name == "Read" {
+                assert!(
+                    result.is_ok(),
+                    "免审批工具不得因同批审批超时被连带拒绝: {result:?}"
+                );
+                continue;
+            }
             match result {
                 Err(AgentError::ToolRejected { tool, reason, .. }) => {
                     assert_eq!(tool, &call.name, "拒绝必须归属原调用，不串线");

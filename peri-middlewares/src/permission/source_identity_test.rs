@@ -484,3 +484,90 @@ async fn an_undeclared_server_does_not_trigger_the_broker_for_the_same_tool_name
     assert!(results[0].is_ok(), "{:?}", results[0]);
     assert_eq!(broker.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+/// scope-only 实例只约束声明范围内的外部 MCP：Default/Auto/AcceptEdit 下
+/// 本地敏感工具仍按子链基线放行，不因无 broker 被连带拒绝。
+#[tokio::test]
+async fn scope_only_passes_non_scoped_local_tools_in_every_mode() {
+    for mode in [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdit,
+        PermissionMode::AutoMode,
+        PermissionMode::Bypass,
+    ] {
+        let shared = SharedPermissionMode::new(mode);
+        shared.set_mcp_approval_servers(["declared".to_owned()]);
+        let mw = PermissionMiddleware::with_scope_only(shared);
+        for tool in ["Bash", "Write", "Edit"] {
+            let call = make_tool_call(tool);
+            let results = mw
+                .process_batch_with_origins(&[call], &[None], Some(&test_owner()), None)
+                .await;
+            assert!(
+                results[0].is_ok(),
+                "{mode:?} {tool} 不应被 scope-only 拒绝: {:?}",
+                results[0]
+            );
+        }
+    }
+}
+
+/// 命中声明范围的外部 MCP 在无 broker 时所有模式都 fail-closed（含 AcceptEdit）。
+#[tokio::test]
+async fn scope_only_denies_scoped_external_mcp_in_every_mode() {
+    for mode in [
+        PermissionMode::Default,
+        PermissionMode::AcceptEdit,
+        PermissionMode::AutoMode,
+        PermissionMode::Bypass,
+    ] {
+        let shared = SharedPermissionMode::new(mode);
+        shared.set_mcp_approval_servers(["declared".to_owned()]);
+        let mw = PermissionMiddleware::with_scope_only(shared);
+        let call = make_tool_call("mcp__declared__write");
+        let results = mw
+            .process_batch_with_origins(
+                &[call],
+                &[bound_origin("declared", "write")],
+                Some(&test_owner()),
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                &results[0],
+                Err(AgentError::ToolRejected {
+                    cause: peri_acp_types::error::ToolRejectionCause::PolicyDenied,
+                    ..
+                })
+            ),
+            "{mode:?} 范围内调用必须 PolicyDenied: {:?}",
+            results[0]
+        );
+    }
+}
+
+/// AcceptEdit 下声明范围的外部 MCP 也必须先走审批，不得被编辑/模式分支放行。
+#[tokio::test]
+async fn accept_edit_asks_the_broker_for_scoped_external_mcp() {
+    let broker = Arc::new(CountingBroker(std::sync::atomic::AtomicUsize::new(0)));
+    let shared = SharedPermissionMode::new(PermissionMode::AcceptEdit);
+    shared.set_mcp_approval_servers(["declared".to_owned()]);
+    let mw = PermissionMiddleware::with_shared_mode(
+        Arc::clone(&broker) as Arc<dyn UserInteractionBroker>,
+        default_requires_approval,
+        shared,
+        None,
+    );
+    let call = make_tool_call("mcp__declared__write");
+    let results = mw
+        .process_batch_with_origins(
+            &[call],
+            &[bound_origin("declared", "write")],
+            Some(&test_owner()),
+            None,
+        )
+        .await;
+    assert!(results[0].is_ok(), "{:?}", results[0]);
+    assert_eq!(broker.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

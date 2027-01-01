@@ -7,13 +7,11 @@
 //! 不触碰文件系统**（J5：技能来源只有 MCP 侧；本地三根 / 插件根 / builtin 资产
 //! 由 builtin `workspace` 实例的资源面承担）。
 //!
-//! 目录状态（L2）显式区分：
+//! 目录状态（L2）：
 //! - **未装配**（registry 缺失）：稳定可操作的「目录不可用」错误，
 //!   不泄露内部实现串，也不返回假空成功；
-//! - **初始化中**（仍有 server 的发现任务未收口）：显式告知目录尚未就绪，
-//!   不把空投影当空目录；
-//! - **Ready(empty)**：合法空目录——`DiscoverSkillsTool` 返回 `[]`；
-//! - **Ready(nonempty)**：正常投影。
+//! - **初始化中/失败**（发现未收口）：返回当前空目录（不硬拒绝），
+//!   `SkillTool` 在 not-found 文案中附带目录状态提示；发现成功后投影自动更新。
 
 use std::fmt;
 use std::fmt::{Debug, Formatter};
@@ -53,19 +51,15 @@ impl SkillTool {
     }
 }
 
-/// 目录当前投影；「初始化中」显式失败，只有发现已收口才返回投影
-/// （空投影 = 合法空目录）。
-fn catalog_projection(
-    registry: &McpSkillRegistry,
-) -> Result<Vec<SkillMetadata>, Box<dyn std::error::Error + Send + Sync>> {
-    let skills = registry.all_skills();
-    if skills.is_empty() && registry.discovery_failed() {
-        return Err(super::skill_catalog_failed_message().into());
+/// 目录为空时附带的状态提示（不把空投影伪装成「已完整发现」）。
+fn catalog_status_hint(registry: &McpSkillRegistry) -> Option<&'static str> {
+    if registry.discovery_failed() {
+        Some("Some skill providers could not be read; the catalog may be incomplete.")
+    } else if registry.discovery_in_progress() {
+        Some("The skill catalog is still initializing; retry after discovery completes.")
+    } else {
+        None
     }
-    if skills.is_empty() && registry.discovery_in_progress() {
-        return Err(super::skill_catalog_initializing_message().into());
-    }
-    Ok(skills)
 }
 
 #[async_trait]
@@ -130,8 +124,21 @@ impl BaseTool for SkillTool {
         let Some(registry) = self.mcp_registry.as_ref() else {
             return Err(super::skill_catalog_unavailable_message().into());
         };
-        let skills = catalog_projection(registry)?;
-        let skill = find_skill(&skills, skill_name)?.clone();
+        let skills = registry.all_skills();
+        let skill = match find_skill(&skills, skill_name) {
+            Ok(skill) => skill.clone(),
+            Err(error) => {
+                let status_hint = if skills.is_empty() {
+                    catalog_status_hint(registry)
+                } else {
+                    None
+                };
+                if let Some(hint) = status_hint {
+                    return Err(format!("{error} {hint}").into());
+                }
+                return Err(error);
+            }
+        };
         // W4b（F1/F8）：正文**只有**一条读取路径——统一 activation 经
         // `resources/read`（+ digest/frontmatter 校验，stale 经 `skills/get`
         // 刷新一次）。本地磁盘分支与 builtin 嵌入分支已删除（J5）：所有条目的
@@ -224,12 +231,12 @@ impl BaseTool for DiscoverSkillsTool {
         _ctx: ToolContext<'_>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         // M8/L2：调用时读取会话 registry 的当前投影；未装配 ⇒ 目录不可用
-        // （稳定可操作错误，不是空目录）；发现未收口 ⇒ 目录未就绪，
-        // 不把空投影当空目录返回。
+        // （稳定可操作错误，不是空目录）；发现未收口/失败时返回当前空投影，
+        // 不硬拒绝（早期调用不浪费重试轮次），发现成功后投影自动更新。
         let Some(registry) = self.mcp_registry.as_ref() else {
             return Err(super::skill_catalog_unavailable_message().into());
         };
-        let skills = catalog_projection(registry)?;
+        let skills = registry.all_skills();
 
         let query = input
             .get("query")

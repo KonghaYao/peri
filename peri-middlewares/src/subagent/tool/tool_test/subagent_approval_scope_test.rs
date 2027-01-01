@@ -257,3 +257,28 @@ async fn a_scoped_subagent_without_a_broker_fails_closed() {
         .await;
     assert!(results[0].is_ok(), "{:?}", results[0]);
 }
+
+/// Default 模式的 scope-only 子链：无 broker 时本地敏感工具仍按基线放行，
+/// 只有声明范围内的外部 MCP 被拒绝（模式语义不被范围中间件改写）。
+#[tokio::test]
+async fn a_scoped_subagent_without_broker_allows_local_tools_under_default_mode() {
+    let mode = SharedPermissionMode::new(PermissionMode::Default);
+    mode.set_mcp_approval_servers(["declared".to_owned()]);
+    let context = SubagentChainContext {
+        cwd: "/tmp".to_owned(),
+        permission_mode: Some(mode),
+        interaction_broker: None,
+        ..SubagentChainContext::default()
+    };
+    let chain = SubagentChainAssemblerImpl::new().assemble(&context);
+    let mut state = ChildApprovalState { origin: None };
+    let calls = vec![
+        ToolCall::new("call-1", "Bash", serde_json::json!({"command": "ls"})),
+        ToolCall::new("call-2", "Write", serde_json::json!({"path": "/tmp/x"})),
+    ];
+    let results = chain.run_before_tools_batch(&mut state, calls).await;
+    assert!(
+        results.iter().all(Result::is_ok),
+        "本地工具不应被 scope-only 拒绝: {results:?}"
+    );
+}

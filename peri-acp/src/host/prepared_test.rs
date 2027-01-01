@@ -889,9 +889,13 @@ async fn broken_plugin_manifest_does_not_block_session_preparation() {
     let prepared = PreparedSessionInputs::prepare_new(&host, &cwd)
         .expect("missing plugin manifest must not block a new session");
     assert!(prepared.frozen_encoded.is_some());
-    assert!(prepared.plugins().data.is_none());
+    let data = prepared.plugins().data.expect("partial readonly discovery");
+    assert!(data.plugins.is_empty(), "缺失清单的插件被跳过");
     assert!(prepared.plugins().skill_roots.is_empty());
-    assert!(prepared.plugins().discovery_failed);
+    assert!(
+        !prepared.plugins().discovery_failed,
+        "单插件跳过不是全局发现失败（其他插件仍应可加载）"
+    );
     assert!(!plugin_dir.join(".peri-plugin/plugin.json").exists());
 
     let restored = PreparedSessionInputs::prepare_restore(
@@ -900,8 +904,11 @@ async fn broken_plugin_manifest_does_not_block_session_preparation() {
         prepared.frozen_encoded.as_deref().unwrap(),
     )
     .expect("missing plugin manifest must not block session restore");
-    assert!(restored.plugins().data.is_none());
-    assert!(restored.plugins().discovery_failed);
+    assert!(restored
+        .plugins()
+        .data
+        .is_some_and(|data| data.plugins.is_empty()));
+    assert!(!restored.plugins().discovery_failed);
 }
 
 #[tokio::test]

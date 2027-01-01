@@ -183,21 +183,21 @@ async fn skill_tool_without_registry_reports_stable_unavailable_message() {
     assert!(!message.contains("Continue without skills"));
 }
 
-/// 发现未收口 ⇒ 目录未就绪，不返回假空成功、也不误报 not found（L2）。
+/// 发现未收口 ⇒ 不硬拒绝，按 not-found 回答并附目录初始化提示。
 #[tokio::test]
-async fn skill_tool_reports_initializing_catalog() {
+async fn skill_tool_initializing_catalog_reports_not_found_with_hint() {
     let tool = SkillTool::new(Some(registry_discovering()));
     let error = tool
         .invoke(json!({"skill_name": "anything"}), ctx())
         .await
         .unwrap_err();
     let message = error.to_string();
+    assert!(message.contains("not found"), "unexpected: {message}");
     assert!(
         message.contains("still initializing"),
         "unexpected message: {message}"
     );
-    assert!(!message.contains("not found"), "unexpected: {message}");
-    assert!(message.contains("Keep skill-dependent work blocked"));
+    assert!(!message.contains("Keep skill-dependent work blocked"));
 }
 
 /// 合法空目录（发现已收口、条目为空）：按 not-found 回答，不谎称未就绪。
@@ -365,16 +365,12 @@ async fn discover_tool_empty_catalog_returns_empty_array() {
     assert_eq!(tool.invoke(json!({}), ctx()).await.unwrap(), "[]");
 }
 
-/// 发现未收口 ⇒ 未就绪错误，**不**返回假空成功（L2）。
+/// 发现未收口 ⇒ 返回当前空投影 `[]`（不硬拒绝），发现成功后投影自然更新。
 #[tokio::test]
-async fn discover_tool_initializing_catalog_is_not_a_false_empty() {
+async fn discover_tool_initializing_catalog_returns_empty_array() {
     let tool = DiscoverSkillsTool::new(Some(registry_discovering()));
-    let error = tool.invoke(json!({}), ctx()).await.unwrap_err();
-    let message = error.to_string();
-    assert!(
-        message.contains("still initializing"),
-        "unexpected: {message}"
-    );
+    let output = tool.invoke(json!({}), ctx()).await.unwrap();
+    assert_eq!(output, "[]");
 }
 
 /// 未装配 ⇒ 稳定可操作的目录不可用（不泄露内部实现串、不返回假空成功）。

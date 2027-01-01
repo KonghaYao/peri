@@ -21,7 +21,7 @@ pub struct SubAgentTool {
     pub(crate) parent_tools: Arc<Vec<Arc<dyn BaseTool>>>,
     /// Parent agent event handler (transparent forwarding of sub-agent events)
     pub(crate) event_handler: Option<Arc<dyn AgentEventHandler>>,
-    /// Parent agent working directory (inherited when LLM does not specify cwd)
+    /// Parent agent working directory (always inherited; LLM `cwd` input ignored)
     pub(crate) parent_cwd: String,
     /// 子模型工厂（H1）：只产出模型来源；身份 system 与请求时 contribution
     /// provider 由 Agent 层 session factory 在子链装配点统一装上。
@@ -132,10 +132,6 @@ impl BaseTool for SubAgentTool {
                     "type": "string",
                     "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
                 },
-                "cwd": {
-                    "type": "string",
-                    "description": "默认继承父 Agent 的 cwd。显式路径必须存在，且 canonicalization 后与父 cwd 相同（允许 symlink、dotdot、尾部斜杠等价路径）；不同目录会被拒绝，包括 resume 调用。不支持独立子 Workspace 重绑定"
-                },
                 "fork": {
                     "type": "boolean",
                     "description": "Set to true to fork the current agent with full conversation context. The forked agent inherits all messages, tools, and system prompt from the parent. Use when the task requires context from the ongoing conversation. Mutually exclusive with subagent_type: when fork=true, do NOT provide subagent_type (new sub-agents and forks are alternative modes)"
@@ -172,11 +168,11 @@ impl BaseTool for SubAgentTool {
             prompt,
             subagent_type,
             model,
-            cwd,
             is_fork,
             ..
         } = InvocationArgs::parse(&input)?;
-        let cwd = self.validate_cwd(cwd.as_deref()).await?;
+        // 子 Agent 恒绑定父 Workspace：忽略显式 cwd（不重绑定、不因不同目录拒绝）。
+        let cwd = self.parent_cwd.clone();
         if send_only {
             let thread_id = resume_thread_id.expect("send_only parsing requires resume_thread_id");
             let prompt = prompt.expect("send_only parsing requires a non-empty prompt");
@@ -223,13 +219,8 @@ impl BaseTool for SubAgentTool {
             return Err("Error: missing required parameter prompt".into());
         };
 
-        // ── Fork 上下文门（启动前，所有 fork 共用同一决策点）──
-        // 父会话上下文使用率高于上限时 fork 不可用：拒绝并引导改用非 fork
-        // 子 agent（subagent_type）或 resume。resume 分支已先返回，不经过本门。
-        if is_fork {
-            crate::subagent::fork::fork_context_usage_gate(ctx.context_usage)?;
-        }
-
+        // ── Fork ──
+        // fork 继承父历史（长会话也允许 fork；不设父上下文使用率硬门）。
         // Agent 调用恒后台（Issue #450）：没有同步分支，也没有模式参数。
         // 旧客户端发送的 `run_in_background` 仅在解析层记录并忽略。
         if is_fork {

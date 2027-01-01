@@ -45,20 +45,11 @@ pub(crate) fn skill_catalog_unavailable_message() -> String {
     )
 }
 
-/// 技能目录尚未就绪（发现任务未收口）：**不**把空投影当空目录（L2）。
-pub(crate) fn skill_catalog_initializing_message() -> String {
-    format!(
-        "The skill catalog is still initializing for this session (skill discovery is in \
-         progress), so the catalog is not ready yet. Retry after discovery completes. \
-         {SKILL_BLOCKED_CONSEQUENCE}"
-    )
-}
-
+/// 技能目录无可用技能且发现失败时的提示（仅无可用技能时注入 prompt/工具文案）。
 pub(crate) fn skill_catalog_failed_message() -> String {
     format!(
-        "Some skill providers could not be read; the catalog may be incomplete. Reconnect the \
-         failed provider to reload the catalog; available skills remain usable. \
-         {SKILL_BLOCKED_CONSEQUENCE}"
+        "Some skill providers could not be read; the catalog is currently unavailable. Reconnect \
+         the failed provider to reload the catalog. {SKILL_BLOCKED_CONSEQUENCE}"
     )
 }
 
@@ -373,7 +364,16 @@ impl SkillsMiddleware {
             {
                 return Ok((identity.to_owned(), SkillToolAccess::None));
             }
-            _ => return Err("cannot identify the frozen Skills section for resume".into()),
+            _ => {
+                // 旧版本自定义模板/文案变化后无法定位 Skills 段：保留 identity 原文，
+                // 按已记录的 access ceiling 投影工具面，不把旧子线程永久拒绝恢复。
+                let ceiling = recorded.unwrap_or(SkillToolAccess::None);
+                let access = requested.intersect(ceiling);
+                tracing::warn!(
+                    "cannot identify the frozen Skills section for resume; preserving identity and applying recorded access ceiling"
+                );
+                return Ok((identity.to_owned(), access));
+            }
         };
         // 归一化偏移回到原串，保留未命中部分的原始行尾。
         let (start, end) = (offsets[start], offsets[end]);
@@ -543,8 +543,8 @@ impl SkillsMiddleware {
     /// 用当前 access 重新渲染冻结摘要中的 catalog 条目。
     ///
     /// 冻结摘要可能由旧版本以 Full 文案生成；Loader 只保留其中的目录行，避免
-    /// 受限子链继承未装配工具名。无 catalog 行的旧/自定义文本按安全子集处理：
-    /// 含未装配工具名时整体丢弃，否则原样保留。
+    /// 受限子链继承未装配工具名。无 catalog 行的旧/自定义文本只剥离引用
+    /// 未装配工具的行，保留其余内容（不因单行过时整段丢弃目录/说明）。
     fn summary_for_access(summary: &str, access: SkillToolAccess) -> Option<String> {
         if summary.trim().is_empty() {
             return None;
@@ -565,7 +565,12 @@ impl SkillsMiddleware {
                         }
                         _ => peri_acp_types::skills::SKILL_TOOL_NAME,
                     };
-                    (!summary.contains(forbidden)).then(|| summary.to_string())
+                    let kept: Vec<&str> = summary
+                        .lines()
+                        .filter(|line| !line.contains(forbidden))
+                        .collect();
+                    let filtered = kept.join("\n");
+                    (!filtered.trim().is_empty()).then_some(filtered)
                 } else {
                     Self::render_summary(&catalog, access)
                 }
@@ -602,17 +607,17 @@ impl SkillsMiddleware {
             return None;
         }
         let summary = summary.and_then(|summary| Self::summary_for_access(summary, access));
-        if self
-            .mcp_registry
-            .as_ref()
-            .is_some_and(|registry| registry.discovery_failed())
-        {
-            return Some(match summary {
-                Some(summary) => format!("{summary}\n\n{}", skill_catalog_failed_message()),
-                None => skill_catalog_failed_message(),
-            });
+        if summary.is_some() {
+            return summary;
         }
-        summary
+        // 只有目录中没有任何可用技能时才提示失败；单台 MCP 瞬时失败不放大为
+        // 全局阻塞指令，成功发现新技能后提示自然消失。
+        let registry = self.mcp_registry.as_ref()?;
+        if registry.discovery_failed() && registry.all_skills().is_empty() {
+            Some(skill_catalog_failed_message())
+        } else {
+            None
+        }
     }
 }
 

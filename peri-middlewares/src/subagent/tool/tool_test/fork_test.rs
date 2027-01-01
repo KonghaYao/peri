@@ -590,9 +590,9 @@ fn child_inheritance_filter_closes_deferred_catalog_view() {
     assert!(names.iter().any(|name| name == "Read"), "{names:?}");
 }
 
-// ─── Fork 上下文门（启动前） ────────────────────────────────────────────────
+// ─── Fork 父上下文压力（不再硬拒绝） ────────────────────────────────────────
 
-/// 不得被执行到的假模型：被上下文门拒绝的 fork 不会装配子执行。
+/// 不得被执行到的假模型：用于确认参数错误在进入子执行前返回。
 #[derive(Clone)]
 struct UnreachableForkModel;
 
@@ -602,72 +602,54 @@ impl UnreachableForkModel {
         _request: peri_model::ModelRequest,
         _cancellation: tokio_util::sync::CancellationToken,
     ) -> Vec<peri_model::ModelResult<peri_model::ModelStreamEvent>> {
-        panic!("fork 应在上下文门被拒绝，不得进入子执行")
+        panic!("缺少 subagent_type 应在进入子执行前报参数错误")
     }
 }
 crate::subagent::test_support::fixture_model_impl!(UnreachableForkModel);
 
-/// 父上下文使用率 > 75% 时同步与后台 fork 均拒绝：不进入子执行装配
-/// （LLM 工厂零调用），反馈包含实际使用率与改用非 fork 子 agent 的引导。
+/// 父上下文使用率 > 75% 时 fork 仍可启动（长会话最需要 fork），不设硬门。
 #[tokio::test]
-async fn test_fork_rejected_when_parent_context_above_limit() {
-    let host = HostFixture::open("fixture-fork-context-gate").await;
-    let llm_factory_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls = Arc::clone(&llm_factory_calls);
-
+async fn test_fork_allowed_when_parent_context_above_limit() {
+    let host = HostFixture::open("fixture-fork-high-context").await;
     let tool = host.bind(SubAgentTool::new(
         Arc::new(vec![]),
         None,
-        Arc::new(move |_: Option<&str>| {
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Arc::new(|_: Option<&str>| {
             crate::subagent::test_support::fixture_source(
-                Arc::new(UnreachableForkModel),
+                Arc::new(super::EchoLLM),
                 "fixture-scripted",
             )
         }),
         host.cwd.clone(),
     ));
 
-    for (label, extra) in [
-        ("sync", serde_json::json!({})),
-        (
-            "background",
-            serde_json::json!({ "run_in_background": true }),
-        ),
-    ] {
-        let mut ctx = host.context(&[]);
-        ctx.context_usage = Some(peri_agent::tools::ContextUsage {
-            used_tokens: 80_000,
-            context_window: 100_000,
-        });
-        let mut input = serde_json::json!({ "fork": true, "prompt": "do the thing" });
-        for (key, value) in extra.as_object().expect("fixture object") {
-            input[key] = value.clone();
-        }
-
-        let error = host
-            .invoke_and_wait(&tool, input, ctx)
-            .await
-            .expect_err(&format!("{label} fork 在使用率 80% 时应被拒绝"));
-        let message = error.to_string();
-        assert!(message.contains("fork mode is unavailable"), "{message}");
-        assert!(message.contains("80.0%"), "应给出实际使用率: {message}");
-        assert!(
-            message.contains("subagent_type"),
-            "应引导改用非 fork 子 agent: {message}"
-        );
-    }
-
-    assert_eq!(
-        llm_factory_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "被拒绝的 fork 不得进入子执行装配"
+    let foreign = tempfile::tempdir().unwrap();
+    let mut ctx = host.context(&[]);
+    ctx.context_usage = Some(peri_agent::tools::ContextUsage {
+        used_tokens: 80_000,
+        context_window: 100_000,
+    });
+    let result = host
+        .invoke_and_wait(
+            &tool,
+            serde_json::json!({
+                "fork": true,
+                "prompt": "do the thing",
+                "cwd": foreign.path().to_str().unwrap(),
+            }),
+            ctx,
+        )
+        .await
+        .expect("父上下文高使用率不得拒绝 fork");
+    assert!(
+        result.contains("do the thing") || result.contains("echo"),
+        "fork 必须实际执行（显式 cwd 被忽略）: {result}"
     );
 }
 
-/// 上下文门只在 fork 启动前生效：非 fork 子 agent 调用不受父上下文压力影响。
+/// 非 fork 子 agent 调用不受父上下文压力影响。
 #[tokio::test]
-async fn test_non_fork_invocation_ignores_fork_context_gate() {
+async fn test_non_fork_invocation_ignores_parent_context_pressure() {
     let host = HostFixture::open("fixture-fork-context-gate-non-fork").await;
     let tool = host.bind(SubAgentTool::new(
         Arc::new(vec![]),

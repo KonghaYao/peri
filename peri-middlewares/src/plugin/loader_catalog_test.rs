@@ -1,7 +1,6 @@
 use super::InstallScope;
 use super::InstalledPlugin;
 use super::InstalledPlugins;
-use super::LoaderError;
 use super::Path;
 use super::PathBuf;
 use super::PluginCommandEntry;
@@ -406,13 +405,11 @@ fn test_load_enabled_plugins_missing_project() {
     assert_eq!(loaded[0].name, "my-plugin");
 }
 
-// ─── MCP 专用严格插件路径（契约 1 的插件来源入口）─────────────────────────
+// ─── MCP 插件路径（按插件独立校验）─────────────────────────────────────────
 
-const SYSTEM_TOOLS_RULE: &str = "system_mcp_tools requires system_mcp = true";
-
-/// 在 `plugin_home` 下安装一个插件并启用它；`manifest_mcp` 为 `mcpServers` 字段的
+/// 在 `plugin_home` 下创建一个插件目录；`manifest_mcp` 为 `mcpServers` 字段的
 /// 原始 JSON 文本（`None` 表示 manifest 不声明该字段）。
-fn install_plugin(plugin_home: &Path, name: &str, manifest_mcp: Option<&str>) -> PathBuf {
+fn create_plugin_dir(plugin_home: &Path, name: &str, manifest_mcp: Option<&str>) -> PathBuf {
     let plugin_dir = plugin_home
         .join("plugins")
         .join("cache")
@@ -428,19 +425,26 @@ fn install_plugin(plugin_home: &Path, name: &str, manifest_mcp: Option<&str>) ->
         format!(r#"{{"name":"{name}","version":"1.0.0"{mcp_field}}}"#),
     )
     .unwrap();
+    plugin_dir
+}
 
+/// 把给定插件写为已安装且已启用的集合。
+fn write_enabled_plugins(plugin_home: &Path, plugins: &[(&str, &Path)]) {
     let installed = InstalledPlugins {
         version: 2,
-        plugins: vec![InstalledPlugin {
-            id: format!("{name}@mkt"),
-            name: name.to_string(),
-            version: "1.0.0".into(),
-            marketplace: "mkt".into(),
-            install_path: plugin_dir.clone(),
-            scope: InstallScope::User,
-            project_path: None,
-            origin: PluginOrigin::PeriInstalled,
-        }],
+        plugins: plugins
+            .iter()
+            .map(|(name, plugin_dir)| InstalledPlugin {
+                id: format!("{name}@mkt"),
+                name: (*name).to_string(),
+                version: "1.0.0".into(),
+                marketplace: "mkt".into(),
+                install_path: (*plugin_dir).to_path_buf(),
+                scope: InstallScope::User,
+                project_path: None,
+                origin: PluginOrigin::PeriInstalled,
+            })
+            .collect(),
     };
     std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     std::fs::write(
@@ -448,28 +452,28 @@ fn install_plugin(plugin_home: &Path, name: &str, manifest_mcp: Option<&str>) ->
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
+    let enabled: Vec<String> = plugins
+        .iter()
+        .map(|(name, _)| format!("\"{name}@mkt\""))
+        .collect();
     std::fs::write(
         plugin_home.join("plugin-settings.json"),
-        format!(r#"{{"enabledPlugins":["{name}@mkt"]}}"#),
+        format!(r#"{{"enabledPlugins":[{}]}}"#, enabled.join(",")),
     )
     .unwrap();
+}
+
+/// 在 `plugin_home` 下安装一个插件并启用它。
+fn install_plugin(plugin_home: &Path, name: &str, manifest_mcp: Option<&str>) -> PathBuf {
+    let plugin_dir = create_plugin_dir(plugin_home, name, manifest_mcp);
+    write_enabled_plugins(plugin_home, &[(name, plugin_dir.as_path())]);
     plugin_dir
 }
 
-fn assert_mcp_config_invalid(error: LoaderError, expected_path: &Path, rule: &str) {
-    let LoaderError::McpConfigInvalid { path, message } = error else {
-        panic!("严格 MCP 路径应返回 McpConfigInvalid，实际: {error}");
-    };
-    assert_eq!(path, expected_path);
-    assert!(
-        message.contains(rule),
-        "固定规则正文必须保留（message={message}）"
-    );
-}
-
 #[test]
-fn test_system_mcp_plugin_strict_sources_reject_invalid() {
-    // 文件引用（wrapped）：非法内容 → McpConfigInvalid，且不部分接纳合法兄弟条目。
+fn test_system_mcp_plugin_invalid_sources_skip_only_that_plugin() {
+    // 文件引用（wrapped）：非法内容只清空该插件的 MCP 声明，且不部分接纳
+    // 同一插件内的合法兄弟条目。
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
     let plugin_dir = install_plugin(
@@ -485,21 +489,26 @@ fn test_system_mcp_plugin_strict_sources_reject_invalid() {
         r#"{"mcpServers":{"legal":{"command":"npx"},"bad":{"system_mcp_tools":["t"]}}}"#,
     )
     .unwrap();
-    let error = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
-        .expect_err("非法 wrapped 配置必须失败");
-    assert_mcp_config_invalid(error, &wrapped, SYSTEM_TOOLS_RULE);
+    let plugins = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
+        .expect("单个插件的非法 MCP 配置不得让加载失败");
+    assert_eq!(plugins.len(), 1);
+    assert!(
+        plugins[0].mcp_servers.is_empty(),
+        "非法声明不得部分接纳合法兄弟条目: {:?}",
+        plugins[0].mcp_servers.keys().collect::<Vec<_>>()
+    );
 
-    // 文件引用（flat）：同样失败。
+    // 文件引用（flat）：同样只跳过该插件的 MCP 声明。
     std::fs::write(
         &wrapped,
         r#"{"legal":{"command":"npx"},"bad":{"system_mcp":false,"system_mcp_tools":[]}}"#,
     )
     .unwrap();
-    let error = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
-        .expect_err("非法 flat 配置必须失败");
-    assert_mcp_config_invalid(error, &wrapped, SYSTEM_TOOLS_RULE);
+    let plugins = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
+        .expect("非法 flat 配置不得让加载失败");
+    assert!(plugins[0].mcp_servers.is_empty());
 
-    // 根 .mcp.json 回退：manifest 未声明 mcpServers 时读取，非法同样失败。
+    // 根 .mcp.json 回退：manifest 未声明 mcpServers 时读取，非法同样只跳过该插件。
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
     let plugin_dir = install_plugin(&plugin_home, "fallback", None);
@@ -509,39 +518,38 @@ fn test_system_mcp_plugin_strict_sources_reject_invalid() {
         r#"{"mcpServers":{"bad":{"system_mcp_tools":["t"]}}}"#,
     )
     .unwrap();
-    let error = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
-        .expect_err("非法根 .mcp.json 必须失败");
-    assert_mcp_config_invalid(error, &root_mcp, SYSTEM_TOOLS_RULE);
+    let plugins = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
+        .expect("非法根 .mcp.json 不得让加载失败");
+    assert!(plugins[0].mcp_servers.is_empty());
 
-    // 内联 manifest：清单解析本身失败（内联 DTO 走契约层 Deserialize），
-    // 错误仍保留路径与固定规则正文，而不是被当作未安装跳过。
+    // 内联 manifest 解析失败：跳过该插件，其他插件的合法 MCP server 保留。
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
-    let plugin_dir = install_plugin(
+    let bad_dir = create_plugin_dir(
         &plugin_home,
         "inline",
         Some(r#"{"bad":{"system_mcp_tools":["t"]}}"#),
     );
-    let error = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
-        .expect_err("非法内联 MCP 配置必须失败");
-    let text = error.to_string();
-    assert!(
-        text.contains(
-            &crate::plugin::loader::plugin_manifest_path(&plugin_dir)
-                .display()
-                .to_string()
-        ),
-        "错误必须带清单路径: {text}"
+    let good_dir = create_plugin_dir(&plugin_home, "good", Some(r#"{"ok":{"command":"npx"}}"#));
+    write_enabled_plugins(
+        &plugin_home,
+        &[("inline", bad_dir.as_path()), ("good", good_dir.as_path())],
     );
+    let plugins = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
+        .expect("一个坏插件不得让全部插件 MCP 消失");
+    assert_eq!(plugins.len(), 1, "坏清单插件被跳过，好插件保留");
+    assert_eq!(plugins[0].name, "good");
     assert!(
-        text.contains(SYSTEM_TOOLS_RULE),
-        "错误必须带固定规则正文: {text}"
+        plugins[0].mcp_servers.contains_key("ok"),
+        "好插件的 MCP server 必须保留: {:?}",
+        plugins[0].mcp_servers.keys().collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn test_system_mcp_plugin_invalid_manifest_has_no_fallback() {
-    // 已存在但非法的清单：不得 synthetic overwrite、不得从根配置兜底、文件字节不变。
+    // 已存在但非法的清单：不得 synthetic overwrite、不得从根配置兜底、文件字节不变；
+    // 其他合法插件不受连坐。
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
     let plugin_dir = install_plugin(&plugin_home, "broken-manifest", None);
@@ -554,12 +562,23 @@ fn test_system_mcp_plugin_invalid_manifest_has_no_fallback() {
         r#"{"mcpServers":{"ok":{"command":"npx"}}}"#,
     )
     .unwrap();
+    let good_dir = create_plugin_dir(&plugin_home, "good", Some(r#"{"srv":{"command":"npx"}}"#));
+    write_enabled_plugins(
+        &plugin_home,
+        &[
+            ("broken-manifest", plugin_dir.as_path()),
+            ("good", good_dir.as_path()),
+        ],
+    );
 
-    let error = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
-        .expect_err("非法现存清单必须失败");
+    let plugins = crate::plugin::loader::load_enabled_plugins_for_mcp(&plugin_home, None)
+        .expect("非法清单只跳过该插件，不得让 MCP 初始化失败");
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].name, "good");
+    assert!(plugins[0].mcp_servers.contains_key("srv"));
     assert!(
-        error.to_string().contains(SYSTEM_TOOLS_RULE),
-        "必须保留清单解析的明确错误: {error}"
+        !plugins[0].mcp_servers.contains_key("ok"),
+        "非法清单插件不得借根配置兜底"
     );
     assert_eq!(
         std::fs::read_to_string(&manifest_path).unwrap(),
@@ -652,23 +671,29 @@ fn snapshot_paths(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// 只读准备发现：清单缺失必须失败并定位插件，不得生成合成清单（无写副作用）。
+/// 只读准备发现：清单缺失只跳过该插件（不合成清单、无写副作用），其他插件保留。
 #[test]
-fn test_readonly_discovery_missing_manifest_fails_without_repair() {
+fn test_readonly_discovery_skips_missing_manifest_without_repair() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
     let plugin_dir = install_plugin(&plugin_home, "ghost", None);
     let manifest_path = plugin_dir.join(".peri-plugin").join("plugin.json");
     std::fs::remove_file(&manifest_path).unwrap();
+    let good_dir = create_plugin_dir(&plugin_home, "good", Some(r#"{"ok":{"command":"npx"}}"#));
+    write_enabled_plugins(
+        &plugin_home,
+        &[
+            ("ghost", plugin_dir.as_path()),
+            ("good", good_dir.as_path()),
+        ],
+    );
 
     let before = snapshot_paths(&plugin_dir);
-    let error = crate::plugin::loader::load_enabled_plugins_aggregated_readonly(&plugin_home, None)
-        .expect_err("readonly discovery must not silently skip a plugin with a missing manifest");
-    let message = error.to_string();
-    assert!(
-        message.contains("ghost") && message.contains(&manifest_path.display().to_string()),
-        "error must locate the offending plugin and manifest path: {message}"
-    );
+    let data = crate::plugin::loader::load_enabled_plugins_aggregated_readonly(&plugin_home, None)
+        .expect("missing manifest only skips that plugin");
+    assert_eq!(data.plugins.len(), 1, "缺失清单的插件跳过，其他插件保留");
+    assert_eq!(data.plugins[0].name, "good");
+    assert!(data.all_mcp_servers.contains_key("plugin:good:ok"));
     assert!(
         !manifest_path.exists(),
         "readonly discovery must not synthesize a manifest"
@@ -695,9 +720,9 @@ fn test_lenient_aggregate_still_skips_missing_manifest() {
     );
 }
 
-/// 非法清单在只读路径上以可定位错误失败，不被当作用户未安装而跳过。
+/// 非法清单在只读路径上只跳过该插件并记录诊断，其他合法插件保留。
 #[test]
-fn test_readonly_discovery_invalid_manifest_fails() {
+fn test_readonly_discovery_skips_invalid_manifest() {
     let dir = tempfile::tempdir().unwrap();
     let plugin_home = dir.path().join(".peri-test");
     let plugin_dir = install_plugin(&plugin_home, "broken", None);
@@ -706,14 +731,19 @@ fn test_readonly_discovery_invalid_manifest_fails() {
         "{ not json",
     )
     .unwrap();
-
-    let error = crate::plugin::loader::load_enabled_plugins_aggregated_readonly(&plugin_home, None)
-        .expect_err("readonly discovery must fail on an invalid manifest");
-    let message = error.to_string();
-    assert!(
-        message.contains("broken") && message.contains(&plugin_dir.display().to_string()),
-        "error must locate the offending plugin: {message}"
+    let good_dir = create_plugin_dir(&plugin_home, "good", Some(r#"{"ok":{"command":"npx"}}"#));
+    write_enabled_plugins(
+        &plugin_home,
+        &[
+            ("broken", plugin_dir.as_path()),
+            ("good", good_dir.as_path()),
+        ],
     );
+
+    let data = crate::plugin::loader::load_enabled_plugins_aggregated_readonly(&plugin_home, None)
+        .expect("invalid manifest only skips that plugin");
+    assert_eq!(data.plugins.len(), 1);
+    assert_eq!(data.plugins[0].name, "good");
 }
 
 /// 有效插件：只读聚合成功、无写副作用，且同输入重复调用结果一致。
