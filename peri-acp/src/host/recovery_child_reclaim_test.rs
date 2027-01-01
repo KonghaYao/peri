@@ -81,7 +81,12 @@ async fn scheduled_goal_retains_idle_host_without_a_pending_task() {
     assert!(!retained(&harness, root).await);
     goal.block_goal("offline".into()).await.unwrap();
     assert!(retained(&harness, root).await);
-    assert!(harness.queue(root).activation_ids().await.unwrap().is_empty());
+    assert!(harness
+        .queue(root)
+        .activation_ids()
+        .await
+        .unwrap()
+        .is_empty());
     goal.clear_goal().await.unwrap();
     assert!(!retained(&harness, root).await);
 }

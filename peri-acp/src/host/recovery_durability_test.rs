@@ -150,9 +150,13 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
     assert_eq!(drafts[0].id, pending.entry.id);
     assert!(!queue.history_contains(pending.entry.id).await.unwrap());
     assert!(
-        !host.recorded.notifications().iter().any(|(method, params)| {
-            method == "peri/agent_event" && params["event"]["type"] == "user_input_delivered"
-        }),
+        !host
+            .recorded
+            .notifications()
+            .iter()
+            .any(|(method, params)| {
+                method == "peri/agent_event" && params["event"]["type"] == "user_input_delivered"
+            }),
         "保留的草稿不能产生交付回执"
     );
     assert!(

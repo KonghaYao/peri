@@ -579,7 +579,9 @@ impl RemoteSessionData {
         // 一致读取：排序与投影取自同一快照，不会出现「按这页排序、读那页内容」。
         let mut params = vec![Value::Text(thread_id.as_str().to_owned())];
         let sql = if let Some(ids) = &filter.selected_user_inputs {
-            params.push(Value::Text(crate::sessions::mq_rows::selected_ids_json(ids)));
+            params.push(Value::Text(crate::sessions::mq_rows::selected_ids_json(
+                ids,
+            )));
             crate::sessions::mq_rows::SELECT_RECEIVE_MQ_SQL
         } else {
             SELECT_THREAD_MQ_SQL

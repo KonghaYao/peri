@@ -231,7 +231,10 @@ async fn final_reason_budget_includes_the_single_dynamic_prompt_read() {
 
     for attempt in 0..2 {
         let session = Session::new(Arc::from("/tmp"), FrozenContext::builder().build(), None);
-        session.transcript().write().append(BaseMessage::human("hi"));
+        session
+            .transcript()
+            .write()
+            .append(BaseMessage::human("hi"));
         let ctx = StageContext::builder(
             session.start_attempt(),
             session.transcript(),

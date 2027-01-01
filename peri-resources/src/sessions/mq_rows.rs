@@ -12,7 +12,9 @@ use peri_acp_types::session::{MqHeader, MqWatermark};
 use peri_acp_types::session_resources::SessionResourceResult;
 
 /// 绑定单个 JSON 参数，发送选择不受 SQL 参数个数上限约束。
-pub(in crate::sessions) fn selected_ids_json(ids: &[peri_acp_types::messages::MessageId]) -> String {
+pub(in crate::sessions) fn selected_ids_json(
+    ids: &[peri_acp_types::messages::MessageId],
+) -> String {
     let labels: Vec<_> = ids.iter().map(|id| id.as_uuid().to_string()).collect();
     serde_json::Value::from(labels).to_string()
 }

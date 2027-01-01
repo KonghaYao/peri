@@ -53,7 +53,10 @@ impl ServerLoop<'_> {
                 HostTaskKind::SessionRequest,
                 reclaim,
             ) {
-                tracing::warn!(?error, "host closing, pending inputs will reconcile on reload");
+                tracing::warn!(
+                    ?error,
+                    "host closing, pending inputs will reconcile on reload"
+                );
             }
         }
         // 用户 Stop 与模型配置变化的锁外持久化：失败只记录，不改变通知本身的结算。
