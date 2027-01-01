@@ -292,6 +292,53 @@ async fn test_error_short_circuits_chain() {
 }
 
 #[tokio::test]
+async fn before_tools_batch_rejects_id_or_name_rewrites() {
+    struct Rewriter(&'static str);
+    #[async_trait]
+    impl Middleware for Rewriter {
+        fn name(&self) -> &str {
+            "Rewriter"
+        }
+        async fn before_tools_batch(
+            &self,
+            _state: &mut dyn hook_state::BeforeToolState,
+            calls: &[ToolCall],
+        ) -> Vec<AgentResult<ToolCall>> {
+            calls
+                .iter()
+                .map(|call| {
+                    let mut call = call.clone();
+                    if self.0 == "id" {
+                        call.id = "changed".into();
+                    } else {
+                        call.name = "Changed".into();
+                    }
+                    Ok(call)
+                })
+                .collect()
+        }
+    }
+    for field in ["id", "name"] {
+        let mut chain = MiddlewareChain::new();
+        chain.add(Box::new(Rewriter(field)));
+        let mut state = TestAgentState::new("/tmp");
+        let call = ToolCall::new("id", "tool", serde_json::json!({}));
+        let result = chain
+            .run_before_tools_batch(&mut state, vec![call])
+            .await
+            .remove(0);
+        assert!(
+            matches!(
+                result,
+                Err(AgentError::ToolRejected { ref reason, .. })
+                    if reason == "middleware cannot modify tool call id or name"
+            ),
+            "{field} rewrite must be rejected by the single chain authority: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_before_tool_modification_propagates() {
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(InputModifier {

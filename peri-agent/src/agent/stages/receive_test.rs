@@ -774,6 +774,37 @@ async fn stop_intent_bound_to_current_execution_stops() {
     );
 }
 
+/// 同页行在选中与提交之间被其它写者消费（Missing）时继续后续页，不因无进展直接失败。
+#[tokio::test]
+async fn missing_page_rows_retry_toward_stop_beyond_page() {
+    let context = make_context();
+    let queue = context.session.queue.clone();
+    for i in 0..64 {
+        queue.push_sync(QueuedMessage::info(
+            MessageSource::McpNotification,
+            BaseMessage::human(format!("notification {i}")),
+        ));
+    }
+    queue.push_sync(bound_stop(context.session.turn.execution_binding()));
+    let (entered, release) = queue.gate_next_receive();
+    let running = tokio::spawn(async move {
+        crate::agent::stages::receive::run_receive(ReceiveInput { context }).await
+    });
+    entered.await.expect("first page receive started");
+    queue
+        .owner()
+        .clear()
+        .await
+        .expect("rows disappear before commit");
+    release.send(()).expect("release receive gate");
+    let output = running
+        .await
+        .expect("receive task joins")
+        .expect("missing rows must retry instead of failing the turn");
+    assert_eq!(output.consumed_count, 0);
+    assert!(!output.stop_requested);
+}
+
 /// resume 后新执行收到旧 Stop：抑制、不停新 run、不写 transcript。
 #[tokio::test]
 async fn stop_intent_from_previous_execution_is_suppressed() {

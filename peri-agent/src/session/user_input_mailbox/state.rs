@@ -88,8 +88,9 @@ pub(super) fn remember_command(
     results: Vec<UserInputItemResult>,
     taken_back: Option<UserInput>,
 ) {
-    state.commands.insert(
-        command.to_owned(),
+    store_command(
+        state,
+        command,
         CommandReceipt {
             fingerprint,
             pending: None,
@@ -97,6 +98,47 @@ pub(super) fn remember_command(
             taken_back,
         },
     );
+}
+
+pub(super) fn store_command(state: &mut MailboxState, command: &str, receipt: CommandReceipt) {
+    let is_new = !state.commands.contains_key(command);
+    let has_taken_back = receipt.taken_back.is_some();
+    state.commands.insert(command.to_owned(), receipt);
+    if is_new {
+        state.command_order.push_back(command.to_owned());
+    }
+    state.taken_back_order.retain(|id| id != command);
+    if has_taken_back {
+        state.taken_back_order.push_back(command.to_owned());
+    }
+    while state.taken_back_order.len() > super::window::TAKEN_BACK_CAPACITY {
+        let Some(oldest) = state.taken_back_order.pop_front() else {
+            break;
+        };
+        if let Some(receipt) = state.commands.get_mut(&oldest) {
+            receipt.taken_back = None;
+        }
+    }
+    let mut remaining = state.command_order.len();
+    while state.commands.len() > super::window::COMMAND_CAPACITY && remaining > 0 {
+        remaining -= 1;
+        let Some(oldest) = state.command_order.pop_front() else {
+            break;
+        };
+        if !state.commands.contains_key(&oldest) {
+            continue;
+        }
+        if state
+            .commands
+            .get(&oldest)
+            .is_some_and(|receipt| receipt.pending.is_some())
+        {
+            state.command_order.push_back(oldest);
+            continue;
+        }
+        state.commands.remove(&oldest);
+        state.taken_back_order.retain(|id| id != &oldest);
+    }
 }
 
 pub(super) fn results_for(state: &MailboxState, ids: &[String]) -> Vec<UserInputItemResult> {

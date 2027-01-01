@@ -1,53 +1,30 @@
 include!("user_input_mailbox_enqueue_retry_test.rs");
 include!("user_input_mailbox_withdraw_retry_test.rs");
 
-/// 并发 enqueue 都通过前置指纹检查时，即使旧后端误报 Existing，
-/// 选择不同也必须拒绝，不能返回先到者的成功回执。
+/// 并发/重投 enqueue 同一输入 ID 但插件选择不同必须拒绝，不能把先到者的行
+/// 当作本次请求的成功回执。
 #[tokio::test]
 async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
-    let (mailbox, inbox) = make_mailbox();
+    let (mailbox, _inbox) = make_mailbox();
     let mut first = make_input(&mailbox, "同一输入");
     first.plugin_selections = vec![PluginSelection::new("alpha")];
     mailbox
         .enqueue_sync(&first)
         .expect("first enqueue must be admitted");
-    let entry = inbox
-        .queue_for_test()
-        .query(peri_acp_types::session::MqFilter::default())
-        .await
-        .expect("MQ row query")
-        .into_iter()
-        .find(|entry| entry.id.as_uuid().to_string() == first.input_id)
-        .expect("first request row must exist");
-
+    let mut second = first.clone();
+    second.command_id = uuid::Uuid::now_v7().to_string();
+    second.plugin_selections = vec![PluginSelection::new("beta")];
     assert_eq!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Existing,
-            &entry,
-            &[PluginSelection::new("beta")],
-        )
-        .unwrap_err(),
+        mailbox.enqueue_sync(&second).unwrap_err(),
         UserInputQueueError::IdentityConflict,
         "选择不同时不得把先到者的 MQ 行当作本次请求的成功回执"
     );
-    assert!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Existing,
-            &entry,
-            &[PluginSelection::new("alpha")],
-        )
-        .is_ok(),
-        "相同选择的重试必须保持幂等"
-    );
-    assert!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Inserted,
-            &entry,
-            &[PluginSelection::new("beta")],
-        )
-        .is_ok(),
-        "新插入的行由本次请求定义，无需比较"
-    );
+    let replay = mailbox.enqueue_sync(&first).expect("same request replays");
+    assert_eq!(replay.results[0].input_id, first.input_id);
+    assert!(matches!(
+        replay.results[0].state,
+        UserInputState::Queued | UserInputState::Dispatching
+    ));
 }
 
 #[tokio::test]

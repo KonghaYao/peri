@@ -2,8 +2,8 @@
 //! executable arguments nor results. Only the assistant exchange proves settlement.
 use anyhow::{ensure, Context, Result};
 use peri_acp_types::session::{
-    MessageKind, MessageQueue, MessageSource, MqEnqueueDisposition, MqEntry, MqReceiveDisposition,
-    MqReceiveItem, QueuedMessage,
+    ExecutionBinding, MessageKind, MessageQueue, MessageSource, MqEnqueueDisposition, MqEntry,
+    MqFilter, MqReceiveDisposition, MqReceiveItem, QueuedMessage,
 };
 use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::system_reminder::{
@@ -73,6 +73,51 @@ pub(in crate::agent::stages) fn is_guard(entry: &MqEntry) -> bool {
     notice(entry).is_some()
 }
 
+fn guard_assistant(entry: &MqEntry, notice: &SystemReminder) -> Result<MessageId> {
+    let assistant = serde_json::from_value(notice.metadata["assistant_id"].clone())
+        .context("invalid MCP dispatch guard")?;
+    ensure!(
+        delivery_id(assistant) == entry.id,
+        "MCP dispatch guard identity mismatch"
+    );
+    Ok(assistant)
+}
+
+/// Classify guard rows before page selection. Committed guards are deleted
+/// directly so a leaked harmless row never forces multi-page scans; an
+/// unresolved guard still joins the ordered page lookahead.
+pub(in crate::agent::stages) async fn settle_pending(
+    queue: &MessageQueue,
+    execution: &ExecutionBinding,
+) -> Result<bool> {
+    let entries = queue
+        .query(MqFilter {
+            sources: vec![MessageSource::SystemInjected],
+            kinds: vec![MessageKind::Info],
+            ..MqFilter::default()
+        })
+        .await?;
+    let mut committed = Vec::new();
+    let mut unresolved = false;
+    for entry in entries {
+        let Some(notice) = notice(&entry) else {
+            continue;
+        };
+        let assistant = guard_assistant(&entry, notice)?;
+        if queue.history_contains(assistant).await? {
+            committed.push(entry);
+        } else {
+            unresolved = true;
+        }
+    }
+    if !committed.is_empty() {
+        queue
+            .discard_system_injected_for_attempt(&committed, execution)
+            .await?;
+    }
+    Ok(unresolved)
+}
+
 /// A lost cleanup ACK is harmless. Suppress the notice only if the original
 /// atomic batch is durable. Otherwise commit the warning and end this attempt.
 pub(in crate::agent::stages) async fn reconcile(
@@ -84,12 +129,7 @@ pub(in crate::agent::stages) async fn reconcile(
         let Some(notice) = notice(&item.entry) else {
             continue;
         };
-        let assistant = serde_json::from_value(notice.metadata["assistant_id"].clone())
-            .context("invalid MCP dispatch guard")?;
-        ensure!(
-            delivery_id(assistant) == item.entry.id,
-            "MCP dispatch guard identity mismatch"
-        );
+        let assistant = guard_assistant(&item.entry, notice)?;
         if queue.history_contains(assistant).await? {
             item.disposition = MqReceiveDisposition::Suppress;
         } else {
@@ -171,6 +211,66 @@ mod tests {
         let pending = session.queue().snapshot().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id(), draft.id);
+    }
+
+    #[tokio::test]
+    async fn committed_guard_beyond_first_page_is_cleaned_without_multi_page_scan() {
+        use crate::agent::stages::receive::{run_receive, ReceiveInput};
+        use crate::agent::stages::StageContext;
+        use crate::messages::BaseMessage;
+        use crate::session::{store::FrozenContext, test_resources::TestSession};
+
+        let bound = TestSession::open().await;
+        let queue = bound.queue();
+        for i in 0..128 {
+            queue
+                .enqueue(QueuedMessage::defer(
+                    MessageSource::SubAgentComplete,
+                    BaseMessage::human(format!("result {i}")),
+                ))
+                .await
+                .unwrap();
+        }
+        let assistant = MessageId::new();
+        reserve(&queue, assistant, vec![("workspace", "write", "c42")])
+            .await
+            .unwrap();
+        bound
+            .resources()
+            .append_history(
+                &bound.thread_id(),
+                &[PersistedPayload::Message(
+                    BaseMessage::ai("committed").with_message_id(assistant),
+                )],
+            )
+            .await
+            .unwrap();
+        drop(queue);
+
+        let session = bound.session("/tmp", FrozenContext::builder().build());
+        let context = StageContext::new(
+            session.start_attempt(),
+            session.transcript(),
+            session.queue().clone(),
+        );
+        let output = run_receive(ReceiveInput {
+            context: context.clone(),
+        })
+        .await
+        .expect("committed guard must not fail receive");
+        assert_eq!(
+            output.consumed_count, 64,
+            "leaked committed guard must not force consuming later pages"
+        );
+        let remaining = session.queue().snapshot().await.unwrap();
+        assert_eq!(remaining.len(), 64);
+        let entries = session
+            .queue()
+            .query(peri_acp_types::session::MqFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 64);
+        assert!(entries.iter().all(|entry| !is_guard(entry)));
     }
 
     #[tokio::test]

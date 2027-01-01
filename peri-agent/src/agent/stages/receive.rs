@@ -67,13 +67,26 @@ pub(super) async fn run_receive_with_budget(
 ) -> crate::error::AgentResult<ReceiveOutput> {
     // 已在队尾的 Stop 或 MCP 未决记录必须先于下一次模型请求生效。
     // 仍按原顺序逐页提交，每次提交前重新检查取消和预算。
+    let mut stalled_pages = 0usize;
     let (mut output, mut more_controls) = receive_page(&input, exhausted_after).await?;
+    let mut last_progress = output.consumed_count > 0 || output.budget_deferred_count > 0;
     while more_controls
         && !output.stop_requested
         && output.budget_deferred_count == 0
         && !super::react_loop::settlement_due(&input.context)
     {
+        if !last_progress {
+            stalled_pages += 1;
+            if stalled_pages >= MAX_STALLED_RECEIVE_PAGES {
+                return Err(
+                    anyhow::anyhow!("no progress toward pending Receive control message").into(),
+                );
+            }
+        } else {
+            stalled_pages = 0;
+        }
         let (page, more) = receive_page(&input, exhausted_after).await?;
+        let progressed = page.consumed_count > 0 || page.budget_deferred_count > 0;
         output.consumed_count += page.consumed_count;
         output.wake_up_count += page.wake_up_count;
         output.input_message_ids.extend(page.input_message_ids);
@@ -81,9 +94,14 @@ pub(super) async fn run_receive_with_budget(
         output.budget_deferred_count = page.budget_deferred_count;
         output.stop_requested = page.stop_requested;
         more_controls = more;
+        last_progress = progressed;
     }
     Ok(output)
 }
+
+/// Missing rows may be consumed by another writer between selection and commit;
+/// retry a bounded number of pages before failing an unresolved control scan.
+const MAX_STALLED_RECEIVE_PAGES: usize = 4;
 
 fn stops_execution(entry: &MqEntry, execution: &ExecutionBinding) -> bool {
     entry.source == MessageSource::HookStopIntent
@@ -104,15 +122,22 @@ async fn receive_page(
     let (selected, more_controls) = cancel
         .run_until_cancelled(async {
             queue.await_pending_enqueues().await;
+            let unresolved_guard =
+                super::tool_dispatch::mcp_guard::settle_pending(&queue, &execution).await?;
             let filter = MqFilter {
                 selected_user_inputs: Some(queue.producer().selected_input_ids()),
                 ..MqFilter::default()
             };
-            owner
-                .select_for_receive_with_lookahead(&permit, filter, |entry, execution| {
+            let matches: fn(&MqEntry, &ExecutionBinding) -> bool = if unresolved_guard {
+                |entry, execution| {
                     stops_execution(entry, execution)
                         || super::tool_dispatch::mcp_guard::is_guard(entry)
-                })
+                }
+            } else {
+                stops_execution
+            };
+            owner
+                .select_for_receive_with_lookahead(&permit, filter, matches)
                 .await
         })
         .await
@@ -341,10 +366,6 @@ async fn receive_page(
         return Err(anyhow::anyhow!(conflict).into());
     }
 
-    if more_controls && consumed_count == 0 && budget_deferred_count == 0 {
-        return Err(anyhow::anyhow!("no progress toward pending Receive control message").into());
-    }
-
     Ok((
         ReceiveOutput {
             consumed_count,
@@ -363,6 +384,16 @@ fn payload_id(payload: &PersistedPayload) -> Option<crate::messages::MessageId> 
         PersistedPayload::Message(message) => Some(message.id()),
         PersistedPayload::SystemReminder { id, .. } => Some(*id),
     }
+}
+
+fn already_present_mirror(
+    flags: &Result<
+        std::collections::HashMap<crate::messages::MessageId, peri_acp_types::store::MessageFlags>,
+        peri_acp_types::session_resources::SessionResourceError,
+    >,
+    id: crate::messages::MessageId,
+) -> bool {
+    !matches!(flags, Ok(flags) if flags.get(&id).is_some_and(|flags| flags.excluded))
 }
 
 /// 已提交行只 mirror 热态，不再触发同一条数据库写入。
@@ -396,35 +427,39 @@ async fn process_entry(
         return;
     }
     if let PersistedPayload::SystemReminder { reminder, .. } = &entry.payload {
+        let id = delivery_id.unwrap_or_default();
+        if context.session.transcript.read().is_excluded(id) {
+            tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
+            return;
+        }
         let port = context.session.transcript.read().idempotent_reminder_port();
         let Some((resources, thread_id, _)) = port else {
             context
                 .session
                 .transcript
                 .write()
-                .mirror_committed_reminder(delivery_id.unwrap_or_default(), reminder.clone());
+                .mirror_committed_reminder(id, reminder.clone());
             return;
         };
-        let id = delivery_id.unwrap_or_default();
-        match resources.load_message_flags(&thread_id, &[id]).await {
-            Ok(flags) if flags.get(&id).is_some_and(|flags| flags.excluded) => {
-                // A duplicate delivery must never resurrect archived history.
-                tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
-            }
-            Ok(_) => {
-                context
-                    .session
-                    .transcript
-                    .write()
-                    .mirror_committed_reminder(id, reminder.clone());
-            }
-            Err(error) => {
-                tracing::warn!(
-                    delivery_id = %id.as_uuid(),
-                    %error,
-                    "already-present reminder flags unavailable; hot transcript not mirrored"
-                );
-            }
+        let flags = resources.load_message_flags(&thread_id, &[id]).await;
+        if let Err(error) = &flags {
+            // 存储抖动按未排除处理，避免已提交提醒从热态静默消失。
+            tracing::warn!(
+                delivery_id = %id.as_uuid(),
+                %error,
+                "already-present reminder flags unavailable; mirroring as active"
+            );
+        }
+        if already_present_mirror(&flags, id) {
+            context
+                .session
+                .transcript
+                .write()
+                .mirror_committed_reminder(id, reminder.clone());
+        } else {
+            // A duplicate delivery must never resurrect archived history.
+            context.session.transcript.write().remember_excluded(id);
+            tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
         }
     } else {
         context

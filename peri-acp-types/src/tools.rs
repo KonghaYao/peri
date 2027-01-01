@@ -903,6 +903,14 @@ pub trait BaseTool: Send + Sync {
             })
     }
 
+    /// Whether invoking this tool may change state outside the agent.
+    ///
+    /// Unknown adapters stay conservative: crash guards and unknown-outcome
+    /// warnings only skip tools explicitly known to be read-only.
+    fn may_have_side_effects(&self) -> bool {
+        true
+    }
+
     /// 是否直接出现在 LLM 的 tools 参数中（无需经过 SearchExtraTools 发现）。
     /// 默认 `false`（安全默认值：新工具默认为 deferred）。
     fn is_direct(&self) -> bool {

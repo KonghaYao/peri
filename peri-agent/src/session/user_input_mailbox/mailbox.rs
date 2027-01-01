@@ -158,6 +158,19 @@ impl InputRecord {
             && !matches!(self.admission, InputAdmission::Revoked { .. })
     }
 
+    /// Whether this record would be promoted or dispatched into a run and
+    /// therefore should block a new tool-boundary Enter from auto-starting.
+    pub(super) fn competes_for_execution(&self) -> bool {
+        match self.state {
+            UserInputState::Queued => matches!(
+                self.admission,
+                InputAdmission::Prompt | InputAdmission::Unconfirmed
+            ),
+            UserInputState::Dispatching => self.live_dispatch(),
+            _ => false,
+        }
+    }
+
     pub(super) fn confirm_pending(&mut self) -> bool {
         if self.state != UserInputState::Dispatching
             || !matches!(self.admission, InputAdmission::Revoked { .. })
@@ -221,19 +234,15 @@ pub(super) struct MailboxState {
     /// 记录序号的下一个值；用于判断一条记录是否早于某次 MQ 查询。
     pub(super) next_seq: u64,
     pub(super) records: Vec<InputRecord>,
-    // generation 内的终态身份不可淘汰，否则同 ID 会重新获得执行资格。
-    //
-    // 生命周期：只随 generation 结束（会话重载/进程重建）回收。客户端可以在
-    // 同一 generation 内无限期重提任一旧 ID，因此不存在不破坏幂等的回收时点；
-    // 有界 LRU 会让被淘汰的 ID 重新可执行，不能采用。
-    //
-    // 空间：input_id 已是规范 UUID，这里用 16B UUID 作为紧凑身份键（而不是
-    // 36B 字符串 + 堆分配）。每条记录约 16B key + 8B fingerprint + 1B state，
-    // 加 HashMap 开销约 40-56B；100 万条输入约 40-56 MiB。这是精确幂等的代价。
+    // 终态身份窗口有界：只保留最近 TERMINAL_IDENTITY_CAPACITY 条，
+    // 更早的身份随窗口淘汰，避免长会话无界常驻。
     pub(super) terminal_identities: HashMap<uuid::Uuid, TerminalIdentity>,
+    pub(super) terminal_order: VecDeque<uuid::Uuid>,
     pub(super) terminal_display: Vec<TerminalDisplay>,
     pub(super) ready: Vec<String>,
     pub(super) commands: HashMap<String, CommandReceipt>,
+    pub(super) command_order: VecDeque<String>,
+    pub(super) taken_back_order: VecDeque<String>,
     pub(super) withdrawals: HashMap<uuid::Uuid, PendingWithdrawal>,
     command_locks: HashMap<OperationKey, std::sync::Weak<futures::lock::Mutex<()>>>,
     pub(super) active: Option<ActiveRun>,
@@ -282,14 +291,19 @@ impl MailboxState {
         fingerprint: u64,
         input_fingerprint: u64,
         tool_boundary: bool,
-        pending: usize,
     ) {
         if self.commands.contains_key(command) {
             return;
         }
+        let competing = self
+            .records
+            .iter()
+            .filter(|record| record.competes_for_execution())
+            .count()
+            + self.admissions_in_flight.len();
         let admission = if tool_boundary && self.active.is_some() {
             InputAdmission::Steer
-        } else if tool_boundary && pending != 0 {
+        } else if tool_boundary && competing != 0 {
             InputAdmission::Draft
         } else {
             InputAdmission::Prompt
@@ -422,8 +436,9 @@ impl MailboxState {
         fingerprint: u64,
         pending: PendingCommand,
     ) {
-        self.commands.insert(
-            command.to_owned(),
+        super::state::store_command(
+            self,
+            command,
             CommandReceipt {
                 pending: Some(pending),
                 fingerprint,
@@ -494,9 +509,12 @@ impl UserInputMailbox {
                 next_seq: 0,
                 records: Vec::new(),
                 terminal_identities: HashMap::new(),
+                terminal_order: VecDeque::new(),
                 terminal_display: Vec::new(),
                 ready: Vec::new(),
                 commands: HashMap::new(),
+                command_order: VecDeque::new(),
+                taken_back_order: VecDeque::new(),
                 withdrawals: HashMap::new(),
                 command_locks: HashMap::new(),
                 active: None,

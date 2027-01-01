@@ -456,6 +456,87 @@ fn unpublished_terminal_cannot_be_evicted() {
 }
 
 #[test]
+fn terminal_identity_ledger_is_bounded() {
+    let (mailbox, _) = crate::session::user_input_mailbox::tests::make_mailbox();
+    let mut state = mailbox.state.lock();
+    let total = super::super::window::TERMINAL_IDENTITY_CAPACITY + 5;
+    let mut ids = Vec::with_capacity(total);
+    for index in 0..total {
+        let id = uuid::Uuid::now_v7();
+        super::super::window::retain_terminal(
+            &mut state,
+            &id.to_string(),
+            Some((index as u64, UserInputState::Withdrawn)),
+        );
+        ids.push(id);
+    }
+    assert_eq!(
+        state.terminal_identities.len(),
+        super::super::window::TERMINAL_IDENTITY_CAPACITY
+    );
+    assert!(!state.terminal_identities.contains_key(&ids[0]));
+    assert!(state
+        .terminal_identities
+        .contains_key(ids.last().expect("at least one id")));
+    assert_eq!(
+        state.terminal_order.len(),
+        super::super::window::TERMINAL_IDENTITY_CAPACITY
+    );
+}
+
+#[test]
+fn command_receipts_and_taken_back_bodies_are_bounded() {
+    let (mailbox, _) = crate::session::user_input_mailbox::tests::make_mailbox();
+    let mut state = mailbox.state.lock();
+    let total = super::super::window::COMMAND_CAPACITY + 10;
+    for index in 0..total {
+        let input = peri_acp_types::session::UserInput {
+            input_id: uuid::Uuid::now_v7().to_string(),
+            content: MessageContent::text(format!("draft {index}")),
+            original_draft: format!("draft {index}"),
+            plugin_selections: Vec::new(),
+        };
+        super::super::state::remember_command(
+            &mut state,
+            &format!("cmd-{index}"),
+            index as u64,
+            Vec::new(),
+            Some(input),
+        );
+    }
+    assert_eq!(state.commands.len(), super::super::window::COMMAND_CAPACITY);
+    assert_eq!(
+        state.command_order.len(),
+        super::super::window::COMMAND_CAPACITY
+    );
+    assert!(!state.commands.contains_key("cmd-0"));
+    assert!(state.commands.contains_key(&format!("cmd-{}", total - 1)));
+    let retained_drafts = state
+        .commands
+        .values()
+        .filter(|receipt| receipt.taken_back.is_some())
+        .count();
+    assert_eq!(retained_drafts, super::super::window::TAKEN_BACK_CAPACITY);
+    let cleared = format!(
+        "cmd-{}",
+        total - super::super::window::TAKEN_BACK_CAPACITY - 1
+    );
+    assert!(state
+        .commands
+        .get(&cleared)
+        .is_some_and(|receipt| receipt.taken_back.is_none()));
+    assert!(state
+        .commands
+        .get(&format!("cmd-{}", total - 1))
+        .is_some_and(|receipt| {
+            receipt
+                .taken_back
+                .as_ref()
+                .is_some_and(|draft| draft.original_draft == format!("draft {}", total - 1))
+        }));
+}
+
+#[test]
 fn withdrawn_identity_survives_record_pruned_before_settle() {
     let (mailbox, _) = crate::session::user_input_mailbox::tests::make_mailbox();
     let mut input = crate::session::user_input_mailbox::tests::make_input(&mailbox, "撤回竞态");

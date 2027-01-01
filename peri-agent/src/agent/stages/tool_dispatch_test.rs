@@ -363,23 +363,59 @@ async fn test_dispatch_rejects_duplicate_and_empty_ids_before_policy_or_invoke()
         ["dup", "dup"],
         ["valid", ""],
     ] {
+        let before = ctx.session.transcript.read().len();
         let calls = ids
             .into_iter()
             .map(|id| ToolCall::new(id, "Read", json!({})))
             .collect();
-        let result = crate::agent::stages::act::run_act(crate::agent::stages::ActInput {
+        let outcome = crate::agent::stages::act::run_act(crate::agent::stages::ActInput {
             context: ctx.clone(),
             reasoning: Reasoning::with_tools("", calls),
             catalog: Arc::clone(&catalog),
             receipt: Some(receipt.clone()),
         })
-        .await;
-        assert!(
-            matches!(result, Err(AgentError::LlmError(reason)) if reason.contains("malformed tool call id"))
-        );
+        .await
+        .expect("malformed calls settle as model-visible tool errors");
+        assert!(outcome.has_tool_calls);
         let history = ctx.session.transcript.read();
-        assert_eq!(history.len(), 7);
-        assert!(history.compact_protected_ids().contains(&prompt_id));
+        assert_eq!(history.len(), before + 1 + ids.len());
+        assert!(
+            !history.compact_protected_ids().contains(&prompt_id),
+            "committed error exchange acknowledges the processed prompt"
+        );
+        let entries = history.entries();
+        let ai = entries[before]
+            .as_message()
+            .expect("error exchange starts with the assistant message");
+        let call_ids: Vec<_> = ai.tool_calls().iter().map(|call| call.id.clone()).collect();
+        assert_eq!(call_ids.len(), ids.len());
+        let unique: std::collections::HashSet<_> = call_ids.iter().collect();
+        assert_eq!(unique.len(), call_ids.len());
+        assert!(call_ids.iter().all(|id| !id.trim().is_empty()));
+        for (offset, id) in call_ids.iter().enumerate() {
+            let message = entries[before + 1 + offset]
+                .as_message()
+                .expect("error exchange keeps one result per call");
+            let crate::messages::BaseMessage::Tool {
+                tool_call_id,
+                is_error,
+                content,
+                ..
+            } = message
+            else {
+                panic!("expected tool result message");
+            };
+            assert_eq!(tool_call_id, id);
+            assert!(is_error);
+            assert!(content.text_content().contains("malformed tool call id"));
+        }
+        assert!(
+            crate::messages::tool_pairing::repair_model_tool_pairing(
+                history.visible_model_messages().expect("model view"),
+            )
+            .is_ok(),
+            "recovered error exchange must stay replayable"
+        );
     }
     assert_eq!(policy_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(invoked.load(std::sync::atomic::Ordering::Relaxed), 0);

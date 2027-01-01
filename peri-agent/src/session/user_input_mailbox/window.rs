@@ -15,6 +15,12 @@ use crate::session::user_input_mailbox::UserInputMailbox;
 
 pub(super) const TERMINAL_CAPACITY: usize = 128;
 pub(super) const DELIVERY_JOURNAL_CAPACITY: usize = 128;
+/// Bounded idempotency window for terminal input identities.
+pub(super) const TERMINAL_IDENTITY_CAPACITY: usize = 1024;
+/// Bounded idempotency window for completed command receipts.
+pub(super) const COMMAND_CAPACITY: usize = 256;
+/// Only recent withdrawal receipts keep the full draft body resident.
+pub(super) const TAKEN_BACK_CAPACITY: usize = 16;
 
 /// 已进入 canonical transcript、等待事件泵按序推送的交付确认。
 #[derive(Clone, Debug)]
@@ -107,10 +113,23 @@ pub(super) fn retain_terminal(
             state: terminal_state,
         },
     );
+    state.terminal_order.push_back(input_uuid);
     state.terminal_display.push(TerminalDisplay {
         input_id: id.to_owned(),
         published: false,
     });
+    while state.terminal_identities.len() > TERMINAL_IDENTITY_CAPACITY {
+        let Some(evicted) = state.terminal_order.pop_front() else {
+            break;
+        };
+        if state.terminal_identities.remove(&evicted).is_some() {
+            let evicted_id = evicted.to_string();
+            state
+                .terminal_display
+                .retain(|item| item.input_id != evicted_id);
+            state.delivered_notifications.remove(&evicted_id);
+        }
+    }
 }
 
 // 仅淘汰按终结顺序排列且已发布的展示记录；不删除 generation 内身份账本。

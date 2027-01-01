@@ -668,6 +668,57 @@ async fn lost_mcp_reply_retains_unknown_execution_and_replay_warning() {
 }
 
 #[tokio::test]
+async fn read_only_mcp_failure_keeps_plain_error_without_write_warning() {
+    struct LostRead;
+
+    #[async_trait::async_trait]
+    impl BaseTool for LostRead {
+        fn name(&self) -> &str {
+            "Read"
+        }
+        fn mcp_server_name(&self) -> Option<&str> {
+            Some("workspace")
+        }
+        fn may_have_side_effects(&self) -> bool {
+            false
+        }
+        fn description(&self) -> &str {
+            ""
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({})
+        }
+        async fn invoke(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Err(std::io::Error::other("transport disconnected").into())
+        }
+    }
+
+    let ctx = make_test_ctx();
+    ctx.runtime
+        .tools
+        .write()
+        .insert("Read".into(), Arc::new(LostRead));
+    let catalog = ctx
+        .runtime
+        .tool_catalog
+        .pin_working_tools(&ctx.runtime.tools.read())
+        .unwrap();
+    let batch = Reasoning::with_tools("", vec![ToolCall::new("read", "Read", json!({}))]);
+    let outcome = super::dispatch_tools(&ctx, &batch, &catalog, &CancellationToken::new())
+        .await
+        .unwrap();
+    let result = &outcome.results[0].1;
+    assert!(result.is_error);
+    assert!(result.output.contains("transport disconnected"));
+    assert!(!result.output.contains("before attempting another write"));
+    assert!(result.execution.is_none());
+}
+
+#[tokio::test]
 async fn unplayable_or_mismatched_assistant_cannot_authorize_a_write() {
     use crate::messages::{ContentBlock, MessageContent, ToolCallRequest};
     let ctx = make_test_ctx();

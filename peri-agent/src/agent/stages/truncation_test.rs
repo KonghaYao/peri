@@ -557,13 +557,8 @@ async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
     hidden.source_message = Some(BaseMessage::ai(crate::messages::MessageContent::blocks(
         vec![crate::messages::ContentBlock::reasoning("thinking")],
     )));
-    for response in [
-        filtered,
-        filtered_tool,
-        empty_tools,
-        hidden,
-        Reasoning::with_answer("", "   \n"),
-    ] {
+    // 明确拒绝/过滤与不完整 ToolUse 仍是终态 Provider 错误。
+    for response in [filtered, filtered_tool, empty_tools] {
         let (ctx, model, completions) = make_context(vec![response], None);
         let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
         assert!(
@@ -571,6 +566,29 @@ async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
             LoopResult::Error(crate::error::AgentError::ModelError(ref error))
                 if error.is_terminal_provider_failure()),
             "{result:?}"
+        );
+        assert_eq!(model.requests.lock().len(), 1);
+        assert_eq!(model.tool_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(completions.load(Ordering::SeqCst), 0);
+        let history = ctx.session.transcript.read();
+        let messages = history.visible_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(history.compact_protected_ids().contains(&messages[0].id()));
+    }
+    // 空/仅推理 EndTurn 仍拒绝伪装成功，但按可恢复模型错误交给 goal 恢复。
+    for response in [hidden, Reasoning::with_answer("", "   \n")] {
+        let (ctx, model, completions) = make_context(vec![response], None);
+        let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+        let LoopResult::Error(error) = result else {
+            panic!("empty end turn must not complete: {result:?}");
+        };
+        assert!(
+            matches!(&error, crate::error::AgentError::ModelError(err) if !err.is_terminal_provider_failure()),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::goal::goal_recovery_reason(&error),
+            Some("model_error")
         );
         assert_eq!(model.requests.lock().len(), 1);
         assert_eq!(model.tool_executions.load(Ordering::SeqCst), 0);

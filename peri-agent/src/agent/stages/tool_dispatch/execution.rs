@@ -349,14 +349,7 @@ pub(super) async fn collect_tool_results(
 
     let mut mcp_guard = None;
     if let (Some(assistant), Some(true)) = (origin_message_id, origin_readable) {
-        let calls: Vec<_> = approval
-            .ready_calls
-            .iter()
-            .filter_map(|call| {
-                let server = all_tools.get(&call.id)?.mcp_server_name()?;
-                Some((server, call.name.as_str(), call.id.as_str()))
-            })
-            .collect();
+        let calls = guard_calls(&approval.ready_calls, all_tools);
         if !calls.is_empty() && !cancel.is_cancelled() {
             mcp_guard =
                 Some(super::mcp_guard::reserve(ctx.queue().queue(), assistant, calls).await?);
@@ -388,6 +381,24 @@ pub(super) async fn collect_tool_results(
     .await;
     outcome.mcp_guard = mcp_guard;
     Ok(outcome)
+}
+
+/// Only MCP-backed calls that may mutate external state need a recovery guard.
+fn guard_calls<'a>(
+    ready_calls: &'a [ToolCall],
+    all_tools: &'a HashMap<String, Arc<dyn BaseTool>>,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    ready_calls
+        .iter()
+        .filter_map(|call| {
+            let tool = all_tools.get(&call.id)?;
+            if !tool.may_have_side_effects() {
+                return None;
+            }
+            let server = tool.mcp_server_name()?;
+            Some((server, call.name.as_str(), call.id.as_str()))
+        })
+        .collect()
 }
 
 /// 阶段一：批量 before_tool 审批。
@@ -453,16 +464,6 @@ async fn run_before_tool_approvals(
         }
         match before_result {
             Ok(modified_call) => {
-                if modified_call.id != tool_call.id || modified_call.name != tool_call.name {
-                    let reason = "middleware cannot modify tool call id or name".to_string();
-                    let raw_call = event_calls.get(&tool_call.id).unwrap_or(tool_call);
-                    let rejection_result = ToolResult::error(&raw_call.id, &tool_call.name, reason);
-                    settled_results.push(SettledInvocation::unreported(
-                        raw_call.clone(),
-                        rejection_result,
-                    ));
-                    continue;
-                }
                 let raw_call = event_calls.get(&tool_call.id).unwrap_or(tool_call);
                 if let Some(attempt_id) = attempt_id {
                     ctx.emit_render(RenderEvent::ToolStarted {
@@ -588,6 +589,9 @@ async fn dispatch_concurrent(
                 .unwrap_or_else(|| call.clone());
             let model_tool_call_id = model_tool_call_id.unwrap_or(&raw_call.id).to_owned();
             let tool = all_tools.get(&call.id).cloned();
+            let may_have_side_effects = tool
+                .as_ref()
+                .is_none_or(|tool| tool.may_have_side_effects());
             let input = match &tool {
                 Some(t) => crate::tools::normalize_params(call.input.clone(), Some(t.as_ref())),
                 None => call.input.clone(),
@@ -712,7 +716,10 @@ async fn dispatch_concurrent(
                     }
                 };
                 let result = result.map_err(|error| DispatchFailure {
-                    execution: dispatch_error_evidence(error.code, mcp_started),
+                    execution: dispatch_error_evidence(
+                        error.code,
+                        mcp_started && may_have_side_effects,
+                    ),
                     error,
                 });
                 // 工具完成即刻 emit ToolEnded，不等 join_all 返回
@@ -816,6 +823,9 @@ async fn settle_results(
                     .execution
                     .as_ref()
                     .is_some_and(|e| e.status == ToolExecutionStatus::Unknown)
+                    && all_tools_ref
+                        .get(&modified_call.id)
+                        .is_none_or(|tool| tool.may_have_side_effects())
                 {
                     result.output.push_str("\nExternal execution outcome unknown. Check the original operation before attempting another write.");
                 }

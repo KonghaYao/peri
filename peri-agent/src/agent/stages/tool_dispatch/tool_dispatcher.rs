@@ -125,7 +125,8 @@ fn call_positions<'a>(
                         || crate::messages::tool_pairing::inline_tool_calls(content).any(|block| {
                             match block {
                                 Ok((id, _, _)) => positions.contains_key(id),
-                                Err(_) => true,
+                                // Historical malformed blocks cannot collide with a new call ID.
+                                Err(_) => false,
                             }
                         })
                 })
@@ -168,11 +169,137 @@ pub(crate) async fn dispatch_with_receipt(
     cancel: &CancellationToken,
     receipt: Option<crate::session::transcript::RequestReceipt>,
 ) -> AgentResult<DispatchOutcome> {
-    // The loop must stop on malformed output. Continuing without an exchange
-    // would send the same request again and could repeat external effects.
-    let positions = call_positions(ctx, reasoning)
-        .map_err(|_| AgentError::LlmError(INVALID_CALL_IDS.into()))?;
+    let positions = match call_positions(ctx, reasoning) {
+        Ok(positions) => positions,
+        Err(diagnostics) => {
+            return settle_invalid_batch(ctx, reasoning, cancel, receipt, diagnostics).await;
+        }
+    };
     dispatch_indexed(ctx, reasoning, catalog, cancel, receipt, positions).await
+}
+
+fn active_history_tool_ids(ctx: &StageContext) -> std::collections::HashSet<String> {
+    let history = ctx.session.transcript.read();
+    let mut ids = std::collections::HashSet::new();
+    for message in history
+        .entries()
+        .iter()
+        .filter(|entry| !history.is_excluded(entry.id()))
+        .filter_map(|entry| entry.as_message())
+    {
+        let BaseMessage::Ai {
+            content,
+            tool_calls,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        ids.extend(tool_calls.iter().map(|call| call.id.clone()));
+        for block in crate::messages::tool_pairing::inline_tool_calls(content).flatten() {
+            ids.insert(block.0.to_string());
+        }
+    }
+    ids
+}
+
+/// Give every malformed or colliding call a replay-safe ID for the committed
+/// error exchange; the model still receives one readable failure per call.
+fn sanitize_tool_call_ids(
+    reasoning: &Reasoning,
+    history_ids: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut used = history_ids.clone();
+    let mut ids = Vec::with_capacity(reasoning.tool_calls.len());
+    for (index, call) in reasoning.tool_calls.iter().enumerate() {
+        let original = call.id.as_str();
+        if !original.trim().is_empty() && used.insert(original.to_string()) {
+            ids.push(original.to_string());
+            continue;
+        }
+        let mut candidate = format!("invalid_call_{index}");
+        let mut suffix = 0usize;
+        while !used.insert(candidate.clone()) {
+            suffix += 1;
+            candidate = format!("invalid_call_{index}_{suffix}");
+        }
+        ids.push(candidate);
+    }
+    ids
+}
+
+async fn settle_invalid_batch(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+    diagnostics: DispatchOutcome,
+) -> AgentResult<DispatchOutcome> {
+    let history_ids = active_history_tool_ids(ctx);
+    let sanitized_ids = sanitize_tool_call_ids(reasoning, &history_ids);
+    let settled: Vec<_> = reasoning
+        .tool_calls
+        .iter()
+        .zip(sanitized_ids)
+        .map(|(call, id)| {
+            let input = if call.input.is_object() {
+                call.input.clone()
+            } else {
+                serde_json::json!({})
+            };
+            let call = ToolCall::new(id.clone(), call.name.clone(), input);
+            let result = ToolResult::error(&id, &call.name, INVALID_CALL_IDS);
+            SettledInvocation::unreported(call, result)
+        })
+        .collect();
+    let requests: Vec<ToolCallRequest> = settled
+        .iter()
+        .map(|entry| {
+            ToolCallRequest::new(
+                entry.call.id.clone(),
+                entry.call.name.clone(),
+                entry.call.input.clone(),
+            )
+        })
+        .collect();
+    let mut ai_msg = BaseMessage::ai_with_tool_calls(
+        reasoning.final_answer.clone().unwrap_or_default(),
+        requests,
+    );
+    if let Some(source) = &reasoning.source_message {
+        if ctx.session.transcript.read().get(source.id()).is_none() {
+            ai_msg = ai_msg.with_message_id(source.id());
+        }
+    }
+    let settled_flag = !cancel.is_cancelled() && reasoning.stream_interruption.is_none();
+    receipt
+        .filter(|_| settled_flag)
+        .unwrap_or_default()
+        .bind(&mut ai_msg);
+    let mut exchange = Vec::with_capacity(1 + settled.len());
+    exchange.push(ai_msg);
+    for entry in &settled {
+        exchange.push(crate::agent::stages::tool_dispatch::execution::settled_tool_message(entry));
+    }
+    crate::session::MessageTranscript::commit_tool_exchange(&ctx.session.transcript, exchange)
+        .await?;
+    {
+        let mut tracker = ctx.compact.token_tracker.write();
+        for entry in &settled {
+            tracker.add_estimated_tool_tokens(&entry.result.output);
+        }
+    }
+    handle_consecutive_failures(ctx, &settled).await;
+    if cancel.is_cancelled() {
+        return Err(AgentError::Interrupted);
+    }
+    let results = diagnostics
+        .results
+        .into_iter()
+        .zip(settled)
+        .map(|((original_call, _), settled)| (original_call, settled.result))
+        .collect();
+    Ok(DispatchOutcome { results })
 }
 
 // The ID index is already unique. Verify that the assistant exchange we
@@ -366,9 +493,12 @@ async fn dispatch_indexed(
             .zip(&reasoning.tool_calls)
             .any(|(entry, call)| entry.call.id != call.id || entry.result.tool_call_id != call.id)
     {
-        return Err(AgentError::LlmError(
-            "tool results do not match the requested batch".into(),
-        ));
+        debug_assert!(false, "tool results do not match the requested batch");
+        tracing::error!(
+            results = collect_outcome.results.len(),
+            requested = positions.len(),
+            "tool results do not match the requested batch"
+        );
     }
     let mut exchange = Vec::with_capacity(1 + collect_outcome.results.len());
     let settled = !cancel.is_cancelled()

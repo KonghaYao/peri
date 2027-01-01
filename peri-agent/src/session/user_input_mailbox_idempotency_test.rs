@@ -769,7 +769,7 @@ async fn a_steer_queued_during_reservation_cannot_promote_itself() {
 }
 
 #[tokio::test]
-async fn idle_enter_behind_a_pending_steer_waits_for_an_explicit_selection() {
+async fn idle_enter_behind_a_passive_steer_starts_a_new_prompt() {
     let (mailbox, inbox) = make_mailbox();
     let active = mailbox
         .attach_external_attempt(CancellationToken::new(), false)
@@ -783,23 +783,61 @@ async fn idle_enter_behind_a_pending_steer_waits_for_an_explicit_selection() {
         .await;
 
     let receipt = mailbox.enqueue_at_tool_boundary(&b).await.unwrap();
-    assert_eq!(receipt.results[0].state, UserInputState::Queued);
-    assert!(mailbox.reserve_run().is_none());
-    mailbox
-        .dispatch(&make_dispatch(&mailbox, &[&b]))
-        .await
-        .unwrap();
-    let selected = mailbox.reserve_run().unwrap();
+    assert_eq!(receipt.results[0].state, UserInputState::Dispatching);
+    let selected = mailbox
+        .reserve_run()
+        .expect("a passive steer cannot block the new prompt from starting");
     assert!(
         mailbox
             .attach_attempt(&selected, CancellationToken::new())
             .await
     );
-    mailbox.select_tool_boundary_inputs().await.unwrap();
     deliver_only_input(&mailbox, &inbox, &b).await;
     assert_eq!(
         record_state(&mailbox, &a.input_id),
         Some((UserInputState::Queued, false))
+    );
+}
+
+#[tokio::test]
+async fn idle_enter_behind_an_old_draft_starts_a_new_prompt() {
+    let inbox = Arc::new(SessionInbox::new(Arc::new(MessageQueue::new())));
+    let queue = inbox.queue();
+    let draft = make_input(
+        &UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {})),
+        "old draft",
+    );
+    queue
+        .enqueue(
+            peri_acp_types::session::QueuedMessage::prompt(
+                peri_acp_types::session::MessageSource::UserInput,
+                peri_acp_types::messages::BaseMessage::Human {
+                    id: MessageId::from(uuid::Uuid::parse_str(&draft.input_id).unwrap()),
+                    content: draft.content.clone(),
+                },
+            )
+            .with_original_draft(draft.original_draft.clone())
+            .with_policy(peri_acp_types::session::MessagePolicy::ensure_processing()),
+        )
+        .await
+        .unwrap();
+    let restored = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+    restored.hydrate().await.unwrap();
+    assert_eq!(
+        record_state(&restored, &draft.input_id),
+        Some((UserInputState::Queued, false))
+    );
+
+    let next = make_input(&restored, "new prompt");
+    let receipt = restored.enqueue_at_tool_boundary(&next).await.unwrap();
+    assert_eq!(receipt.results[0].state, UserInputState::Dispatching);
+    let selected = restored
+        .reserve_run()
+        .expect("an old draft cannot block a new tool-boundary prompt from starting");
+    assert!(
+        restored
+            .attach_attempt(&selected, CancellationToken::new())
+            .await
     );
 }
 
