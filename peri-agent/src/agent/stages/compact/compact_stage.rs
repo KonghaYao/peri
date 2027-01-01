@@ -6,9 +6,10 @@ use crate::agent::stages::{CompactInput, CompactOutput, StageContext};
 use crate::error::{AgentError, AgentResult};
 use crate::session::MessageTranscript;
 
-/// A proactive summary must reclaim at least a tenth of the window. Smaller
-/// rewrites would break the provider prompt cache without buying real headroom.
-const MIN_PROACTIVE_GAIN_DIVISOR: u64 = 10;
+/// A proactive summary triggered by the token threshold must reclaim at least
+/// a tenth of the window. Smaller rewrites would break the provider prompt
+/// cache without buying real headroom.
+const MIN_TOKEN_THRESHOLD_GAIN_DIVISOR: u64 = 10;
 
 pub async fn run_compact(input: CompactInput) -> AgentResult<CompactOutput> {
     run_compact_core(input).await
@@ -153,15 +154,19 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
                 .unwrap_or(0)
                 .saturating_sub(available)
         };
-        let min_window_gain = if over {
-            0
-        } else {
+        // Resident history pressure is an independent trigger. It must compact
+        // even when the reclaimed bytes are a small fraction of the token window.
+        let min_window_gain = if due && !over {
             ctx.compact
                 .context_budget
                 .as_ref()
                 .filter(|budget| budget.context_window > 0)
-                .map(|budget| u64::from(budget.context_window).div_ceil(MIN_PROACTIVE_GAIN_DIVISOR))
+                .map(|budget| {
+                    u64::from(budget.context_window).div_ceil(MIN_TOKEN_THRESHOLD_GAIN_DIVISOR)
+                })
                 .unwrap_or(0)
+        } else {
+            0
         };
         let scheduled =
             ctx.compact

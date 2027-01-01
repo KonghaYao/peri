@@ -425,6 +425,24 @@ async fn over_window_reasoning_turns_yield_to_compaction_instead_of_blocking() {
 }
 
 #[tokio::test]
+async fn resident_budget_compacts_below_the_token_gain_floor() {
+    let (_bound, mut ctx, _main, worker, _) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(200_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .max_resident_history_bytes = 1;
+    exchange(&ctx);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .expect("resident budget must not wait for the token gain floor");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn stop_during_yield_never_restarts_the_request_or_cancels_the_job() {
     let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
     ctx.session
