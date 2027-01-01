@@ -11,8 +11,7 @@ use peri_acp_types::session::{MessageKind, MessagePolicy, MessageSource, QueuedM
 use peri_acp_types::system_reminder::{
     encode_system_reminder, ReminderAudience, ReminderAudiences, ReminderCategory,
     ReminderDelivery, ReminderSeverity, ReminderSource, SystemReminder, TrustedSystemReminder,
-    TrustedSystemReminderFactory, MAX_REMINDER_BODY_BYTES, MAX_REMINDER_JSON_BYTES,
-    SYSTEM_REMINDER_VERSION,
+    TrustedSystemReminderFactory, MAX_REMINDER_JSON_BYTES, SYSTEM_REMINDER_VERSION,
 };
 use peri_acp_types::thread::{AgentStatus, ThreadId};
 use peri_agent::session::subagent::TerminalMqRoute;
@@ -216,8 +215,10 @@ pub(crate) async fn deliver_child_turn(
         tracing::error!(%child_thread_id, "recovery owner closed before terminal retry");
         return;
     };
+    // 有限退避重试：父级离线时仍在 prompt/dispatch 锁内，不能无限期拖住会话。
+    const RETRY_LIMIT: usize = 3;
     let mut delay = std::time::Duration::from_millis(100);
-    loop {
+    for attempt in 1..=RETRY_LIMIT {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
@@ -232,16 +233,20 @@ pub(crate) async fn deliver_child_turn(
                 return;
             }
             Err(error) if TerminalMqRoute::can_retry(&error) => {
-                tracing::warn!(%child_thread_id, %error, "recovery terminal retry pending");
+                tracing::warn!(%child_thread_id, %error, attempt, "recovery terminal retry pending");
                 delay = (delay * 2).min(std::time::Duration::from_secs(5));
             }
             Err(error) => {
-                tracing::error!(%child_thread_id, %error, "recovery terminal retry rejected");
+                tracing::error!(%child_thread_id, %error, attempt, "recovery terminal retry rejected");
                 return;
             }
         }
     }
-    tracing::error!(%child_thread_id, "recovery owner closed with unconfirmed terminal");
+    tracing::error!(
+        %child_thread_id,
+        retry_limit = RETRY_LIMIT,
+        "recovery terminal settlement remains unconfirmed; retry with session/resume"
+    );
 }
 
 /// 原子提交已经写入消息。唤醒只通知监听器复查，不能再走一次独立的写入。
@@ -285,32 +290,43 @@ fn child_result_reminder<'outcome>(
     agent_name: Option<&str>,
     outcome: &ChildTurnOutcome<'outcome>,
 ) -> anyhow::Result<(TrustedSystemReminder, Option<&'outcome str>)> {
-    let build = |title: Option<&str>, text: Option<&str>| {
-        build_child_notice(child_thread_id, parent, title, outcome, text)
-    };
-    let ChildTurnOutcome::Completed { output } = *outcome else {
-        let notice = build(agent_name, None).or_else(|_| {
-            let fallback = match outcome {
-                ChildTurnOutcome::Failed { code, .. } => ChildTurnOutcome::Failed {
-                    code: *code,
-                    message: "diagnostic omitted: too_large",
-                },
-                _ => return build(None, None),
+    match outcome {
+        ChildTurnOutcome::Completed { output } => {
+            // 按完整结果 → 省略结果 → 省略标题逐级降级，直到通知落在边界内。
+            let mut first_error = None;
+            for (title, text) in [
+                (agent_name, Some(*output)),
+                (agent_name, None),
+                (None, None),
+            ] {
+                match build_child_notice(child_thread_id, parent, title, outcome, text) {
+                    Ok(notice) => return Ok((notice, text)),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            tracing::warn!(
+                                %child_thread_id, parent_thread_id = %parent, %error,
+                                "recovered child result omitted; retaining the child thread reference"
+                            );
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            Err(first_error.expect("at least one candidate is attempted"))
+        }
+        ChildTurnOutcome::Failed { code, .. } => {
+            let fallback = ChildTurnOutcome::Failed {
+                code: *code,
+                message: "diagnostic omitted: too_large",
             };
-            build_child_notice(child_thread_id, parent, None, &fallback, None)
-        })?;
-        return Ok((notice, None));
-    };
-    match build(agent_name, Some(output)) {
-        Ok(notice) => return Ok((notice, Some(output))),
-        Err(error) => tracing::warn!(
-            %child_thread_id, parent_thread_id = %parent, %error,
-            "recovered child result omitted; retaining the child thread reference"
-        ),
+            build_child_notice(child_thread_id, parent, agent_name, outcome, None)
+                .or_else(|_| build_child_notice(child_thread_id, parent, None, &fallback, None))
+                .map(|notice| (notice, None))
+        }
+        _ => build_child_notice(child_thread_id, parent, agent_name, outcome, None)
+            .or_else(|_| build_child_notice(child_thread_id, parent, None, outcome, None))
+            .map(|notice| (notice, None)),
     }
-    // 恢复出的标题本身也可能超限。此时只保留固定名称、身份和回查入口。
-    let fallback = build(agent_name, None).or_else(|_| build(None, None))?;
-    Ok((fallback, None))
 }
 
 fn build_child_notice(
@@ -329,10 +345,6 @@ fn build_child_notice(
         ChildTurnOutcome::Completed { .. } => {
             body.push_str("stop_reason: end_turn\n");
             if let Some(output) = output {
-                anyhow::ensure!(
-                    output.len() <= MAX_REMINDER_BODY_BYTES,
-                    "child reply exceeds body limit"
-                );
                 body.push_str("result:\n");
                 body.push_str(output);
                 body.push('\n');
@@ -386,7 +398,7 @@ fn build_child_notice(
         }),
     };
     let notice = TrustedSystemReminderFactory::for_producer().construct(reminder)?;
-    // 正文、持久化 JSON 与模型 wire 有独立的字节上限，错误诊断同样可能在转义后超限。
+    // 正文/摘要/元数据由构造校验，这里只补持久化 JSON 与模型 wire 两个独立边界。
     anyhow::ensure!(
         serde_json::to_vec(notice.as_reminder())?.len() <= MAX_REMINDER_JSON_BYTES,
         "child result reminder exceeds JSON limit"

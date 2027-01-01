@@ -140,8 +140,10 @@ pub(in crate::host) async fn defer_long_context(
     generation: u64,
     structure: u64,
 ) {
-    const DEFER_AFTER_BYTES: usize = 256 * 1024;
-    const DEFER_AFTER_ENTRIES: usize = 128;
+    // 只有真正的大历史才值得每轮释放与整份重读；门槛低于常见长会话会让
+    // 每次成功 turn 都卸载、下轮再全量加载，内存与存储读互相放大。
+    const DEFER_AFTER_BYTES: usize = 4 * 1024 * 1024;
+    const DEFER_AFTER_ENTRIES: usize = 1024;
     let released = {
         let mut states = sessions.lock().await;
         let Some(state) = states.get_mut(session_id) else {

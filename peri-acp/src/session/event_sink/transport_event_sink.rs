@@ -279,9 +279,9 @@ impl EventSink for TransportEventSink {
             return Ok(());
         }
         // Async Compact 的 durable 提交事实不能等 prompt 收尾，也不能依赖后续
-        // 展示事件是否送达。兼容旧会话 Full 事件。
+        // 展示事件是否送达。旧策略事件仅保留历史解码，不参与提交观察。
         if let ExecutorEvent::CompactCompleted { strategy, .. } = event {
-            if matches!(strategy, CompactStrategy::Async | CompactStrategy::Full) {
+            if matches!(strategy, CompactStrategy::Async) {
                 if let Some(observer) = &self.compact_commit_observer {
                     observer.on_compact_committed(session_id).await;
                 }
@@ -439,8 +439,8 @@ impl EventSink for TransportEventSink {
             let expected = match &self.pending_probe {
                 Some(probe) => probe.pending_continuation(session_id).await,
                 None => {
-                    tracing::warn!(%session_id, "未注入续跑探针，保守上报 pendingContinuation");
-                    true
+                    tracing::warn!(%session_id, "未注入续跑探针，不上报待续跑");
+                    false
                 }
             };
             super::set_pending_continuation(&mut payload, expected);

@@ -1,4 +1,4 @@
-//! Full Compact 提交观察者：只有 Full 触发宿主回调，展示事件不被吞掉。
+//! Compact 提交观察者：只有现行 Async 提交触发宿主回调，展示事件不被吞掉。
 
 use crate::session::event_sink::transport_event_sink::CompactCommitObserver;
 use crate::session::event_sink::transport_event_sink::TransportEventSink;
@@ -43,7 +43,7 @@ impl AcpTransport for RecordingTransport {
 }
 
 #[tokio::test]
-async fn full_compact_completion_notifies_commit_observer_but_other_strategies_do_not() {
+async fn async_compact_completion_notifies_commit_observer_but_legacy_strategies_do_not() {
     #[derive(Default)]
     struct CountingObserver {
         calls: Mutex<Vec<String>>,
@@ -87,6 +87,7 @@ async fn full_compact_completion_notifies_commit_observer_but_other_strategies_d
         peri_acp_types::event::CompactStrategy::Full,
         peri_acp_types::event::CompactStrategy::Micro,
         peri_acp_types::event::CompactStrategy::Smart,
+        peri_acp_types::event::CompactStrategy::Async,
     ] {
         sink.push_event("s1", &completed(strategy), 0)
             .await
@@ -96,12 +97,12 @@ async fn full_compact_completion_notifies_commit_observer_but_other_strategies_d
     assert_eq!(
         observer.calls.lock().unwrap().as_slice(),
         ["s1".to_string()],
-        "只有 Full 提交产生检查点；Micro/Smart 不得伪造 Full 窗口事实"
+        "只有现行 Async 提交产生检查点；历史/旧策略不得伪造提交事实"
     );
     let notifications = transport.notifications.lock().unwrap();
     assert_eq!(
         notifications.len(),
-        3,
+        4,
         "提交观察者不吞掉原有 CompactCompleted 展示事件"
     );
 }

@@ -697,7 +697,7 @@ async fn activation_query_error_is_retried_until_the_reminder_is_processed() {
 
 #[tokio::test]
 #[serial]
-async fn pending_continuation_query_failure_reports_true() {
+async fn pending_continuation_query_failure_is_unknown_not_pending() {
     use crate::host::pending_continuation::PendingContinuationProbe;
     use crate::session::event_sink::{EventSink, TransportEventSink};
 
@@ -721,8 +721,63 @@ async fn pending_continuation_query_failure_reports_true() {
         .await;
     let messages = harness.recorded.notifications();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].1["_meta"]["peri.pendingContinuation"], true);
+    assert_eq!(
+        messages[0].1["_meta"]["peri.pendingContinuation"], false,
+        "查询失败是未知，不得折算为已确认待续跑"
+    );
     assert_eq!(messages[1].1["_meta"]["peri.pendingContinuation"], false);
+    manager.pre_close_session(&harness.session_id);
+}
+
+/// 取消唤醒是边沿事件：同一已取消令牌在重复 MQ 唤醒下只提示一次调度器。
+#[tokio::test]
+#[serial]
+async fn cancelled_recovery_wake_is_edge_triggered_once() {
+    let mut harness = ActivationHarness::new().await;
+    let manager = &harness.cfg.session_manager;
+    let runtime = manager.get_session(&harness.session_id).unwrap();
+    runtime.activation.allow();
+    let parent = ThreadId::from(harness.session_id.clone());
+    let child = ThreadId::from("recovered-child".to_owned());
+    let cancel = CancellationToken::new();
+    assert!(runtime.record_recovery_parent(parent.clone(), None, &[]));
+    let task_manager = runtime.task_manager.clone();
+    let registered = runtime
+        .register_recovery_task(
+            parent,
+            harness.session_id.clone(),
+            child,
+            cancel.clone(),
+            &task_manager,
+        )
+        .expect("test recovery task registration");
+    assert!(registered);
+    cancel.cancel();
+
+    harness.listen();
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        harness.receiver.as_mut().unwrap().recv(),
+    )
+    .await
+    .expect("cancellation edge must wake the continuation scheduler")
+    .unwrap();
+    assert_eq!(first.session_id, harness.session_id);
+
+    let queue = manager.v2_queue_for(&harness.session_id).unwrap();
+    for _ in 0..5 {
+        queue.request_recheck();
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            harness.receiver.as_mut().unwrap().recv(),
+        )
+        .await
+        .is_err(),
+        "repeated wake signals must not re-emit the cancellation request"
+    );
     manager.pre_close_session(&harness.session_id);
 }
 

@@ -402,7 +402,9 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
     let recovery = harness.recovery();
     let mut report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered.len(), 3);
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
 
     // 故意让中间层先取得启动资格，排除依赖 worker 已登记的假阳性。
     report.recovered = vec!["lead".into(), "w1".into()];
@@ -411,7 +413,9 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
         parent_notices(&harness, "lead").await.len() == 1
     })
     .await;
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
     assert_eq!(harness.recovery_rows("lead").await.len(), 1);
     assert_eq!(
         settled_meta(&harness, "lead").await.work_state,
@@ -450,8 +454,14 @@ async fn recovered_resumer_waits_for_redirected_sibling_before_reporting() {
     let recovery = harness.recovery();
     let mut report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered.len(), 2);
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "resumer").await);
-    assert!(!recovery::waiting_for_child_results(&harness.cfg, "sibling").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "resumer")
+        .await
+        .unwrap());
+    assert!(
+        !recovery::waiting_for_child_results(&harness.cfg, "sibling")
+            .await
+            .unwrap()
+    );
 
     // 直到实际收件人启动后才放行 sibling，不能依赖父级任务已登记。
     report.recovered = vec!["resumer".into()];
@@ -522,9 +532,13 @@ async fn recovered_lead_does_not_wait_for_a_redirected_worker() {
     harness.set_working("worker").await;
     let recovery = harness.recovery();
     recovery.enter(&root).await.unwrap();
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
     set_completion_target(&harness, "worker", Some(&root)).await;
-    assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
