@@ -269,6 +269,25 @@ impl<'event> OtlpSink<'event> {
         self.put(b"}}")
     }
 
+    /// OTLP 的每个数组元素都是一个独立的 AnyValue，标签本身可以包含逗号。
+    pub(crate) fn attr_strings(
+        &mut self,
+        key: &str,
+        values: &[String],
+    ) -> Result<(), LangfuseError> {
+        self.begin_attr(key)?;
+        self.put(br#""arrayValue":{"values":["#)?;
+        for (index, value) in values.iter().enumerate() {
+            if index != 0 {
+                self.put(b",")?;
+            }
+            self.put(br#"{"stringValue":"#)?;
+            self.put_quoted(value)?;
+            self.put(b"}")?;
+        }
+        self.put(b"]}}}")
+    }
+
     /// int 属性。
     pub(crate) fn attr_int(&mut self, key: &str, value: i64) -> Result<(), LangfuseError> {
         self.begin_attr(key)?;

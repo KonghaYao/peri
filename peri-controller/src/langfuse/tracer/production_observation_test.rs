@@ -575,7 +575,7 @@ impl CaptureServer {
         }
     }
 
-    /// 已上线的观测 span（name + 字符串属性），按到达顺序。
+    /// 已上线的观测 span（名称、字符串属性和标签），按到达顺序。
     pub(super) fn spans(&self) -> Vec<SpanView> {
         self.bodies
             .lock()
@@ -625,10 +625,11 @@ fn read_http_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(body)
 }
 
-/// OTLP span 视图：名称与字符串属性。
+/// OTLP span 视图：标签按数组逐项读取，保留元素边界。
 pub(super) struct SpanView {
     pub(super) name: String,
     pub(super) attributes: HashMap<String, String>,
+    pub(super) tags: Vec<String>,
 }
 
 fn otlp_spans(body: &[u8]) -> Vec<SpanView> {
@@ -645,8 +646,20 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
             let attributes = object.get("attributes").and_then(|value| value.as_array());
             if let (Some(name), Some(attributes)) = (name, attributes) {
                 let mut map = HashMap::new();
+                let mut tags = Vec::new();
                 for attribute in attributes {
                     let key = attribute.get("key").and_then(|value| value.as_str());
+                    if key == Some("langfuse.trace.tags") {
+                        let values = attribute["value"]["arrayValue"]["values"]
+                            .as_array()
+                            .expect("tags must be an OTLP array");
+                        tags.extend(values.iter().map(|item| {
+                            item["stringValue"]
+                                .as_str()
+                                .expect("each tag must be a string")
+                                .to_owned()
+                        }));
+                    }
                     let text = attribute
                         .get("value")
                         .and_then(|value| value.get("stringValue"))
@@ -658,6 +671,7 @@ fn collect_spans(value: &serde_json::Value, spans: &mut Vec<SpanView>) {
                 spans.push(SpanView {
                     name: name.to_string(),
                     attributes: map,
+                    tags,
                 });
             }
             for nested in object.values() {

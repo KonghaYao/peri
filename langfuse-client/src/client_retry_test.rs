@@ -178,6 +178,37 @@ async fn retry_after_exceeding_budget_does_not_retry() {
 }
 
 #[tokio::test]
+async fn retry_after_survives_handoff_to_the_next_export_cycle() {
+    let mut server = mockito::Server::new_async().await;
+    let mock = server
+        .mock("POST", "/api/public/otel/v1/traces")
+        .with_status(429)
+        .with_header("Retry-After", "120")
+        .expect(1)
+        .create_async()
+        .await;
+    let client = client(&server.url(), 3);
+    let payload = client
+        .encode_direct(vec![event()], client.export_config().max_request_bytes)
+        .unwrap();
+    let outcome = client
+        .send_payload(&payload, &mut super::MemoryCheckpoint::new())
+        .await;
+    let super::SendOutcome::Retryable {
+        error,
+        retry_after,
+        attempts,
+    } = outcome
+    else {
+        panic!("rate-limited payload must remain retryable");
+    };
+    assert_eq!(attempts, 1);
+    assert_eq!(retry_after, Duration::from_secs(120));
+    assert!(error.to_string().contains("time budget"));
+    mock.assert_async().await;
+}
+
+#[tokio::test]
 async fn retry_wait_is_limited_by_cumulative_budget() {
     let mut server = mockito::Server::new_async().await;
     let mock = server

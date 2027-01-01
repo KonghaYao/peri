@@ -154,11 +154,9 @@ async fn configured_trace_metadata_reaches_otlp_attributes() {
     .await
     .expect("合法部署配置必须构造出真实 session");
     let session: Arc<dyn LangfuseSessionLike> = Arc::new(session);
-    let mut tracer = LangfuseTracer::new(
-        session,
-        "sess_otlp".to_string(),
-        config_with_trace_attrs(1.0),
-    );
+    let mut config = config_with_trace_attrs(1.0);
+    config.tags.push("checks:one,two".to_string());
+    let mut tracer = LangfuseTracer::new(session, "sess_otlp".to_string(), config);
 
     tracer.on_turn_start("hello");
     tracer
@@ -171,10 +169,10 @@ async fn configured_trace_metadata_reaches_otlp_attributes() {
         .into_iter()
         .find(|span| span.name.starts_with("turn "))
         .expect("OTLP 必须包含 trace 根 span");
+    assert_eq!(trace_span.tags, ["env:prod", "checks:one,two"]);
     for (key, expected) in [
         ("langfuse.trace.metadata.agent_id", AGENT_ID),
         ("langfuse.trace.metadata.session_name", SESSION_NAME),
-        ("langfuse.trace.tags", "env:prod"),
     ] {
         assert_eq!(
             trace_span.attributes.get(key).map(String::as_str),

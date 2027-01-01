@@ -452,7 +452,7 @@ fn generation_create_preserves_model_usage_cost_prompt_and_session_fields() {
             "langfuse.observation.model.parameters",
             "{\"temperature\":0.2}",
         ),
-        ("langfuse.observation.usage_details", "{\"total\":7}"),
+        ("langfuse.observation.usage_details", "{\"input\":3}"),
         ("langfuse.observation.cost_details", "{\"total\":0.1}"),
         ("langfuse.observation.prompt.name", "prompt"),
         (
@@ -471,7 +471,80 @@ fn generation_create_preserves_model_usage_cost_prompt_and_session_fields() {
         attr(span, "gen_ai.usage.input"),
         Some(&json!({"intValue": 3}))
     );
+    assert_eq!(
+        attr(span, "langfuse.observation.prompt.version"),
+        Some(&json!({"intValue": 4}))
+    );
     assert_eq!(span["status"], json!({"code": 2, "message": "failed"}));
+}
+
+#[test]
+fn generation_usage_preserves_large_counts_explicit_zero_and_legacy_fallback() {
+    let mut details = common_body();
+    details["usageDetails"] = json!({"input": 4294967296_i64, "cache_read_input_tokens": 0});
+    let mut legacy = common_body();
+    legacy["id"] = json!("legacy");
+    legacy["usage"] = json!({"total": 7});
+    let wire = wire(&[
+        event("generation-create", details),
+        event("generation-create", legacy),
+        event(
+            "generation-create",
+            json!({"id":"missing", "traceId":"tr-ace"}),
+        ),
+    ]);
+    let spans = spans(&wire);
+    let key = "langfuse.observation.usage_details";
+    assert_eq!(
+        attr(&spans[0], key),
+        Some(&json!({"stringValue": r#"{"cache_read_input_tokens":0,"input":4294967296}"#}))
+    );
+    assert_eq!(
+        attr(&spans[0], "gen_ai.usage.input"),
+        Some(&json!({"intValue": 4294967296_i64}))
+    );
+    assert_eq!(
+        attr(&spans[0], "gen_ai.usage.cache_read_input_tokens"),
+        Some(&json!({"intValue": 0}))
+    );
+    assert_eq!(
+        attr(&spans[1], key),
+        Some(&json!({"stringValue": r#"{"total":7}"#}))
+    );
+    assert_eq!(attr(&spans[2], key), None);
+}
+
+#[test]
+fn observation_levels_and_messages_are_distinct_from_otlp_error_status() {
+    for kind in [
+        "span-create",
+        "event-create",
+        "observation-create",
+        "generation-create",
+    ] {
+        for level in ["DEBUG", "DEFAULT", "WARNING", "ERROR"] {
+            let mut body = create_body(kind);
+            body["level"] = json!(level);
+            let wire = wire(&[event(kind, body)]);
+            let span = &spans(&wire)[0];
+            assert_eq!(
+                attr(span, "langfuse.observation.level"),
+                Some(&json!({"stringValue": level})),
+                "{kind}"
+            );
+            assert_eq!(
+                attr(span, "langfuse.observation.status_message"),
+                Some(&json!({"stringValue": "failed"})),
+                "{kind}"
+            );
+            let status = if level == "ERROR" {
+                json!({"code": 2, "message": "failed"})
+            } else {
+                json!({})
+            };
+            assert_eq!(span["status"], status, "{kind} {level}");
+        }
+    }
 }
 
 #[test]
@@ -502,7 +575,7 @@ fn trace_attributes_remain_distinct_and_metadata_has_filterable_fields() {
         "trace-create",
         json!({
             "id": "tr-ace", "name": "trace", "sessionId": "session", "userId": "user",
-            "release": "release", "version": "v1", "environment": "test", "tags": ["one", "two"],
+            "release": "release", "version": "v1", "environment": "test", "tags": ["one,two", "标签\"\n"],
             "input": {"q": 1}, "output": [2], "metadata": {"category": "test"}, "public": true
         }),
     )]);
@@ -513,21 +586,25 @@ fn trace_attributes_remain_distinct_and_metadata_has_filterable_fields() {
         ("langfuse.release", "release"),
         ("langfuse.version", "v1"),
         ("langfuse.environment", "test"),
-        ("langfuse.trace.tags", "one,two"),
         ("langfuse.trace.input", "{\"q\":1}"),
         ("langfuse.trace.output", "[2]"),
         ("langfuse.trace.name", "trace"),
         ("langfuse.trace.metadata", "{\"category\":\"test\"}"),
         ("langfuse.trace.metadata.category", "test"),
     ];
-    assert_eq!(attrs(span).len(), expected.len());
-    {
-        let attributes = attrs(span);
-        let paired_attributes = attributes.iter().zip(expected);
-        for ((actual_key, actual_value), (key, value)) in paired_attributes {
-            assert_eq!(*actual_key, key);
-            assert_eq!(**actual_value, json!({"stringValue": value}));
-        }
+    assert_eq!(attrs(span).len(), expected.len() + 1);
+    assert_eq!(
+        attr(span, "langfuse.trace.tags"),
+        Some(&json!({"arrayValue": {"values": [
+            {"stringValue": "one,two"}, {"stringValue": "标签\"\n"}
+        ]}}))
+    );
+    for (key, value) in expected {
+        assert_eq!(
+            attr(span, key),
+            Some(&json!({"stringValue": value})),
+            "{key}"
+        );
     }
 }
 
@@ -658,4 +735,26 @@ fn empty_conversion_retains_single_resource_and_scope_envelope() {
             "scopeSpans": [{"scope": {"name": "langfuse-client", "version": env!("CARGO_PKG_VERSION")}, "spans": []}]
         }]})
     );
+}
+
+#[test]
+fn typed_generation_and_generation_create_share_model_attributes() {
+    let mut body = common_body();
+    body["model"] = json!("demo");
+    body["modelParameters"] = json!({"temperature":0.2});
+    body["usage"] = json!({"input": 7});
+    body["completionStartTime"] = json!("1970-01-01T00:00:02.5Z");
+    let generation = event("generation-create", body.clone());
+    body["type"] = json!("GENERATION");
+    let wire = wire(&[generation, event("observation-create", body)]);
+    for key in [
+        "model.name",
+        "model.parameters",
+        "usage_details",
+        "completion_start_time",
+    ] {
+        let attr_name = format!("langfuse.observation.{key}");
+        let expected = attr(&spans(&wire)[0], &attr_name).unwrap();
+        assert_eq!(attr(&spans(&wire)[1], &attr_name), Some(expected));
+    }
 }

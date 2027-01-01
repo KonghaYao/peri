@@ -5,7 +5,7 @@ use super::OtlpSink;
 use super::SpanStatus;
 use crate::types::TraceBody;
 
-/// trace-create → OTLP span；属性书写顺序即输出字节顺序（与旧 serde 基线逐字节一致）。
+/// trace-create → OTLP span；属性书写顺序即输出字节顺序。
 pub(super) fn trace_create(
     body: &TraceBody,
     timestamp: &str,
@@ -40,8 +40,7 @@ pub(super) fn trace_create(
         sink.attr_str("langfuse.environment", environment)?;
     }
     if let Some(tags) = body.tags.as_ref() {
-        let joined = tags.join(",");
-        sink.attr_str("langfuse.trace.tags", &joined)?;
+        sink.attr_strings("langfuse.trace.tags", tags)?;
     }
     if let Some(input) = super::frozen_input(body.input.as_ref(), view.input) {
         sink.attr_frozen("langfuse.trace.input", input)?;
