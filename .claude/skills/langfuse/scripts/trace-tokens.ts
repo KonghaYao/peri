@@ -45,7 +45,7 @@ if (!traceId && index !== undefined) {
 
 if (!traceId) { console.error("Usage: bun trace-tokens.ts <traceId>  or  --index <N>"); process.exit(1); }
 
-const observations = await fetchObservations(traceId);
+const { observations } = await fetchObservations(traceId);
 
 const generations = observations.filter((o: any) => o.type === "GENERATION");
 if (!generations.length) {

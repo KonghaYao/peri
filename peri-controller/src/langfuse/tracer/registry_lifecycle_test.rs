@@ -67,6 +67,104 @@ fn test_duplicate_stop_turn_end_closes_open_observation_once() {
     assert!(registry.cleanup_turn_end().is_empty());
 }
 
+/// [回归测试] 后台 child 先到 Start、Stop 先于 join 到达时，父 turn 结束不能
+/// 因为 PendingInvocation 状态永久保留 pending_start；应按既有 ParentLost 路径收尾。
+#[test]
+fn test_stopped_pending_background_start_is_released_at_turn_end() {
+    let mut registry = SubagentRegistry::new();
+    registry.set_main_agent_id("main".to_string());
+    assert!(matches!(
+        registry.on_subagent_start("main", "child-bg", "worker", true),
+        SubagentStartOutcome::Pending
+    ));
+    assert!(registry
+        .on_subagent_stop("main", "child-bg", "done", false)
+        .is_none());
+    assert_eq!(
+        registry.status_of("child-bg"),
+        Some(&SubagentStatus::PendingInvocation)
+    );
+    assert_eq!(
+        registry.pending_starts.len(),
+        1,
+        "join 前 Stop 仅暂存，仍等待父 ToolStart"
+    );
+    assert!(
+        !registry.runs_past_turn("child-bg"),
+        "已收 Stop 的 PendingInvocation 不应跨 turn 保留"
+    );
+
+    let closed = registry.cleanup_turn_end();
+    assert!(
+        closed.is_empty(),
+        "未 join 的 child 没有 AGENT observation 可关闭"
+    );
+    assert_eq!(
+        registry.status_of("child-bg"),
+        Some(&SubagentStatus::Incomplete(IncompleteReason::ParentLost))
+    );
+    assert!(
+        registry.pending_starts.is_empty(),
+        "turn 结束必须释放已停止的 pending_start"
+    );
+    assert_eq!(registry.incomplete_count(), 1);
+}
+
+/// [回归测试] 父链遍历不得在 32 层静默截断；后台祖先经过 40 层仍应被判定为跨 turn。
+#[test]
+fn test_background_ancestor_outlives_turn_beyond_32_levels() {
+    let mut registry = SubagentRegistry::new();
+    registry.set_main_agent_id("main".to_string());
+    let depth = 40;
+    let mut parent = "main".to_string();
+    for level in 1..=depth {
+        let child = format!("child-{level}");
+        registry.register_invocation(
+            &parent,
+            &format!("call-{level}"),
+            &serde_json::json!({}),
+            "parent-stage",
+        );
+        assert!(matches!(
+            registry.on_subagent_start(&parent, &child, "worker", level == 1),
+            SubagentStartOutcome::Joined { .. }
+        ));
+        parent = child;
+    }
+    let leaf = format!("child-{depth}");
+    assert!(
+        registry.outlives_turn(&leaf),
+        "后台祖先在 32 层之外仍必须被找到"
+    );
+    assert!(registry.runs_past_turn(&leaf));
+}
+
+/// [回归测试] 异常成环的父链必须终止并记录告警，而不是无限循环。
+#[test]
+fn test_cyclic_parent_chain_terminates() {
+    let mut registry = SubagentRegistry::new();
+    registry.set_main_agent_id("main".to_string());
+    registry.register_invocation("main", "call-1", &serde_json::json!({}), "parent-stage");
+    assert!(matches!(
+        registry.on_subagent_start("main", "child-1", "worker", false),
+        SubagentStartOutcome::Joined { .. }
+    ));
+    registry.register_invocation("child-1", "call-2", &serde_json::json!({}), "parent-stage");
+    assert!(matches!(
+        registry.on_subagent_start("child-1", "child-2", "worker", false),
+        SubagentStartOutcome::Joined { .. }
+    ));
+    let key = registry
+        .invocation_key_of("child-1")
+        .expect("child-1 must retain its invocation key");
+    registry
+        .invocations
+        .get_mut(&key)
+        .expect("child-1 invocation must exist")
+        .parent_agent_id = "child-2".to_string();
+    assert!(!registry.outlives_turn("child-2"));
+}
+
 #[test]
 fn test_duplicate_stop_after_closed_does_not_reopen_observation() {
     let (mut registry, observation_id) = make_active_registry();

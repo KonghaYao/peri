@@ -562,6 +562,30 @@ fn all_note_texts(state: &mut BridgeState) -> Vec<String> {
     texts
 }
 
+fn published_note_texts() -> Vec<String> {
+    fn collect(units: &im::Vector<TuiRenderUnit>, out: &mut Vec<String>) {
+        for unit in units {
+            match unit {
+                TuiRenderUnit::TuiSystemNote(note) => out.push(note.text.clone()),
+                TuiRenderUnit::TuiCollapsedGroup(group) => {
+                    for inner in &group.view_models {
+                        if let TuiRenderUnit::TuiSystemNote(note) = inner {
+                            out.push(note.text.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut texts = Vec::new();
+    collect(
+        &crate::kit::atoms::VIEW_MODELS.state().read().items,
+        &mut texts,
+    );
+    texts
+}
+
 fn async_completed(tokens: u64) -> AcpEventData {
     AcpEventData::CompactCompleted {
         summary: String::new(),
@@ -828,6 +852,128 @@ fn test_rewind_and_agent_failure_clear_compacting_row() {
         "执行失败应清除压缩中行: {notes:?}"
     );
     assert!(notes.iter().any(|text| text.contains("provider down")));
+}
+
+#[test]
+#[serial]
+fn test_compacting_note_in_legacy_span_is_hidden_and_allows_next_schedule() {
+    use crate::kit::history_paging::{
+        close_own_entry, mark_own_entry, note_own_entry_unit, reset_browsing_state,
+    };
+    use crate::kit::history_window::{HistoryWindow, HistoryWindowConfig};
+
+    reset_browsing_state();
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    state.window = HistoryWindow::new(HistoryWindowConfig::default());
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    assert!(
+        state.committed.iter().any(
+            |unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        )
+    );
+    // legacy 分页区间覆盖 note 槽位：清理不得跳过它而留下永久提示。
+    mark_own_entry("legacy:page", 1);
+    note_own_entry_unit(0);
+    close_own_entry();
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactEnded {
+            strategy: "async".into(),
+            outcome: "failed".into(),
+        },
+    );
+    assert!(
+        state.committed.iter().all(
+            |unit| !matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        ),
+        "旧区间内的压缩中行必须被隐藏"
+    );
+    assert!(
+        published_note_texts().is_empty(),
+        "展示快照不得包含已清除的压缩中行: {:?}",
+        published_note_texts()
+    );
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec![compacting.clone()]);
+    assert_eq!(
+        published_note_texts(),
+        vec![compacting],
+        "隐藏哨兵不得抑制后续压缩提示"
+    );
+    reset_browsing_state();
+}
+
+#[test]
+#[serial]
+fn test_compacting_note_in_mapped_window_slot_is_hidden_and_allows_next_schedule() {
+    use crate::kit::history_window::{
+        HistoryWindow, HistoryWindowConfig, PersistentEntryKey, WindowIdentity,
+    };
+
+    let compacting = crate::i18n::tr("app-compact-compressing");
+    let mut state = compact_test_state();
+    state.window = HistoryWindow::new(HistoryWindowConfig::enabled());
+    state
+        .window
+        .begin_window(WindowIdentity::new("test-session", "gen-1", 1, "snap-1"));
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    super::dispatch_and_notify(&mut state, &AcpEventData::TurnDone);
+    let key = PersistentEntryKey::own("test-session:mapped");
+    assert!(
+        state.window.mark_existing_display_slot(key, 0, 1),
+        "测试夹具须占用 note 所在槽位"
+    );
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactEnded {
+            strategy: "async".into(),
+            outcome: "failed".into(),
+        },
+    );
+    assert!(
+        state.committed.iter().all(
+            |unit| !matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.text == compacting)
+        ),
+        "已映射槽位内的压缩中行必须被隐藏"
+    );
+    assert!(
+        published_note_texts().is_empty(),
+        "展示快照不得包含已清除的压缩中行: {:?}",
+        published_note_texts()
+    );
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec![compacting.clone()]);
+    assert_eq!(
+        published_note_texts(),
+        vec![compacting],
+        "隐藏哨兵不得抑制后续压缩提示"
+    );
 }
 
 #[test]

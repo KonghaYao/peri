@@ -3,7 +3,8 @@
 //! These tests run the real `peri` binary (ACP host, agent loop, session close,
 //! shell executor) against a fixture HTTP provider. Only the model wire is
 //! mocked. The bounded wait is shortened through the `test-support` feature;
-//! production builds keep the 120s default.
+//! production builds default to 120s and can override it with
+//! `PERI_PRINT_HANDOFF_WINDOW_MS` (0 disables the wait).
 //!
 //! Each test records the final print session state (`_meta.pendingTasks`), the print
 //! projection, the exit code, whether the shell child is still alive after
@@ -577,10 +578,15 @@ async fn scenario1_deadline_with_active_shell_task() {
         read_trimmed(&siglog),
     );
 
-    // Mechanism: the deadline expires with the task unsettled → EndTurn with
-    // pendingTasks; print must not project that as success.
+    // Mechanism: the deadline expires with the task unsettled → timeout error
+    // with pendingTasks; print must not project that as success.
+    let response = outcome
+        .print_response()
+        .expect("scenario1 deadline with active shell task: print diagnostic must be emitted");
+    assert_eq!(response["stopReason"], json!("error"));
+    assert_eq!(response["error"]["message"], json!(DELIVERY_TIMEOUT));
     assert_eq!(outcome.pending_tasks(), json!(1));
-    assert_eq!(outcome.stop_reason(), json!("end_turn"));
+    assert_eq!(outcome.stop_reason(), json!("error"));
     assert_eq!(outcome.status(), json!("incomplete"));
     assert_ne!(outcome.exit_code(), Some(0));
     assert_eq!(
@@ -749,14 +755,17 @@ async fn scenario3_deadline_race_repeated_runs() {
         rows.len()
     );
     // The boundary can fall after task delivery but before the reply (2b).
-    // All other incomplete outcomes must still have one unsettled task.
+    // Every deadline outcome reports the timeout error and never projects as
+    // success; the unsettled count may be 0 if the task was already consumed.
     let projection_mismatches = rows
         .iter()
         .filter(|row| {
             let pending = row["pending_tasks"] == json!(1);
             let not_completed = row["status"] == json!("incomplete") && row["exit"] != json!(0);
             if row["delivery_timeout"] == true {
-                return !row["pending_tasks"].is_null() || !not_completed || row["close"] != "ok";
+                return (row["pending_tasks"] != json!(1) && !row["pending_tasks"].is_null())
+                    || !not_completed
+                    || row["close"] != "ok";
             }
             pending != not_completed
         })
@@ -800,10 +809,15 @@ async fn scenario4_close_with_active_child() {
         read_trimmed(&siglog),
     );
 
-    // The terminal response is still EndTurn; close may fail or may SIGKILL the
-    // child. Record which one happened and require cleanup in either case.
-    assert_eq!(outcome.stop_reason(), json!("end_turn"));
+    // The deadline expires with the child task unsettled; the terminal
+    // response is a timeout error rather than a successful EndTurn.
+    let response = outcome
+        .print_response()
+        .expect("scenario4 close with active child: print diagnostic must be emitted");
+    assert_eq!(response["stopReason"], json!("error"));
+    assert_eq!(response["error"]["message"], json!(DELIVERY_TIMEOUT));
     assert_eq!(outcome.pending_tasks(), json!(1));
+    assert_eq!(outcome.stop_reason(), json!("error"));
     assert_eq!(outcome.status(), json!("incomplete"));
     assert_ne!(outcome.exit_code(), Some(0));
     assert_eq!(outcome.stdout_json().expect("scenario4 close with active child: the fixture process outcome must include the expected output stream")["pending_tasks"], json!(1));
@@ -856,9 +870,15 @@ async fn scenario4b_close_rejected_with_detached_descendant() {
         read_trimmed(&siglog),
     );
 
-    // The turn itself succeeded, but close could not settle the escaped
-    // descendant: print reports a cleanup failure and exits non-zero.
-    assert_eq!(outcome.stop_reason(), json!("end_turn"));
+    // The deadline expires while the task is unsettled, then close cannot
+    // settle the escaped descendant: print reports the timeout error plus a
+    // cleanup failure and exits non-zero.
+    let response = outcome
+        .print_response()
+        .expect("scenario4b close rejected: print diagnostic must be emitted");
+    assert_eq!(response["stopReason"], json!("error"));
+    assert_eq!(response["error"]["message"], json!(DELIVERY_TIMEOUT));
+    assert_eq!(outcome.stop_reason(), json!("error"));
     assert_eq!(outcome.status(), json!("incomplete"));
     assert_eq!(outcome.pending_tasks(), json!(1));
     let close = outcome.close_diag().unwrap_or_default();
@@ -927,7 +947,12 @@ async fn scenario5_nested_child_task_settlement() {
     // Construction check: the sub-agent really ran and really owned a shell.
     assert!(outcome.child_steps >= 2, "child model was not exercised");
     assert!(pid.is_some(), "child shell task never started");
-    assert_eq!(outcome.stop_reason(), json!("end_turn"));
+    let response = outcome
+        .print_response()
+        .expect("scenario5 nested child task settlement: print diagnostic must be emitted");
+    assert_eq!(response["stopReason"], json!("error"));
+    assert_eq!(response["error"]["message"], json!(DELIVERY_TIMEOUT));
+    assert_eq!(outcome.stop_reason(), json!("error"));
     // The shell is still outstanding. If the parent deadline wins before
     // child handoff, the independent child itself also owns one live task.
     let close = outcome.close_diag().expect("close diagnostic");

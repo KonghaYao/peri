@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { auditObservationTree, buildObservationParams, buildTraceDiscoveryParams, buildTraceFilterConditions, clampTraceLimit, detectAnomalies, estimateCost, estimateGenerationsCost, fmtLatency, genTokens, parseFilterArgs, parseRetryAfter, sortObservationsChronologically, splitGenerationAgentSegments, summarizeErrors, summarizeLatency, summarizeTokens, summarizeTraceMetrics, totalInputTraffic, traceFromObservations, traceSummariesFromObservations } from "./lib.ts";
+import { auditObservationTree, buildObservationParams, buildTraceDiscoveryParams, buildTraceFilterConditions, clampTraceLimit, detectAnomalies, estimateCost, estimateGenerationsCost, fetchObservationRows, fetchObservations, fmtLatency, genTokens, normalizeTraceOrder, parseFilterArgs, parseRetryAfter, sortObservationsChronologically, splitGenerationAgentSegments, summarizeErrors, summarizeLatency, summarizeTokens, summarizeTraceMetrics, totalInputTraffic, traceFromObservations, traceSummariesFromObservations } from "./lib.ts";
 
 describe("Langfuse report pure logic", () => {
   test("usageDetails 将 raw input、cache read、cache creation、output 各计一次且不为负", () => {
@@ -161,8 +161,12 @@ describe("Langfuse report pure logic", () => {
     ]);
   });
 
-  test("v2 不支持的 --order 明确报错并给出替代命令", () => {
-    expect(() => buildTraceDiscoveryParams({ orderBy: "latency.desc" })).toThrow(/langfuse-cli api observations list/);
+  test("v2 未知 --order 回退默认 timestamp.desc", () => {
+    expect(buildTraceDiscoveryParams({ orderBy: "latency.desc" }).toString()).toBe(
+      buildTraceDiscoveryParams({}).toString(),
+    );
+    expect(normalizeTraceOrder("latency.desc")).toBe("timestamp.desc");
+    expect(normalizeTraceOrder("timestamp.asc")).toBe("timestamp.asc");
     expect(buildTraceDiscoveryParams({ orderBy: "timestamp.asc" }).get("isRootObservation")).toBe("true");
   });
 
@@ -197,6 +201,86 @@ describe("Langfuse report pure logic", () => {
     expect(parseRetryAfter("Fri, 01 Jan 2027 00:00:30 GMT", now)).toBe(30000);
     expect(parseRetryAfter(null, now)).toBe(5000);
     expect(parseRetryAfter("invalid", now)).toBe(5000);
+  });
+
+  test("页数上限截断返回已取行与 truncated 标记，不抛错", async () => {
+    const warnings: string[] = [];
+    const originalError = console.error;
+    const keys = ["LANGFUSE_HOST", "LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"] as const;
+    const snapshot = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const originalFetch = globalThis.fetch;
+    process.env.LANGFUSE_HOST = "https://langfuse.example.test";
+    delete process.env.LANGFUSE_BASE_URL;
+    process.env.LANGFUSE_PUBLIC_KEY = "pk-test";
+    process.env.LANGFUSE_SECRET_KEY = "sk-test";
+    let pages = 0;
+    globalThis.fetch = (async () => {
+      pages++;
+      return new Response(
+        JSON.stringify({
+          data: [{ id: `row-${pages}`, startTime: `2027-01-01T00:00:0${pages}Z` }],
+          meta: { cursor: `cursor-${pages}` },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }) as typeof fetch;
+    console.error = (...args: unknown[]) => { warnings.push(args.map(String).join(" ")); };
+    try {
+      const traceResult = await fetchObservations("trace-1", undefined, 2);
+      expect(pages).toBe(2);
+      expect(traceResult.truncated).toBe(true);
+      expect(traceResult.pages).toBe(2);
+      expect(traceResult.observations.map((row) => row.id)).toEqual(["row-1", "row-2"]);
+      const rowResult = await fetchObservationRows({ traceId: "trace-1" }, 1);
+      expect(rowResult.truncated).toBe(true);
+      expect(rowResult.observations.map((row) => row.id)).toEqual(["row-3"]);
+      expect(warnings.some((line) => line.includes("truncated"))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+      console.error = originalError;
+      for (const key of keys) {
+        if (snapshot[key] === undefined) delete process.env[key];
+        else process.env[key] = snapshot[key];
+      }
+    }
+  });
+
+  test("429 保留有界重试：重试 3 次后成功，持续 429 时第 4 次失败", async () => {
+    const originalError = console.error;
+    const keys = ["LANGFUSE_HOST", "LANGFUSE_BASE_URL", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"] as const;
+    const snapshot = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+    const originalFetch = globalThis.fetch;
+    process.env.LANGFUSE_HOST = "https://langfuse.example.test";
+    delete process.env.LANGFUSE_BASE_URL;
+    process.env.LANGFUSE_PUBLIC_KEY = "pk-test";
+    process.env.LANGFUSE_SECRET_KEY = "sk-test";
+    console.error = () => {};
+    try {
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        if (calls <= 3) return new Response("", { status: 429, headers: { "retry-after": "0" } });
+        return new Response(JSON.stringify({ data: [{ id: "ok" }], meta: {} }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch;
+      const result = await fetchObservations("trace-1", undefined, 1);
+      expect(calls).toBe(4);
+      expect(result.observations.map((row) => row.id)).toEqual(["ok"]);
+
+      calls = 0;
+      globalThis.fetch = (async () => {
+        calls++;
+        return new Response("", { status: 429, headers: { "retry-after": "0" } });
+      }) as typeof fetch;
+      await expect(fetchObservations("trace-1", undefined, 1)).rejects.toThrow(/HTTP 429/);
+      expect(calls).toBe(4);
+    } finally {
+      globalThis.fetch = originalFetch;
+      console.error = originalError;
+      for (const key of keys) {
+        if (snapshot[key] === undefined) delete process.env[key];
+        else process.env[key] = snapshot[key];
+      }
+    }
   });
 
   test("v2 倒序 observation 恢复为时间正序，无时间戳行保持原顺序", () => {

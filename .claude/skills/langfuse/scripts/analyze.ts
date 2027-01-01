@@ -32,7 +32,7 @@ async function fetchAllObservations(traces: any[]) {
     const batch = traces.slice(i, i + 5);
     const results = await Promise.all(batch.map((t: any) => fetchObservations(t.id)));
     for (let j = 0; j < batch.length; j++) {
-      map.set(batch[j].id, results[j]);
+      map.set(batch[j].id, results[j].observations);
     }
   }
   return map;
@@ -380,7 +380,7 @@ async function run(mode: Mode, limit: number, singleTraceId?: string, filters?: 
   let traces: TraceAnalysis[];
 
   if (singleTraceId) {
-    const obs = await fetchObservations(singleTraceId);
+    const { observations: obs } = await fetchObservations(singleTraceId);
     traces = [analyzeTrace(traceFromObservations(obs, singleTraceId), obs)];
   } else {
     const { traces: raw } = await fetchTracesFiltered({

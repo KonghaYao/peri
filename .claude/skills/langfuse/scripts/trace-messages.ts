@@ -41,12 +41,12 @@ function diffMessages(previous: MessageSummary[], current: MessageSummary[]) {
 }
 function systemSignature(messages: MessageSummary[]) { return messages.filter((message) => message.role === "system").map((message) => message.signature).join("\u0001"); }
 
-const observations = await fetchObservations(traceId, "core,basic,time");
+const { observations } = await fetchObservations(traceId, "core,basic,time");
 const trace = traceFromObservations(observations, traceId);
 const generations = observations.filter((observation: any) => observation.type === "GENERATION");
 if (!generations.length) { console.log("No LLM generations found."); process.exit(0); }
 // 只对 GENERATION 拉取 io，避免把整棵 observation 树的大字段拖下来；单页限制体积避免大响应超时。
-const generationInputs = await fetchObservationRows({ traceId, type: "GENERATION", fields: "io", limit: 10 }, 100);
+const { observations: generationInputs } = await fetchObservationRows({ traceId, type: "GENERATION", fields: "io", limit: 10 }, 100);
 const inputById = new Map(generationInputs.map((observation: any) => [observation.id, observation.input]));
 for (const generation of generations) {
   if (inputById.has(generation.id)) generation.input = inputById.get(generation.id);
