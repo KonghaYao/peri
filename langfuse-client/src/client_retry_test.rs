@@ -294,6 +294,15 @@ async fn recoverable_transport_error_respects_retry_count() {
     .await
     .unwrap()
     .unwrap_err();
-    assert!(error.to_string().contains("after 2 retries"));
+    let message = error.to_string();
+    assert!(message.contains("after 2 retries"));
+    assert!(
+        message.contains("OTLP transport failed after 2 retries ("),
+        "transport error should retain classified diagnostic context: {message}"
+    );
+    assert!(
+        !message.contains("pk:sk"),
+        "transport error must not leak credentials"
+    );
     assert_eq!(task.await.unwrap().len(), 3);
 }

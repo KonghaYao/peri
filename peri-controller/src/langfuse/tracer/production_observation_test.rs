@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
+use langfuse_client::types::ObservationLevel;
 use langfuse_client::{IngestionEvent, SpanBody};
 use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_agent::agent::events::{Stage, StageStatus};
@@ -14,6 +15,7 @@ use crate::langfuse::config::LangfuseConfig;
 use crate::langfuse::fake_session::FakeLangfuseSession;
 use crate::langfuse::session::LangfuseSession;
 use crate::langfuse::session_like::LangfuseSessionLike;
+use crate::langfuse::tracer::registry::SubagentStatus;
 use crate::langfuse::tracer::stages::MAIN_AGENT_KEY;
 use crate::langfuse::tracer::LangfuseTracer;
 
@@ -491,6 +493,321 @@ async fn cancelled_turn_closes_cached_subagent_once() {
         .expect("the on turn end fixture result is required for this assertion");
     tracer.on_subagent_stop("main", "child", "late-stop", false);
     assert_completed_subagent(&session.events_snapshot(), &observation_id, &parent);
+}
+
+fn start_background_subagent(tracer: &mut LangfuseTracer) -> (String, String) {
+    tracer.set_main_agent_id("main".to_string());
+    tracer.on_turn_start("input");
+    tracer.on_tool_start(
+        "main",
+        "invocation",
+        "Agent",
+        &serde_json::json!({"task": "background task"}),
+    );
+    tracer.on_subagent_start("main", "child-bg", "coder", true);
+    let observation_id = tracer
+        .subagent
+        .observation_id_of("child-bg")
+        .expect("joined background child must have an observation id");
+    tracer.on_tool_end("main", "invocation", "dispatched", false);
+    (observation_id, tracer.trace_id.clone())
+}
+
+#[tokio::test]
+async fn background_subagent_inflight_stage_and_generation_survive_parent_turn_end() {
+    let (mut tracer, session) = tracer(1.0);
+    let (observation_id, _trace_id) = start_background_subagent(&mut tracer);
+    let stage = tracer
+        .on_stage_start_gated("child-bg", Stage::Reason, "turn")
+        .expect("background child stage should start");
+    tracer.on_llm_start("child-bg", 4, &[], &[]);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .expect("parent turn end should finish");
+    let events = session.events_snapshot();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.id.as_deref() == Some(observation_id.as_str())
+        )),
+        "parent turn end must not close background subagent observation"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            IngestionEvent::GenerationCreate { body, .. }
+                if body.name.as_deref() == Some("step-4")
+        )),
+        "in-flight background generation must stay open across parent turn end"
+    );
+    assert_eq!(
+        tracer
+            .stages
+            .active_handle("child-bg")
+            .map(|handle| handle.span_id.clone()),
+        Some(stage.span_id.clone()),
+        "background stage handle must stay active after parent turn end"
+    );
+    assert!(
+        tracer.generation.contains("child-bg", 4),
+        "background generation start must be preserved for the real LlmCallEnd"
+    );
+
+    // 父 turn 结束后子 agent 继续完成。
+    tracer.on_llm_end(
+        "child-bg",
+        4,
+        "claude-sonnet-4",
+        "anthropic",
+        "child answer",
+        None,
+        Some("req-child"),
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    tracer.on_stage_end("child-bg", &stage, StageStatus::Done);
+    tracer.on_subagent_stop("main", "child-bg", "finished", false);
+
+    let events = session.events_snapshot();
+    let generation = events
+        .iter()
+        .find_map(|event| match event {
+            IngestionEvent::GenerationCreate { body, .. }
+                if body.name.as_deref() == Some("step-4") =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .expect("background generation should emit once on real end");
+    assert_eq!(
+        generation.parent_observation_id.as_deref(),
+        Some(stage.span_id.as_str()),
+        "generation keeps its active background stage as parent"
+    );
+    let metadata = generation
+        .metadata
+        .as_ref()
+        .expect("generation should carry metadata");
+    assert!(
+        metadata.get("start_missing").is_none(),
+        "preserved generation must not take synthetic start-missing path"
+    );
+    assert!(
+        metadata.get("lifecycle_incomplete").is_none(),
+        "preserved generation must not be marked lifecycle_incomplete"
+    );
+    assert_eq!(
+        metadata.get("request_id"),
+        Some(&serde_json::json!("req-child"))
+    );
+    assert_eq!(
+        generation.output,
+        Some(serde_json::json!({"text": "child answer"}))
+    );
+
+    let stage_span = events
+        .iter()
+        .find_map(|event| match event {
+            IngestionEvent::SpanCreate { body, .. }
+                if body.id.as_deref() == Some(stage.span_id.as_str()) =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .expect("background stage should close normally when its StageEnded arrives");
+    assert_eq!(
+        stage_span.parent_observation_id.as_deref(),
+        Some(observation_id.as_str()),
+        "stage span hangs off the background child observation"
+    );
+
+    let observations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.id.as_deref() == Some(observation_id.as_str()) =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].level, None, "success must not be ERROR");
+    assert!(
+        observations[0]
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("incomplete_reason"))
+            .is_none(),
+        "normal stop must not carry incomplete_reason"
+    );
+    assert_eq!(
+        observations[0].output,
+        Some(serde_json::json!({"text": "finished"}))
+    );
+    assert_eq!(
+        tracer.subagent.status_of("child-bg"),
+        Some(&SubagentStatus::Closed)
+    );
+    assert_eq!(
+        tracer.subagent.incomplete_count(),
+        0,
+        "normal background completion must not trigger DuplicateStop"
+    );
+}
+
+#[tokio::test]
+async fn background_subagent_failure_after_turn_end_marks_agent_error_once() {
+    let (mut tracer, session) = tracer(1.0);
+    let (observation_id, _) = start_background_subagent(&mut tracer);
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .expect("parent turn end should finish");
+
+    tracer.on_subagent_stop("main", "child-bg", "boom", true);
+    let events = session.events_snapshot();
+    let observations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.id.as_deref() == Some(observation_id.as_str()) =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observations.len(), 1, "failure must close exactly once");
+    let body = observations[0];
+    assert_eq!(body.level, Some(ObservationLevel::Error));
+    let output = body
+        .output
+        .as_ref()
+        .expect("failure observation should carry output");
+    assert_eq!(
+        output.get("error_class"),
+        Some(&serde_json::json!("subagent_failure"))
+    );
+    assert_eq!(
+        output.get("error_message"),
+        Some(&serde_json::json!("boom"))
+    );
+    assert!(
+        body.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("incomplete_reason"))
+            .is_none(),
+        "real failure is a terminal stop, not missing stop"
+    );
+    assert_eq!(
+        tracer.subagent.status_of("child-bg"),
+        Some(&SubagentStatus::Closed)
+    );
+    assert_eq!(tracer.subagent.incomplete_count(), 0);
+}
+
+#[tokio::test]
+async fn background_subagent_cancel_after_turn_end_closes_once_with_error() {
+    let (mut tracer, session) = tracer(1.0);
+    let (observation_id, _) = start_background_subagent(&mut tracer);
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Stopped {
+            reason: peri_acp_types::command::PromptStopReason::Cancelled,
+        })
+        .await
+        .expect("parent turn end should finish");
+
+    tracer.on_subagent_stop(
+        "main",
+        "child-bg",
+        "Background sub-agent was interrupted",
+        true,
+    );
+    let events = session.events_snapshot();
+    let observations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.id.as_deref() == Some(observation_id.as_str()) =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(observations.len(), 1, "cancel must close exactly once");
+    let body = observations[0];
+    assert_eq!(body.level, Some(ObservationLevel::Error));
+    assert!(
+        body.metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("incomplete_reason"))
+            .is_none(),
+        "cancellation terminal must not be marked missing stop"
+    );
+    assert_eq!(
+        tracer.subagent.status_of("child-bg"),
+        Some(&SubagentStatus::Closed)
+    );
+    assert_eq!(tracer.subagent.incomplete_count(), 0);
+}
+
+#[tokio::test]
+async fn background_subagent_late_stop_closes_without_parent_tool_end_event() {
+    let (mut tracer, session) = tracer(1.0);
+    tracer.set_main_agent_id("main".to_string());
+    tracer.on_turn_start("input");
+    tracer.on_tool_start(
+        "main",
+        "invocation",
+        "Agent",
+        &serde_json::json!({"task": "background task"}),
+    );
+    tracer.on_subagent_start("main", "child-bg", "coder", true);
+    let observation_id = tracer
+        .subagent
+        .observation_id_of("child-bg")
+        .expect("joined background child must have an observation id");
+
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .expect("parent turn end should finish");
+    tracer.on_subagent_stop("main", "child-bg", "finished", false);
+
+    let events = session.events_snapshot();
+    let observations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.id.as_deref() == Some(observation_id.as_str()) =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        observations.len(),
+        1,
+        "parent turn end closes the parent tool signal so late stop still finishes the observation"
+    );
+    assert_eq!(
+        observations[0].output,
+        Some(serde_json::json!({"text": "finished"}))
+    );
+    assert_eq!(
+        tracer.subagent.status_of("child-bg"),
+        Some(&SubagentStatus::Closed)
+    );
+    assert_eq!(tracer.subagent.incomplete_count(), 0);
 }
 
 #[tokio::test]

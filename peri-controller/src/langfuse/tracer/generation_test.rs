@@ -284,6 +284,35 @@ async fn abandoned_generation_hands_out_source_and_retry_metadata_once() {
 }
 
 #[test]
+fn selective_take_abandons_foreground_but_preserves_background_generation_state() {
+    let mut tracker = GenerationTracker::new();
+    tracker.on_llm_start("main", 0, opaque_input());
+    tracker.on_llm_start("child-bg", 4, opaque_input());
+    tracker.on_llm_retrying("child-bg", 4, 1, 3, 25, "timeout");
+    tracker.mark_completion_start("child-bg", "2026-07-14T10:00:01Z".to_string());
+
+    let abandoned = tracker.take_active_except(|agent_id| agent_id == "child-bg");
+    assert_eq!(abandoned.len(), 1);
+    assert_eq!(abandoned[0].agent_id, "main");
+    assert!(tracker.on_llm_end("main", 0).is_none());
+    assert!(tracker.contains("child-bg", 4));
+
+    let end = tracker
+        .on_llm_end("child-bg", 4)
+        .expect("preserved background generation should finish normally");
+    assert_eq!(
+        end.completion_start_time.as_deref(),
+        Some("2026-07-14T10:00:01Z")
+    );
+    assert_eq!(
+        end.retry_metadata
+            .as_ref()
+            .expect("background retry metadata should be preserved")["retry_count"],
+        1
+    );
+}
+
+#[test]
 fn test_first_reasoning_marks_only_own_generation() {
     let mut tracker = GenerationTracker::new();
     tracker.on_llm_start("agent_a", 0, opaque_input());

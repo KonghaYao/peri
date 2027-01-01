@@ -125,7 +125,8 @@ impl LangfuseTracer {
         let sampled = self.sampling.should_emit(&self.trace_id, &self.session_id);
         let parent = sampled.then(|| self.trace_id.clone());
         let registry = self.session.turn_traces();
-        if is_background {
+        // 后台子 agent 及其嵌套子 agent 都活过父 turn；登记保留到各自 stop。
+        if is_background || self.subagent.outlives_turn(parent_agent_id) {
             registry.register_outliving_turn(child_agent_id, &self.trace_id, parent.as_deref());
         } else {
             registry.register(child_agent_id, &self.trace_id, parent.as_deref());
