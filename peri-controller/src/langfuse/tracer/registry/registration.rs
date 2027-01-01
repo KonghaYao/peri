@@ -1,4 +1,4 @@
-//! 父工具 invocation 与子 agent Start 的 FIFO 关联及 parent 冻结。
+//! 子 agent 优先绑定明确指定的父工具调用，缺少调用 ID 时按同父 FIFO 兼容。
 
 use crate::langfuse::tracer::registry::types::AgentObsStart;
 use crate::langfuse::tracer::registry::types::IncompleteReason;
@@ -14,7 +14,7 @@ impl SubagentRegistry {
     // ── invocation 注册与 join ───────────────────────────────────────────────
 
     /// Agent/Task 工具 ToolStart:登记 invocation(不创建任何 AGENT obs),
-    /// 若已有等待中的 Start(父 agent 匹配)则立即 join。
+    /// 已经等待的同父 Start 中，优先唤醒明确指定本次调用的子 agent。
     pub(crate) fn register_invocation(
         &mut self,
         agent_id: &str,
@@ -22,36 +22,41 @@ impl SubagentRegistry {
         input: &serde_json::Value,
         parent_stage_span_id: &str,
     ) -> Option<SubagentStartOutcome> {
-        let key = (agent_id.to_string(), tool_call_id.to_string());
-        if !self.invocations.contains_key(&key) {
-            self.invocations.insert(
-                key.clone(),
-                SubagentInvocation {
-                    parent_agent_id: agent_id.to_string(),
-                    tool_call_id: tool_call_id.to_string(),
-                    parent_stage_span_id: parent_stage_span_id.to_string(),
-                    input: input.clone(),
-                    bound_child: None,
-                    deferred_output: None,
-                    tool_ended: false,
-                    stop_received: false,
-                },
-            );
-            self.unbounded_invocations.push_back(key.clone());
+        let key = (agent_id.to_owned(), tool_call_id.to_owned());
+        if self.invocations.contains_key(&key) || self.joined_invocations.contains(&key) {
+            return None;
         }
-        // 尝试 join 等待中的 Start(parent 匹配)
+        self.invocations.insert(
+            key.clone(),
+            SubagentInvocation {
+                parent_agent_id: agent_id.to_owned(),
+                tool_call_id: tool_call_id.to_owned(),
+                parent_stage_span_id: parent_stage_span_id.to_owned(),
+                input: input.clone(),
+                bound_child: None,
+                deferred_output: None,
+                tool_ended: false,
+                stop_received: false,
+            },
+        );
+        self.unbounded_invocations.push_back(key);
         let child = self
             .pending_starts
             .iter()
-            .find(|sp| sp.parent_agent_id == agent_id)
-            .map(|sp| sp.child_agent_id.clone());
-        if let Some(child) = child {
-            return self.try_join(&child);
-        }
-        None
+            .filter(|start| {
+                start.parent_agent_id == agent_id
+                    && start
+                        .parent_tool_call_id
+                        .as_deref()
+                        .is_none_or(|id| id == tool_call_id)
+            })
+            .min_by_key(|start| start.parent_tool_call_id.is_none())?
+            .child_agent_id
+            .clone();
+        self.try_join(&child)
     }
 
-    /// SubagentStart:登记(占位 PendingInvocation + pending_starts)并尝试 join。
+    #[cfg(test)]
     pub(crate) fn on_subagent_start(
         &mut self,
         parent_agent_id: &str,
@@ -59,14 +64,51 @@ impl SubagentRegistry {
         agent_name: &str,
         is_background: bool,
     ) -> SubagentStartOutcome {
-        if self.by_agent_id.contains_key(child_agent_id) {
-            tracing::warn!(
-                target: "langfuse::subagent",
-                %child_agent_id,
-                "SubagentStart 重复(已有活跃/终态记录),标记 DuplicateStart"
-            );
-            self.mark_incomplete(child_agent_id, IncompleteReason::DuplicateStart);
+        self.on_subagent_start_with_call_id(
+            parent_agent_id,
+            child_agent_id,
+            agent_name,
+            is_background,
+            None,
+        )
+    }
+
+    /// 保留调用身份直至父工具到达，等待期间允许接收子任务终态。
+    pub(crate) fn on_subagent_start_with_call_id(
+        &mut self,
+        parent_agent_id: &str,
+        child_agent_id: &str,
+        agent_name: &str,
+        is_background: bool,
+        parent_tool_call_id: Option<&str>,
+    ) -> SubagentStartOutcome {
+        // resume_thread_id 会复用 child_agent_id。已消费的调用即使隔了多次恢复
+        // 也不能再次使用，迟到的 Start 更不能破坏正在执行的新一轮。
+        if parent_tool_call_id.is_some_and(|call| {
+            self.joined_invocations
+                .contains(&(parent_agent_id.to_owned(), call.to_owned()))
+        }) {
             return SubagentStartOutcome::Duplicate;
+        }
+        if let Some(previous) = self.by_agent_id.get(child_agent_id) {
+            if !previous.observation_closed {
+                tracing::warn!(
+                    target: "langfuse::subagent",
+                    %child_agent_id,
+                    "SubagentStart 重复(前一次观测未关闭)"
+                );
+                // 显式调用冲突不能覆盖正在运行的线程；无 ID 时沿用原有异常诊断。
+                if parent_tool_call_id.is_none() {
+                    self.pending_starts
+                        .retain(|start| start.child_agent_id != child_agent_id);
+                    self.mark_incomplete(child_agent_id, IncompleteReason::DuplicateStart);
+                }
+                return SubagentStartOutcome::Duplicate;
+            }
+            // 仅显式的新调用可以复用已关闭的线程；旧事件缺少可区分的身份。
+            if parent_tool_call_id.is_none_or(|call| call.trim().is_empty()) {
+                return SubagentStartOutcome::Duplicate;
+            }
         }
         // 占位登记:防 Stop/重复 Start 竞态;join 成功后补 obs 字段
         let now = peri_time::now_utc_rfc3339();
@@ -90,6 +132,7 @@ impl SubagentRegistry {
         self.pending_starts.push_back(StartPending {
             child_agent_id: child_agent_id.to_string(),
             parent_agent_id: parent_agent_id.to_string(),
+            parent_tool_call_id: parent_tool_call_id.map(str::to_owned),
             agent_name: agent_name.to_string(),
             is_background,
         });
@@ -124,64 +167,38 @@ impl SubagentRegistry {
             .pending_starts
             .iter()
             .position(|sp| sp.child_agent_id == child_agent_id)?;
-        // 先找可绑定 invocation(不先移除 pending——join 失败时 Start 仍需等待)。
-        // FIFO 配对语义:工具调用顺序 = subagent 启动顺序(同步路径),跨 forwarder
-        // 竞态只影响事件到达顺序,不影响 FIFO 相对顺序;因此只匹配同 parent 的
-        // 最旧**未绑定** invocation(已绑定的跳过,防两个 Start 绑同一 invocation),
-        // 无匹配返回 None(保持 pending,等后续 invocation 到达再 join)。
-        let key = {
-            let sp = &self.pending_starts[sp_pos];
-            self.unbounded_invocations
+        let pending = &self.pending_starts[sp_pos];
+        let key = match &pending.parent_tool_call_id {
+            Some(call) => (pending.parent_agent_id.clone(), call.clone()),
+            None => self
+                .unbounded_invocations
                 .iter()
-                .find(|(p, c)| {
-                    *p == sp.parent_agent_id
-                        && self
-                            .invocations
-                            .get(&(p.clone(), c.clone()))
-                            .is_some_and(|i| i.bound_child.is_none())
-                })
-                .cloned()
+                .find(|(parent, _)| parent == &pending.parent_agent_id)?
+                .clone(),
         };
-        let Some(key) = key else {
-            return None; // 无未绑定匹配:保持 pending,不跨 parent/不取已绑定项
-        };
-        // 找到后才正式移除 pending 与 unbounded 索引
-        let sp = self
-            .pending_starts
-            .remove(sp_pos)
-            .expect("sp_pos identifies a pending start selected before any removal");
-        let mut inv = self.invocations.get_mut(&key)?.clone();
-        inv.bound_child = Some(sp.child_agent_id.clone());
-        inv.stop_received = self
-            .by_agent_id
-            .get(&sp.child_agent_id)
-            .map(|sa| sa.stop.is_some())
-            .unwrap_or(false);
-        let input = Some(inv.input.clone());
-        self.invocations.insert(key.clone(), inv);
+        let inv = self.invocations.get_mut(&key)?;
+        if inv.bound_child.is_some() {
+            return None;
+        }
 
-        let obs = AgentObsStart {
-            observation_id: format!("obs_{}", uuid::Uuid::now_v7()),
-            parent_observation_id: self
-                .invocations
-                .get(&key)
-                .map(|i| i.parent_stage_span_id.clone())
-                .unwrap_or_default(),
-            start_time: peri_time::now_utc_rfc3339(),
-            agent_name: sp.agent_name.clone(),
-            input: input.clone(),
-        };
-        let sa = self.by_agent_id.get_mut(&sp.child_agent_id).expect(
+        // 仅成功匹配才移出等待队列；双信号收齐前仍保留主表调用记录。
+        let sp = self.pending_starts.remove(sp_pos)?;
+        self.unbounded_invocations.retain(|item| item != &key);
+        let sa = self.by_agent_id.get_mut(child_agent_id).expect(
             "a pending start must retain its child registry entry until registration completes",
         );
+        inv.bound_child = Some(sp.child_agent_id.clone());
+        inv.stop_received = sa.stop.is_some();
+        let obs = AgentObsStart {
+            observation_id: format!("obs_{}", uuid::Uuid::now_v7()),
+        };
         sa.observation_id = obs.observation_id.clone();
-        sa.parent_observation_id = obs.parent_observation_id.clone();
-        sa.start_time = obs.start_time.clone();
-        sa.last_content_time = obs.start_time.clone();
-        sa.agent_name = obs.agent_name.clone();
-        sa.invocation_key = Some(key.clone());
-        sa.input = input;
-        let had_stop = sa.stop.is_some();
+        sa.parent_observation_id = inv.parent_stage_span_id.clone();
+        self.joined_invocations.insert(key.clone());
+        sa.invocation_key = Some(key);
+        sa.input = Some(inv.input.take());
+        let had_stop = inv.stop_received;
+        let tool_ended = inv.tool_ended;
         sa.status = if had_stop {
             SubagentStatus::StopReceived
         } else {
@@ -192,13 +209,8 @@ impl SubagentRegistry {
         let replayed = self.take_gated_events(&sp.child_agent_id);
 
         // Stop 已到且父 ToolEnded 已到 → 立即关闭
-        let immediately_close = if had_stop {
-            let inv = self.invocations.get(&key);
-            if inv.map(|i| i.tool_ended).unwrap_or(false) {
-                self.close_subagent(&sp.child_agent_id)
-            } else {
-                None
-            }
+        let immediately_close = if had_stop && tool_ended {
+            self.close_subagent(&sp.child_agent_id)
         } else {
             None
         };

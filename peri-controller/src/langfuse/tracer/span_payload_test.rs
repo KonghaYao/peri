@@ -210,9 +210,9 @@ async fn tracer_receives_host_attempt_id_and_metadata_uses_attempt_id_not_trace_
     };
     let mut t = LangfuseTracer::new_with_attempt_id(
         session.clone(),
-        template.session_id,
+        template.session_id.clone(),
         host_attempt,
-        template.config,
+        template.config.clone(),
     );
     t.on_turn_start("test input");
     t.on_turn_error(peri_agent::agent::events_v2::AttemptErrorReason::LlmFailure);

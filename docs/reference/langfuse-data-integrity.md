@@ -55,7 +55,7 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 | SPAN(turn) | `turn <uuid>` | id、parent | input | turn 根 span |
 | SPAN(tool-batch) | `batch_*` | id、input（批量摘要）、output | — | 工具批处理聚合 |
 | SPAN(workflow) | `workflow-<id>` | id(`span_*`)、input（`{"plan": ...}`）、output | — | Act 阶段 Workflow 子 span，input 含 plan |
-| SPAN(compact) | `compact` / `micro-compact` | id(`span_*`)、input、output | metadata | **name 即类型**：Micro 策略记录 `micro-compact`，Full/Smart/Skip 记录 `compact`；input=执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before），output=执行结果（summary/files_count/skills_count/micro_cleared/duration_ms/estimated_tokens_saved/estimated_tokens_after/full_escalation_reason/outcome）；失败时 output=`{"error_class":"compact_failure","message":...}` |
+| SPAN(compact) | `compact` / `micro-compact` | id(`span_*`)、input、output | metadata | **name 即类型**：Micro 策略记录 `micro-compact`，Async 和旧版 Full/Smart/Skip 记录 `compact`；input=执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before），output=执行结果（summary/files_count/skills_count/micro_cleared/duration_ms/estimated_tokens_saved/estimated_tokens_after/full_escalation_reason/outcome）；失败时保留 outcome，标为 ERROR，error_class 为 compact_failure。部分成功后 Full 失败标为 WARNING，保留已提交的收益 |
 | TOOL | 工具名（Bash/Read/Edit…） | id(`obs_*`)、input（工具入参）、output | level、metadata（`tool_call_id`） | 失败时 output 为 `{"error_class": "tool_failure"}`；`tool_call_id` 与同批 Generation `tool_calls[].id` 对齐 |
 | AGENT | `agent-run` / `subagent-*` | id、output、input | metadata（`child_thread_id` 等） | input = on_turn_start 的对话输入；subagent AGENT obs 以 `child_thread_id` 关联子会话 |
 | EVENT | `cache-hit-rate-low` | id、input（告警指标）、level | output | 告警类；指标事件（`tool.error` / `mcp.error` 等）同属 EVENT，来源见 `peri-controller/src/langfuse/langfuse_metrics_sink.rs`。归属：指标事件挂到该会话活跃 turn 的 trace 根 span 下（父观测 = trace id 映射的根 span，不再制造第二个 root observation）；子 agent 的 thread id 在 `on_subagent_start` 登记，其指标归同一 trace；前台子 agent 随 turn 结束清理，**后台子 agent 活过父 turn**，登记保留到自身 `on_subagent_stop`，避免 turn 结束后仍在产生的指标分裂成独立 root trace；未采样 turn 仍有登记，其指标共享该 turn trace 但无父观测；仅无活跃登记（turn 未开始 / 前台 turn 已结束 / 无 `sid`）才回退独立 root trace，事件不丢（`turn_traces.rs` 注册表，turn 开始登记、结束按 trace 清理，`clear_trace` 保留跨 turn 存活的后台登记） |
@@ -156,7 +156,7 @@ bunx langfuse-cli api traces list --limit 10 --json                        # CLI
 | 8 | token 计费异常（input cost 为负等） | `daily-report.ts --days 7` | cost/token 比例异常 | 脚本侧已修 |
 | 9 | 上报偶发丢失（batcher 慢 flush 丢弃） | 对拍 trace 数量：UI 数 vs telemetry.db 数 | 差异突增 | batcher 慢 flush 会丢事件；查 Git 历史 |
 | 10 | 401 / 连接失败 | §3.2 | 区分「key 未注册」vs「服务未启动」vs「host 配错」 | `.env` 用 `LANGFUSE_BASE_URL`；仅设置 `LANGFUSE_HOST` 不会给 Peri 配置上报地址 |
-| 11 | **compact 结构异常** | 类型统计按 name 分组 | micro/full 应能通过 name 区分；input 应含 before 状态、output 应含 token 指标 | 此前 name 统一 `compact`（micro 不可区分）、input 缺失、estimated_tokens_*/cache_hit_rate_before 被 bridge 丢弃；需重启生效 |
+| 11 | **compact 结构异常** | 类型统计按 name 分组 | 当前 Async 的 name 为 compact，按 strategy 和 outcome 确认结果；input 应含 before 状态、output 应含 token 指标 | 此前 name 统一 `compact`（micro 不可区分）、input 缺失、estimated_tokens_*/cache_hit_rate_before 被 bridge 丢弃；需重启生效 |
 
 ### 排查流程（固定套路）
 

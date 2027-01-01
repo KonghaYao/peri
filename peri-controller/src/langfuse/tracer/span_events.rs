@@ -1,4 +1,5 @@
 use crate::langfuse::tracer::event_builder::VERSION;
+use crate::langfuse::tracer::registry::GateEvent;
 use crate::langfuse::tracer::stages::MAIN_AGENT_KEY;
 use crate::langfuse::tracer::LangfuseTracer;
 use langfuse_client::types::ObservationLevel;
@@ -10,38 +11,65 @@ use peri_agent::agent::events::{
 impl LangfuseTracer {
     // ── Compact 事件 ────────────────────────────────────────────────────────
 
-    /// Compact 开始：注册 compact span（SpanCreate 延迟到 on_compact_end 发送，使用真实策略/触发方式）
     pub fn on_compact_start(&mut self, strategy: CompactStrategy, trigger: CompactTrigger) {
-        if !self.sampling.should_emit(&self.trace_id, &self.session_id) {
-            return;
-        }
-        let _start = self.compact.on_start(strategy, trigger);
-        self.compact_work_done = true;
-        // SpanCreate 延迟到 on_compact_end：仅在 duration > 0 时发送
+        self.on_agent_compact_start(MAIN_AGENT_KEY, strategy, trigger);
     }
 
-    /// Compact 完成/错误：若 duration > 0 则发送 SpanCreate（合并 start+end），否则跳过。
-    ///
-    /// 结构约定：
-    /// - name：异步压缩记录为 `compact`，旧版 Micro 事件保留 `micro-compact`。
-    /// - input：执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before）
-    /// - output：执行结果（summary/文件/技能/清理数/token 节省与剩余/escalation/outcome）
-    pub fn on_compact_end(&mut self, info: crate::langfuse::tracer::compact::CompactEndInfo) {
+    pub(crate) fn on_agent_compact_start(
+        &mut self,
+        agent_id: &str,
+        strategy: CompactStrategy,
+        trigger: CompactTrigger,
+    ) {
         if !self.sampling.should_emit(&self.trace_id, &self.session_id) {
             return;
         }
-        let ctx = match self.compact.on_end() {
-            Some(c) => c,
-            None => return,
+        let Some((_, parent)) = self.content_owner(agent_id) else {
+            self.subagent.try_gate(GateEvent::CompactStarted {
+                agent_id: agent_id.to_owned(),
+                strategy,
+                trigger,
+            });
+            return;
         };
+        if let Some(stage) = self
+            .stages
+            .active_handle(agent_id)
+            .filter(|stage| stage.stage == Stage::Compact)
+        {
+            self.compact_stages.insert(stage.span_id.clone());
+        }
+        let mut span = crate::langfuse::tracer::compact::CompactSpan::new();
+        span.on_start(strategy, trigger);
+        self.compactions
+            .insert(agent_id.to_string(), (span, parent));
+    }
 
+    pub fn on_compact_end(&mut self, info: crate::langfuse::tracer::compact::CompactEndInfo) {
+        self.on_agent_compact_end(MAIN_AGENT_KEY, info);
+    }
+
+    pub(crate) fn on_agent_compact_end(
+        &mut self,
+        agent_id: &str,
+        info: crate::langfuse::tracer::compact::CompactEndInfo,
+    ) {
+        let Some((mut span, parent)) = self.compactions.remove(agent_id) else {
+            if self.sampling.should_emit(&self.trace_id, &self.session_id)
+                && self.content_owner(agent_id).is_none()
+            {
+                self.subagent.try_gate(GateEvent::CompactEnded {
+                    agent_id: agent_id.to_owned(),
+                    info: Box::new(info),
+                });
+            }
+            return;
+        };
+        let Some(ctx) = span.on_end() else {
+            return;
+        };
         let end_time = crate::langfuse::tracer::event_builder::now_rfc3339();
         let duration_ms = calculate_duration_ms(&ctx.start_time, &end_time);
-
-        // 0ms compact span 不上报
-        if duration_ms == 0 && !info.is_error {
-            return;
-        }
 
         // 保留旧版 Micro 事件名称，当前异步压缩统一记录为 compact。
         let span_name = match ctx.strategy {
@@ -49,9 +77,16 @@ impl LangfuseTracer {
             _ => "compact",
         };
 
+        // 已提交的压缩收益仍要保留，后续 Full 失败由 Warning 标出。
+        let partial_failure = matches!(
+            info.outcome.as_deref(),
+            Some("MicroAppliedThenFullFailed" | "SmartAppliedThenFullFailed")
+        );
         let output = if info.is_error {
             serde_json::json!({
                 "error_class": "compact_failure",
+                "outcome": info.outcome,
+                "duration_ms": duration_ms,
                 "message": info.error_message,
             })
         } else {
@@ -69,6 +104,8 @@ impl LangfuseTracer {
         };
         let level = if info.is_error {
             Some(ObservationLevel::Error)
+        } else if partial_failure {
+            Some(ObservationLevel::Warning)
         } else {
             None
         };
@@ -95,7 +132,7 @@ impl LangfuseTracer {
             status_message: None,
             version: Some(VERSION.to_string()),
             environment: None,
-            parent_observation_id: Some(self.agent_observation_id.clone()),
+            parent_observation_id: Some(parent),
             session_id: Some(self.session_id.clone()),
         };
         let event = IngestionEvent::SpanCreate {
@@ -114,8 +151,7 @@ impl LangfuseTracer {
 
     // ── Stage 5 阶段 Span 事件 ──────────────────────────────────────────────
 
-    /// Stage 开始：注册 stage span（SpanCreate 延迟到 on_stage_end 发送，
-    /// 仅在 duration > 0 时上报，实现 v2 条件上报语义）
+    /// Stage 开始时分配身份，结束时一次性导出。
     ///
     /// v1 直调路径（无 agent_id 事件来源）：使用固定 `MAIN_AGENT_KEY` slot，
     /// 与 v2 ObserveEvent 路径（按事件 agent_id 隔离）互不干扰。
@@ -140,11 +176,9 @@ impl LangfuseTracer {
         if let Some(old) = replaced {
             self.emit_stage_span_close(&old, StageStatus::Done, None);
         }
-        // SpanCreate 延迟到 on_stage_end：仅在 duration > 0 时发送
     }
 
-    /// Stage 结束：若 duration > 0 则发送 SpanCreate（合并 start+end），否则静默跳过。
-    /// 实现 v2 spec §1.2 条件上报：0ms stage span 不上报。
+    /// 子观测可能已经引用此阶段，即使不足一毫秒也须导出父节点。
     pub(crate) fn on_stage_end(
         &mut self,
         agent_id: &str,
@@ -192,7 +226,7 @@ impl LangfuseTracer {
         // Act stage 结束时按 owner flush 对应工具批次，保证每轮工具稳定挂在
         // `stage-act → tool-batch` 下。subagent 也必须逐 Act flush：若一直延迟到
         // AGENT obs 关闭，同一个 batch 会跨多个 Act，并被后续 on_act_stage_start
-        // 反复重挂；最终若落到被 0ms 条件过滤的 Act，整批工具都会成为孤儿。
+        // 反复重挂。
         if handle.stage == Stage::Act {
             let flush = match self.subagent.ownership(agent_id) {
                 crate::langfuse::tracer::registry::Ownership::Main => Some(self.tool_batch.flush()),
@@ -205,12 +239,11 @@ impl LangfuseTracer {
                 self.emit_tools_flush(flush);
             }
         }
-        self.compact_work_done = false;
     }
 
     /// 发送 stage 的合并 SpanCreate（含 end_time）。
     ///
-    /// 条件上报（v2 语义）：0ms stage 不上报；Compact 阶段无实际工作时不上报。
+    /// 没有实际压缩工作的成功 Compact 阶段仍然省略。
     /// 供 stage 正常结束、覆盖与兜底共用，同一身份最多关闭一次。
     pub(crate) fn emit_stage_span_close(
         &mut self,
@@ -226,17 +259,15 @@ impl LangfuseTracer {
         }
         // Compact stage：仅在实际执行压缩时才上报 span，
         // 否则跳过空 compact 阶段（无意义的 ~20ms span）
-        if handle.stage == Stage::Compact && !self.compact_work_done {
+        if handle.stage == Stage::Compact
+            && !self.compact_stages.remove(&handle.span_id)
+            && status != StageStatus::Error
+        {
             return;
         }
 
         let end_time = crate::langfuse::tracer::event_builder::now_rfc3339();
         let duration_ms = calculate_duration_ms(&handle.start_time, &end_time);
-
-        // v2 条件上报：0ms 不做 Span，跳过
-        if duration_ms == 0 {
-            return;
-        }
 
         let level = match status {
             StageStatus::Error => Some(ObservationLevel::Error),

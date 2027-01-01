@@ -60,15 +60,15 @@ impl<'generation> GenerationFallbackStatus<'generation> {
 }
 
 impl LangfuseTracer {
-    pub(super) fn close_stage_parents(&mut self) {
+    pub(super) fn close_stage_parents(&mut self, running: &std::collections::HashSet<String>) {
         // 兜底闭合仍活跃/未领取的 stage parent，必须先于 generation/tool child
         // 入队，保证 FIFO ingest 在部分投递时不会留下可避免的孤儿 observation。
-        for handle in self.stages.take_all_active() {
+        for handle in self.stages.take_except(running) {
             self.emit_stage_span_close(&handle, StageStatus::Done, None);
         }
         let stale_replayed: Vec<StageHandle> = self
             .replayed_stage_handles
-            .drain()
+            .extract_if(|agent, _| !running.contains(agent))
             .map(|(_, h)| h)
             .collect();
         for handle in stale_replayed {
@@ -80,9 +80,10 @@ impl LangfuseTracer {
         &mut self,
         fallback_status: &GenerationFallbackStatus<'_>,
         error_class: &str,
+        close: impl Fn(&str) -> bool,
     ) {
         let failure = fallback_status.failure;
-        for abandoned in self.generation.take_all_active() {
+        for abandoned in self.generation.take_matching(close) {
             let (parent_id, ownership_unresolved) = match self.llm_parent(&abandoned.agent_id) {
                 Some(parent_id) => (parent_id, false),
                 None => (self.agent_observation_id.clone(), true),

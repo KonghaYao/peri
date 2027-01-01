@@ -77,6 +77,19 @@ pub(crate) enum GateEvent {
         stage: Stage,
         attempt_id: String,
     },
+    StageEnded {
+        agent_id: String,
+        status: peri_agent::agent::events::StageStatus,
+    },
+    CompactStarted {
+        agent_id: String,
+        strategy: peri_agent::agent::events::CompactStrategy,
+        trigger: peri_agent::agent::events::CompactTrigger,
+    },
+    CompactEnded {
+        agent_id: String,
+        info: Box<crate::langfuse::tracer::compact::CompactEndInfo>,
+    },
     LlmCallStart {
         agent_id: String,
         step: usize,
@@ -105,6 +118,9 @@ impl GateEvent {
     pub(crate) fn agent_id(&self) -> &str {
         match self {
             GateEvent::StageStarted { agent_id, .. }
+            | GateEvent::StageEnded { agent_id, .. }
+            | GateEvent::CompactStarted { agent_id, .. }
+            | GateEvent::CompactEnded { agent_id, .. }
             | GateEvent::LlmCallStart { agent_id, .. }
             | GateEvent::LlmRequestPayload { agent_id, .. }
             | GateEvent::ToolStart { agent_id, .. }
@@ -118,18 +134,15 @@ pub(crate) struct StartPending {
     pub child_agent_id: String,
     /// SubagentStart.agent_id(父)
     pub parent_agent_id: String,
+    /// 明确指定的父工具调用只能绑定自身，不能借用同一父级的其他调用。
+    pub parent_tool_call_id: Option<String>,
     pub agent_name: String,
     pub is_background: bool,
 }
 
-/// AGENT obs 创建(open)所需信息,tracer 据此发 ObservationCreate(无 end_time)
+/// 配对结果只带身份，输入和生命周期由注册表保管至终态。
 pub(crate) struct AgentObsStart {
     pub observation_id: String,
-    pub parent_observation_id: String,
-    pub start_time: String,
-    pub agent_name: String,
-    /// 父 Agent 工具 input(AGENT obs 的 input)
-    pub input: Option<serde_json::Value>,
 }
 
 /// AGENT obs 关闭所需全部信息，tracer 据此一次导出 ObservationCreate。
@@ -164,7 +177,7 @@ pub(crate) enum SubagentStartOutcome {
     },
     /// Start 已登记(pending_starts),等父 ToolStart join
     Pending,
-    /// 重复 Start(已标记 DuplicateStart)
+    /// 重复 Start 或已消费的调用，不重新登记该线程。
     Duplicate,
 }
 

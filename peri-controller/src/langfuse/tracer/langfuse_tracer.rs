@@ -29,13 +29,14 @@ pub struct LangfuseTracer {
     pub(crate) generation: crate::langfuse::tracer::generation::GenerationTracker,
     pub(crate) tool_batch: crate::langfuse::tracer::tool_batch::ToolBatch,
     pub(crate) subagent: crate::langfuse::tracer::registry::SubagentRegistry,
-    pub(crate) compact: crate::langfuse::tracer::compact::CompactSpan,
+    pub(crate) compactions:
+        std::collections::HashMap<String, (crate::langfuse::tracer::compact::CompactSpan, String)>,
     /// 乱序场景:gate 重放的 StageStarted 产生的 stage handle
     /// (StageStarted 被注册闸门缓存后重放,bridge 的 active_stage 收不到;
     /// StageEnded 分支查 active_stage 失败时到此处领取)
     pub(crate) replayed_stage_handles: std::collections::HashMap<String, StageHandle>,
-    /// 当前 Compact 阶段是否实际执行压缩工作。
-    pub(crate) compact_work_done: bool,
+    /// 标记实际执行过压缩的阶段，跨 agent 交错时按具体 span 关闭。
+    pub(crate) compact_stages: std::collections::HashSet<String>,
     /// agent-run observation 的开始时间（推迟到 on_turn_end 创建时设置）
     pub(crate) agent_start_time: Option<String>,
     /// agent-run observation 的 input（on_turn_start 时暂存，on_turn_end 创建时写入）
@@ -83,9 +84,9 @@ impl LangfuseTracer {
             generation: crate::langfuse::tracer::generation::GenerationTracker::new(),
             tool_batch: crate::langfuse::tracer::tool_batch::ToolBatch::new(),
             subagent: crate::langfuse::tracer::registry::SubagentRegistry::new(),
-            compact: crate::langfuse::tracer::compact::CompactSpan::new(),
+            compactions: Default::default(),
             replayed_stage_handles: std::collections::HashMap::new(),
-            compact_work_done: false,
+            compact_stages: Default::default(),
             agent_start_time: None,
             agent_input: None,
             last_error_class: None,
@@ -206,7 +207,7 @@ impl Debug for LangfuseTracer {
             .field("trace_id", &self.trace_id)
             .field("agent_observation_id", &self.agent_observation_id)
             .field("user_id_present", &self.user_id.is_some())
-            .field("compact_work_done", &self.compact_work_done)
+            .field("active_compactions", &self.compactions.len())
             .field("agent_start_time_present", &self.agent_start_time.is_some())
             .field("agent_input_present", &self.agent_input.is_some())
             .field("last_error_class_present", &self.last_error_class.is_some())
