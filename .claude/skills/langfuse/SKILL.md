@@ -66,7 +66,7 @@ Before attributing missing or malformed data to application behavior:
 2. Discover the installed CLI schema with `bunx langfuse-cli api --help` and resource/action `--help`; resource names vary by CLI version, so do not assume `observations-v2s` or another historical alias exists.
 3. For list endpoints, inspect pagination metadata and fetch every required page. Observations API v2 uses cursor pagination (`meta.cursor`; absent means end, and an empty `data` page may still carry a cursor); `limit` max 1000 (default 50), Scores API v3 max 100. A single page is not proof of completeness.
 4. Record the requested field projection. If input/output fields were not requested or returned by the selected endpoint, report them as **not inspected**, not null or missing.
-5. Stop business-level diagnosis on host/auth/schema failure. A 401, unsupported resource, HTML response, or truncated page set is a query precondition failure, not evidence about the trace producer.
+5. Stop business-level diagnosis on host/auth/schema failure. A 401, unsupported resource, HTML response, or truncated page set is a query precondition failure, not evidence about the trace producer. Bundled scripts return the rows fetched so far with a `truncated` flag and stderr warning when their page cap is reached; treat those results as partial, never as complete evidence.
 
 ### CLI Tips
 
@@ -76,7 +76,7 @@ Before attributing missing or malformed data to application behavior:
 - Use `api observations list` (`GET /api/public/v2/observations`) as the read path; `/api/public/traces` and `/api/public/observations` are retired (HTTP 410). Group observation rows by `traceId`, or filter `--is-root-observation=true` for trace-level views
 - Request the field groups you need: default `core,basic`; `basic` carries name/level/statusMessage, `usage` carries usageDetails/totalCost, `io` carries raw string input/output, `trace_context` carries traceName/tags
 - Use `--filter '<JSON array>'` for conditions with no fixed query parameter (e.g. tags: `[{"type":"arrayOptions","column":"tags","operator":"any of","value":["prod"]}]`; traceName: `[{"type":"string","column":"traceName","operator":"=","value":"<name>"}]`)
-- Use large pages (`--limit 1000` / `--all --max-items N`) and bounded time ranges (`--from-start-time`/`--to-start-time`); public API is rate limited (30 req/min) and returns `retry-after` on HTTP 429
+- Use large pages (`--limit 1000` / `--all --max-items N`) and bounded time ranges (`--from-start-time`/`--to-start-time`); public API is rate limited (30 req/min) and returns `retry-after` on HTTP 429. Bundled scripts retry 429 up to 3 times, honoring `retry-after` (capped at 120s).
 - Prefer the bundled scripts for traces and observations because they implement the current public endpoints and pagination
 
 ## 2. Data Retrieval Tools (脚本工具集)
@@ -94,7 +94,7 @@ Before attributing missing or malformed data to application behavior:
 | `--name <str>` | Filter by trace name (traceName, falling back to root observation name) | `--name chat` |
 | `--limit <N>` | Max results | `--limit 50` |
 
-所有 Langfuse 查询脚本通过 `GET /api/public/v2/observations` 读取：trace 列表/搜索用 logical root observation（`--is-root-observation=true`）按 `traceId` 聚合重建 trace；单 trace 脚本按 `traceId` 读取全部 observation。没有 root observation 的 trace 不会出现在列表脚本中，但可用 traceId 直接跑单 trace 脚本或 `bunx langfuse-cli api observations list --trace-id <id> --all --fields core,basic,usage,io --json`。脚本使用 1000/页并自动按 `retry-after` 重试 HTTP 429。
+所有 Langfuse 查询脚本通过 `GET /api/public/v2/observations` 读取：trace 列表/搜索用 logical root observation（`--is-root-observation=true`）按 `traceId` 聚合重建 trace；单 trace 脚本按 `traceId` 读取全部 observation。没有 root observation 的 trace 不会出现在列表脚本中，但可用 traceId 直接跑单 trace 脚本或 `bunx langfuse-cli api observations list --trace-id <id> --all --fields core,basic,usage,io --json`。脚本使用 1000/页并自动按 `retry-after` 重试 HTTP 429。页数上限截断时返回已取行并带 `truncated` 标记（stderr 告警），不抛错；未知 `--order` 回退默认 `timestamp.desc`。
 
 ### 2a. trace-search — 灵活搜索/过滤/导出
 
@@ -108,7 +108,7 @@ bun .claude/skills/langfuse/scripts/trace-search.ts --model claude-sonnet --stat
 bun .claude/skills/langfuse/scripts/trace-search.ts --from 2026-07-01T00:00:00Z --summary   # 只看汇总统计
 bun .claude/skills/langfuse/scripts/trace-search.ts --days 30 --json > report.json           # 导出 JSON
 bun .claude/skills/langfuse/scripts/trace-search.ts --user user_123 --limit 100              # 按用户过滤
-bun .claude/skills/langfuse/scripts/trace-search.ts --order timestamp.asc --limit 10         # 按起始时间正序（--order 仅支持 timestamp.desc/asc）
+bun .claude/skills/langfuse/scripts/trace-search.ts --order timestamp.asc --limit 10         # 按起始时间正序（--order 支持 timestamp.desc/asc，未知值回退默认 timestamp.desc）
 # Observations API v2 只按 startTime 倒序返回；指标排序请加 --json 导出后本地排序，或使用 analyze.ts --report
 ```
 

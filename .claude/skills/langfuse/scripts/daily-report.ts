@@ -25,7 +25,7 @@ if (!traces.length) { console.log("\n## Daily Report\n\nNo traces found in this 
 
 const observations = new Map<string, any[]>();
 for (let index = 0; index < traces.length; index += 5) {
-  const batch = await Promise.all(traces.slice(index, index + 5).map(async (trace: any) => [trace.id, await fetchObservations(trace.id)] as const));
+  const batch = await Promise.all(traces.slice(index, index + 5).map(async (trace: any) => [trace.id, (await fetchObservations(trace.id)).observations] as const));
   for (const [id, items] of batch) observations.set(id, items);
 }
 

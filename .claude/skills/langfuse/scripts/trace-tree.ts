@@ -17,7 +17,7 @@ if (!traceId) {
   process.exit(1);
 }
 
-const observations = await fetchObservations(traceId, "core,basic");
+const { observations } = await fetchObservations(traceId, "core,basic");
 const audit = auditObservationTree(observations, traceId);
 const byId = new Map<string, any>();
 for (const observation of observations) {

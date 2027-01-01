@@ -43,7 +43,7 @@ if (!traceId && index !== undefined) {
 
 if (!traceId) { console.error("Usage: bun prompt-breakdown.ts <traceId>  or  --index <N>"); process.exit(1); }
 
-const generations = await fetchObservationRows({ traceId, type: "GENERATION", fields: "core,basic", limit: 1000 });
+const { observations: generations } = await fetchObservationRows({ traceId, type: "GENERATION", fields: "core,basic", limit: 1000 });
 if (!generations.length) { console.log("No LLM generations found."); process.exit(0); }
 
 console.log(`## Trace: ${traceId.slice(0, 12)}\n`);

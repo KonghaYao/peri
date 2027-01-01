@@ -10,7 +10,7 @@
 use super::{BridgeState, SessionPhase};
 
 use crate::i18n;
-use crate::kit::tui_render_unit::{TuiNoteLevel, TuiRenderUnit};
+use crate::kit::tui_render_unit::{TuiNoteLevel, TuiRenderUnit, TuiSystemNote};
 use fluent_bundle::FluentValue;
 use std::sync::OnceLock;
 
@@ -20,12 +20,30 @@ fn compacting_note_hash() -> u64 {
     *HASH.get_or_init(|| crate::kit::tui_render_unit::tui_hash_str("\0peri/compact/compressing"))
 }
 
+/// Sentinel identity for a dismissed compacting note whose slot cannot be removed
+/// because a persistent display range owns it. Publication filters these out.
+fn hidden_compacting_note_hash() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| {
+        crate::kit::tui_render_unit::tui_hash_str("\0peri/compact/compressing/hidden")
+    })
+}
+
+pub(super) fn is_hidden_compacting_note(unit: &TuiRenderUnit) -> bool {
+    matches!(
+        unit,
+        TuiRenderUnit::TuiSystemNote(note) if note.content_hash == hidden_compacting_note_hash()
+    )
+}
+
 fn compacting_note_text() -> String {
     i18n::tr("app-compact-compressing")
 }
 
 fn has_compacting_note(state: &BridgeState) -> bool {
     let hash = compacting_note_hash();
+    // Dismissed rows carry `hidden_compacting_note_hash`, so the committed scan
+    // only matches the active compacting event generation.
     state.current_turn.has_system_note_by_hash(hash)
         || state.committed.iter().any(
             |unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.content_hash == hash),
@@ -97,6 +115,19 @@ pub(super) fn clear_compacting_note(state: &mut BridgeState) -> bool {
     let mut committed_changed = false;
     for slot in slots.into_iter().rev() {
         if in_legacy_span(slot) || !state.window.remove_unmapped_display_slot(slot) {
+            // The slot is owned by a persistent display range; removing it would
+            // desynchronize the ledger. Hide the row from publication instead so the
+            // active hash disappears and later compactions can show their own row.
+            state.committed.set(
+                slot,
+                TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+                    text: String::new(),
+                    level: TuiNoteLevel::Info,
+                    content_hash: hidden_compacting_note_hash(),
+                }),
+            );
+            committed_changed = true;
+            removed = true;
             continue;
         }
         state.committed.remove(slot);

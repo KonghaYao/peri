@@ -65,7 +65,7 @@ for (let i = 0; i < traces.length; i += 5) {
   const obsResults = await Promise.all(batch.map((t: any) => fetchObservations(t.id)));
   for (let j = 0; j < batch.length; j++) {
     const t = batch[j];
-    const obs = obsResults[j];
+    const obs = obsResults[j].observations;
     const gens = obs.filter((o: any) => o.type === "GENERATION");
     const tools = obs.filter((o: any) => o.type === "TOOL");
 

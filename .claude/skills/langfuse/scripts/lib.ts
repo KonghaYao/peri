@@ -2,13 +2,19 @@
  * Langfuse API 客户端和离线分析共用逻辑。
  * 报表只投影计数、时长和固定分类；不得返回或打印 input/output/error 正文。
  */
-const BASE_URL = (process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL || "").replace(/\/$/, "");
-const PUBLIC_KEY = process.env.LANGFUSE_PUBLIC_KEY || "";
-const SECRET_KEY = process.env.LANGFUSE_SECRET_KEY || "";
-
 const MAX_OBSERVATION_LIMIT = 1000;
 const DEFAULT_MAX_OBSERVATION_PAGES = 20;
 const MAX_RATE_LIMIT_RETRIES = 3;
+
+function apiConfig() {
+  const baseUrl = (process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL || "").replace(/\/$/, "");
+  const publicKey = process.env.LANGFUSE_PUBLIC_KEY || "";
+  const secretKey = process.env.LANGFUSE_SECRET_KEY || "";
+  if (!baseUrl || !publicKey || !secretKey) {
+    throw new Error("Missing LANGFUSE_HOST/PUBLIC_KEY/SECRET_KEY env vars");
+  }
+  return { baseUrl, publicKey, secretKey };
+}
 
 /** Observations API v2 字段组：分析所需字段，不含 input/output 正文。 */
 export const OBSERVATION_FIELDS = "core,basic,time,metadata,model,usage,prompt,metrics,trace_context";
@@ -30,13 +36,11 @@ function sleep(waitMs: number) {
 }
 
 export async function api(path: string) {
-  if (!BASE_URL || !PUBLIC_KEY || !SECRET_KEY) {
-    throw new Error("Missing LANGFUSE_HOST/PUBLIC_KEY/SECRET_KEY env vars");
-  }
-  const authHeader = `Basic ${btoa(`${PUBLIC_KEY}:${SECRET_KEY}`)}`;
+  const { baseUrl, publicKey, secretKey } = apiConfig();
+  const authHeader = `Basic ${btoa(`${publicKey}:${secretKey}`)}`;
   const endpoint = path.split("?")[0];
   for (let attempt = 0; ; attempt++) {
-    const res = await fetch(`${BASE_URL}${path}`, {
+    const res = await fetch(`${baseUrl}${path}`, {
       headers: { Authorization: authHeader, "Content-Type": "application/json" },
     });
     if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
@@ -133,21 +137,27 @@ export function sortObservationsChronologically(observations: any[]) {
     .map((entry) => entry.observation);
 }
 
-export async function fetchObservations(traceId: string, fields = OBSERVATION_FIELDS, maxPages = 100) {
-  const { observations, truncated } = await fetchObservationPages({ traceId, fields }, maxPages);
-  if (truncated) {
-    throw new Error(`Observation fetch for trace ${traceId} was truncated after ${maxPages} pages; use \`bunx langfuse-cli api observations list --trace-id ${traceId} --all --fields ${fields} --json\` for the full set.`);
-  }
-  // v2 始终按 startTime 倒序返回；分析脚本按轮次/上下文增长解释顺序，这里恢复为时间正序。
-  return sortObservationsChronologically(observations);
+export interface ObservationPageResult {
+  observations: any[];
+  pages: number;
+  truncated: boolean;
 }
 
-export async function fetchObservationRows(query: ObservationQuery, maxPages = DEFAULT_MAX_OBSERVATION_PAGES) {
-  const { observations, truncated } = await fetchObservationPages(query, maxPages);
+export async function fetchObservations(traceId: string, fields = OBSERVATION_FIELDS, maxPages = 100): Promise<ObservationPageResult> {
+  const { observations, pages, truncated } = await fetchObservationPages({ traceId, fields }, maxPages);
   if (truncated) {
-    throw new Error(`Observation query was truncated after ${maxPages} pages; narrow the query with --from/--to or use \`bunx langfuse-cli api observations list --all --max-items N --json\` for the full set.`);
+    console.error(`Warning: observation fetch for trace ${traceId} truncated after ${maxPages} pages; returning ${observations.length} rows. Use \`bunx langfuse-cli api observations list --trace-id ${traceId} --all --fields ${fields} --json\` for the full set.`);
   }
-  return sortObservationsChronologically(observations);
+  // v2 始终按 startTime 倒序返回；分析脚本按轮次/上下文增长解释顺序，这里恢复为时间正序。
+  return { observations: sortObservationsChronologically(observations), pages, truncated };
+}
+
+export async function fetchObservationRows(query: ObservationQuery, maxPages = DEFAULT_MAX_OBSERVATION_PAGES): Promise<ObservationPageResult> {
+  const { observations, pages, truncated } = await fetchObservationPages(query, maxPages);
+  if (truncated) {
+    console.error(`Warning: observation query truncated after ${maxPages} pages; returning ${observations.length} rows. Narrow the query with --from/--to or use \`bunx langfuse-cli api observations list --all --max-items N --json\` for the full set.`);
+  }
+  return { observations: sortObservationsChronologically(observations), pages, truncated };
 }
 
 export async function fetchObservationById(observationId: string, fields = OBSERVATION_FIELDS_WITH_IO) {
@@ -183,6 +193,10 @@ export interface TraceSummary {
 
 const SUPPORTED_TRACE_ORDERS = new Set(["timestamp.desc", "timestamp.asc"]);
 
+export function normalizeTraceOrder(orderBy?: string): "timestamp.desc" | "timestamp.asc" {
+  return orderBy === "timestamp.asc" ? "timestamp.asc" : "timestamp.desc";
+}
+
 export function buildTraceFilterConditions(filter: Pick<TraceFilter, "tags">): unknown[] {
   const conditions: unknown[] = [];
   if (filter.tags?.length) {
@@ -192,10 +206,6 @@ export function buildTraceFilterConditions(filter: Pick<TraceFilter, "tags">): u
 }
 
 export function buildTraceDiscoveryParams(filter: TraceFilter, cursor?: string): URLSearchParams {
-  const orderBy = filter.orderBy || "timestamp.desc";
-  if (!SUPPORTED_TRACE_ORDERS.has(orderBy)) {
-    throw new Error(`Unsupported --order "${orderBy}" for Observations API v2 (results are ordered by observation startTime only). Use timestamp.desc (default) or timestamp.asc; for metric ordering, export with \`bun .claude/skills/langfuse/scripts/trace-search.ts --json\` and sort locally, or query observations via \`bunx langfuse-cli api observations list --fields core,basic,metrics,usage --limit 1000 --json\`.`);
-  }
   return buildObservationParams({
     limit: MAX_OBSERVATION_LIMIT,
     fields: TRACE_DISCOVERY_FIELDS,
@@ -264,8 +274,10 @@ interface TraceDiscoveryOptions {
 }
 
 async function discoverTraces(filter: TraceFilter, options: TraceDiscoveryOptions): Promise<{ traces: TraceSummary[]; meta: any }> {
-  const orderBy = filter.orderBy || "timestamp.desc";
-  buildTraceDiscoveryParams(filter);
+  if (filter.orderBy && !SUPPORTED_TRACE_ORDERS.has(filter.orderBy)) {
+    console.error(`Warning: unsupported --order "${filter.orderBy}" for Observations API v2; falling back to timestamp.desc.`);
+  }
+  const orderBy = normalizeTraceOrder(filter.orderBy);
   const needed = orderBy === "timestamp.asc" ? Number.POSITIVE_INFINITY : options.page * options.limit;
   const groups = new Map<string, any[]>();
   let cursor: string | undefined;

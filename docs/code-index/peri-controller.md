@@ -76,7 +76,7 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfus
 | 有界乱序缓存 | `peri-controller/src/langfuse/tracer/registry/gate.rs` | `try_gate`、`take_gated_events`；容量 64，满时逐出旧事件并拒绝新事件，重放保留原次序 |
 | 父调用与子 Start 关联 | `peri-controller/src/langfuse/tracer/registry/registration.rs` | `register_invocation`、`on_subagent_start`、`try_join`；按同 parent 的未绑定 invocation FIFO join，冻结 parent 后取出重放事件 |
 | Stop/ToolEnded 回收 | `peri-controller/src/langfuse/tracer/registry/closure.rs` | `on_invocation_tool_end`、`on_subagent_stop`、`close_subagent`；双信号齐备才回收，保留各路径的 flush/remove 顺序 |
-| turn 结束兜底 | `peri-controller/src/langfuse/tracer/registry/closure.rs` | `cleanup_turn_end`、`finish_observation`；统一投影 close 并设置 private observation_closed，已有 Incomplete 诊断也必须收尾，已 closed 不再关闭 |
+| turn 结束兜底 | `peri-controller/src/langfuse/tracer/registry/closure.rs` | `cleanup_turn_end`、`runs_past_turn`、`outlives_turn`、`finish_observation`；统一投影 close 并设置 private observation_closed，已有 Incomplete 诊断也必须收尾，已 closed 不再关闭；仅未收 Stop 的 Active/PendingInvocation 后台分支跨 turn 保留，已收 Stop 的 PendingInvocation 在 turn 结束按 ParentLost 收尾并释放 pending_start；父链遍历以访问集判环并告警，不设固定层数截断 |
 | tracer 创建/重放/关闭 | `peri-controller/src/langfuse/tracer/subagent_events.rs` | `handle_join_outcome`、`emit_subagent_obs_start`、`emit_subagent_close`；先开 parent 再重放，关闭时先补 stage 再 flush batch |
 
 ## 其他观测子系统
@@ -98,7 +98,7 @@ Langfuse HTTP 重试与批次失败日志由 `langfuse-client/src/client/langfus
 - ARC-CANCEL-001：Controller → Runtime → SessionHandle 原样定位转发；见 [`architecture-contracts.md`](../standards/architecture-contracts.md) 和 [`peri-runtime` 索引](peri-runtime.md)。
 - ARC-EVENT-001：`publish_event` / `publish` 是协议化前广播出口；Langfuse 旁路不参与业务执行，不建立第二条事件投递链。
 - 控制面测试：`peri-controller/src/controller_test.rs` 覆盖取消、事件广播、会话销毁与端口注入。
-- 异常关闭回归：`peri-controller/src/langfuse/tracer/registry_lifecycle_test.rs` 的重复 Start/Stop、已 Closed 后重复 Stop；子 agent 终态与 Workflow 在内存闭合后发送一次完整 Create，不重发同 ID 更新。
+- 异常关闭回归：`peri-controller/src/langfuse/tracer/registry_lifecycle_test.rs` 的重复 Start/Stop、已 Closed 后重复 Stop、已收 Stop 的 PendingInvocation 跨 turn 释放、超过 32 层父链与成环终止；子 agent 终态与 Workflow 在内存闭合后发送一次完整 Create，不重发同 ID 更新。
 - 观测顺序回归：`peri-controller/src/langfuse/bridge_test.rs` 的双 producer/乱序矩阵，以及 `tracer/tracer_test.rs` 的缺少 LlmCallEnd、未采样错误 parent-first 和错误内容保真。
 - trace 级 metadata/tags 回归：`peri-controller/src/langfuse/tracer/trace_metadata_test.rs` 覆盖正常轮次、空配置、未采样错误合成 trace（内部字段优先）、采样错误轮次复用单 trace，以及本地 OTLP 捕获端点上的 `langfuse.trace.metadata.<key>`/`langfuse.trace.tags` 属性。
 - bridge 原有内联测试入口迁到 `peri-controller/src/langfuse/bridge/lifecycle_test.rs`，保留 `bridge::tests` 模块路径。
