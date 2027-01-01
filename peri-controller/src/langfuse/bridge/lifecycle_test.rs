@@ -54,11 +54,12 @@ fn test_from_observe_event_subagent_start_stop_mapping() {
         child_agent_id: child,
         agent_name: "code-reviewer".to_string(),
         is_background: true,
-        parent_tool_call_id: None,
+        parent_tool_call_id: Some("call-1".into()),
     };
     match UnifiedLangfuseEvent::from_observe_event(start) {
         Some(UnifiedLangfuseEvent::SubagentStart {
             parent_agent_id,
+            parent_tool_call_id,
             child_agent_id,
             agent_name,
             is_background,
@@ -67,6 +68,7 @@ fn test_from_observe_event_subagent_start_stop_mapping() {
             assert_eq!(child_agent_id, child.to_string());
             assert_eq!(agent_name, "code-reviewer");
             assert!(is_background);
+            assert_eq!(parent_tool_call_id.as_deref(), Some("call-1"));
         }
         other => panic!("应为 SubagentStart，实际 {:?}", other),
     }
@@ -112,6 +114,7 @@ fn test_process_event_registers_and_deregisters() {
     bridge.process_event(
         &UnifiedLangfuseEvent::SubagentStart {
             parent_agent_id: parent.to_string(),
+            parent_tool_call_id: None,
             child_agent_id: child.to_string(),
             agent_name: "explorer".to_string(),
             is_background: false,
@@ -133,6 +136,7 @@ fn test_process_event_registers_and_deregisters() {
     bridge.process_event(
         &UnifiedLangfuseEvent::SubagentStart {
             parent_agent_id: parent.to_string(),
+            parent_tool_call_id: None,
             child_agent_id: child.to_string(),
             agent_name: "explorer".to_string(),
             is_background: false,

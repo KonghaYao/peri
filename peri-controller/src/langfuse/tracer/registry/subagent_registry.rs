@@ -1,5 +1,7 @@
 //! Subagent registry.
 
+use std::collections::HashSet;
+
 use super::{
     GateEvent, HashMap, IncompleteReason, Ownership, StartPending, SubagentInvocation,
     SubagentStatus, SubagentStopInfo, ToolBatch, VecDeque,
@@ -40,6 +42,8 @@ pub(crate) struct SubagentRegistry {
     pub(super) by_agent_id: HashMap<String, ActiveSubagent>,
     /// 表 2:调用关联((parent_agent_id, tool_call_id) → SubagentInvocation)
     pub(super) invocations: HashMap<(String, String), SubagentInvocation>,
+    /// 已经成功绑定过的调用，在回收 invocation 后仍防止旧 Start 重放为线程恢复。
+    pub(super) joined_invocations: HashSet<(String, String)>,
     /// 未绑定 invocation 的 FIFO 索引(join 用;回收时移除)
     pub(super) unbounded_invocations: VecDeque<(String, String)>,
     /// Start 先于父 ToolStart 到达(等 join)
@@ -59,6 +63,7 @@ impl SubagentRegistry {
         Self {
             by_agent_id: HashMap::new(),
             invocations: HashMap::new(),
+            joined_invocations: HashSet::new(),
             unbounded_invocations: VecDeque::new(),
             pending_starts: VecDeque::new(),
             gate_cache: VecDeque::new(),
@@ -137,7 +142,6 @@ impl SubagentRegistry {
         self.by_agent_id.get(agent_id).map(|sa| &sa.status)
     }
 
-    #[cfg(test)]
     pub(crate) fn invocation_key_of(&self, agent_id: &str) -> Option<(String, String)> {
         self.by_agent_id
             .get(agent_id)

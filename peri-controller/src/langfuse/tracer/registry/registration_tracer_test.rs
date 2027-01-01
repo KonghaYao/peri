@@ -3,8 +3,10 @@ use crate::langfuse::fake_session::FakeLangfuseSession;
 use crate::langfuse::tracer::registry::types::IncompleteReason;
 use crate::langfuse::tracer::registry::types::SubagentStatus;
 use crate::langfuse::tracer::LangfuseTracer;
+use crate::langfuse::LangfuseSessionLike;
 use langfuse_client::types::ObservationType;
 use langfuse_client::IngestionEvent;
+use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_agent::agent::events::Stage;
 use peri_agent::agent::events::StageStatus;
 use std::collections::HashMap;
@@ -66,12 +68,11 @@ fn parent_map(events: &[IngestionEvent]) -> HashMap<String, Option<String>> {
 /// v2 条件上报（0ms 不上报）——是否现身取决于墙钟，所以不能整体断言「无事件挂 agent-run」，
 /// 只能逐条核对其余事件（child AGENT obs、child stage、工具 batch 等）没有直接挂上去。
 fn assert_only_main_stage_hangs_off_agent_run(
-    tracer: &LangfuseTracer,
+    agent_run: &str,
     events: &[IngestionEvent],
     main_stage_span_id: Option<&str>,
     context: &str,
 ) {
-    let agent_run = tracer.agent_observation_id.as_str();
     for (id, parent) in parent_map(events) {
         if parent.as_deref() == Some(agent_run) {
             assert_eq!(
@@ -240,7 +241,7 @@ async fn test_content_before_start_gate() {
     let final_events = session.events_snapshot();
     // 无任何 obs 挂 agent-run(主 agent 自身 stage span 除外)
     assert_only_main_stage_hangs_off_agent_run(
-        &t,
+        &t.agent_observation_id,
         &final_events,
         Some(main_act.span_id.as_str()),
         "乱序内容事件",
@@ -333,7 +334,12 @@ async fn test_unknown_agent_id_incomplete() {
     assert_eq!(t.subagent.incomplete_count(), 1);
     // 无任何 obs 挂 agent-run(本用例未起主 stage,故不允许任何事件挂上去)
     let final_events = session.events_snapshot();
-    assert_only_main_stage_hangs_off_agent_run(&t, &final_events, None, "ghost 内容");
+    assert_only_main_stage_hangs_off_agent_run(
+        &t.agent_observation_id,
+        &final_events,
+        None,
+        "ghost 内容",
+    );
 }
 
 /// ①ToolStart → ②ToolEnded → ③child events(Start 永不出现)→ on_turn_end
@@ -369,7 +375,7 @@ async fn test_missing_start_incomplete() {
     let final_events = session.events_snapshot();
     // child 内容不得挂主 agent-run(主 agent 自身 stage span 除外)
     assert_only_main_stage_hangs_off_agent_run(
-        &t,
+        &t.agent_observation_id,
         &final_events,
         Some(main_act.span_id.as_str()),
         "child 内容",
@@ -658,75 +664,275 @@ async fn test_tool_ended_never_closes_child() {
     let _ = main_act;
 }
 
-// ── bg subagent:turn_end 兜底 ───────────────────────────────────────────────
-
-/// bg:ToolStart → ToolEnded(deferred)→ child events → on_turn_end(无 Stop)。
-/// 兜底关闭 AGENT obs,metadata 含 incomplete_reason;无幽灵序列挂主 agent。
+/// 后台任务未收到 Stop，父执行结束不能判定它失败。最后一个桥释放才可兜底。
 #[tokio::test]
-async fn test_bg_subagent_turn_end_cleanup() {
+async fn background_missing_stop_closes_once_on_last_tracer_drop() {
     let (mut t, session) = make_tracer(1.0);
-    t.set_main_agent_id("main".to_string());
-    t.on_turn_start("turn_13");
-
-    let main_act = t
-        .on_stage_start_gated("main", Stage::Act, "turn_13")
-        .expect("the on stage start gated fixture result is required for this assertion");
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("turn");
+    let parent = t.agent_observation_id.clone();
+    let main_act = t.on_stage_start_gated("main", Stage::Act, "turn").unwrap();
     t.on_tool_start("main", "call_agent", "Agent", &serde_json::json!({}));
-    t.on_subagent_start("main", "child_1", "bg", true);
-    let child_reason = t
-        .on_stage_start_gated("child_1", Stage::Reason, "turn_13")
-        .expect("the on stage start gated fixture result is required for this assertion");
-    t.on_tool_start("child_1", "call_bash", "Bash", &serde_json::json!({}));
-    t.on_tool_end("child_1", "call_bash", "out", false);
-    t.on_stage_end("child_1", &child_reason, StageStatus::Done);
+    t.on_subagent_start("main", "child", "bg", true);
     t.on_tool_end("main", "call_agent", "spawned", false);
-    // Stop 永不到达
+    t.on_stage_start_gated("child", Stage::Reason, "turn")
+        .unwrap();
+    t.on_tool_start("child", "bash", "Bash", &serde_json::json!({}));
+    t.on_tool_end("child", "bash", "out", false);
+    t.on_llm_start("child", 1, &[], &[]);
 
-    let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
-    tokio::task::yield_now().await;
+    t.on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
+    assert!(agent_obs_completions(&session.events_snapshot()).is_empty());
+    assert!(session.turn_traces().resolve("child").is_some());
+    assert!(t.generation.contains("child", 1));
+    drop(t);
 
+    assert!(session.turn_traces().resolve("child").is_none());
+    assert_eq!(session.flush_count(), 1);
     let events = session.events_snapshot();
     let completions = agent_obs_completions(&events);
-    assert_eq!(completions.len(), 1, "on_turn_end 应兜底关闭 AGENT obs");
-    let (obs_id, end_time, _) = &completions[0];
-    assert!(end_time.is_some(), "兜底关闭应带 end_time");
-    // 兜底关闭 metadata 应携带 incomplete_reason
-    let meta_reason = events.iter().find_map(|e| {
-        if let IngestionEvent::ObservationCreate { body, .. } = e {
-            if body.r#type == ObservationType::Agent {
-                return body
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("incomplete_reason"))
-                    .and_then(|r| r.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-        None
-    });
+    assert_eq!(completions.len(), 1);
+    let (id, end_time, _) = &completions[0];
+    assert!(end_time.is_some());
+    assert!(events.iter().any(|e| matches!(e, IngestionEvent::ObservationCreate { body, .. }
+        if body.id.as_ref() == Some(id) && body.metadata.as_ref().unwrap()["incomplete_reason"] == "MissingStop")));
+    assert!(events.iter().any(
+        |e| matches!(e, IngestionEvent::ObservationCreate { body, .. }
+        if body.name.as_deref() == Some("Bash"))
+    ));
     assert_eq!(
-        meta_reason.as_deref(),
-        Some("MissingStop"),
-        "兜底关闭 metadata 应携带 incomplete_reason"
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, IngestionEvent::GenerationCreate { body, .. }
+        if body.metadata.as_ref().unwrap()["incomplete"] == true)
+            )
+            .count(),
+        1
     );
-    // child tool-batch flush:bash 工具已上报
-    assert!(
-        events.iter().any(|e| {
-            if let IngestionEvent::ObservationCreate { body, .. } = e {
-                body.name.as_deref() == Some("Bash")
-            } else {
-                false
-            }
-        }),
-        "child 工具应随兜底 flush 上报"
-    );
-    // 无幽灵序列挂主 agent:除主 agent 自身 stage span(设计 parent 即 agent-run)外,任何事件
-    // 都不得直接挂上去;child 域内容(AGENT obs / stage / 工具 batch)必然指向 child 自身的序列。
     assert_only_main_stage_hangs_off_agent_run(
-        &t,
+        &parent,
         &events,
-        Some(main_act.span_id.as_str()),
+        Some(&main_act.span_id),
         "bg child 内容",
     );
-    let _ = obs_id;
+}
+
+#[tokio::test]
+async fn background_generation_and_tools_keep_ownership_after_parent_cancellation() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("turn");
+    for (call, child) in [("a", "writer"), ("b", "reader")] {
+        t.on_tool_start("main", call, "Agent", &serde_json::json!({}));
+        t.on_subagent_start_with_call_id("main", child, child, true, Some(call));
+        t.on_tool_end("main", call, "spawned", false);
+    }
+    let reason = t
+        .on_stage_start_gated("writer", Stage::Reason, "turn")
+        .unwrap();
+    t.on_llm_start("writer", 1, &[], &[]);
+    t.on_llm_retrying("writer", 1, 1, 2, 90, "retry");
+    let act = t
+        .on_stage_start_gated("reader", Stage::Act, "turn")
+        .unwrap();
+    t.on_tool_start("reader", "read", "Read", &serde_json::json!({}));
+    t.on_turn_end(AttemptTelemetryOutcome::Stopped {
+        reason: peri_acp_types::command::PromptStopReason::Cancelled,
+    })
+    .await
+    .unwrap();
+    assert!(agent_obs_completions(&session.events_snapshot()).is_empty());
+    assert_eq!(t.stages.active_stage("writer"), Some(Stage::Reason));
+    assert_eq!(t.stages.active_stage("reader"), Some(Stage::Act));
+
+    t.on_tool_end("reader", "read", "value", false);
+    t.on_stage_end("reader", &act, StageStatus::Done);
+    t.on_subagent_stop("main", "reader", "read result", false);
+    assert!(t.generation.contains("writer", 1));
+    t.on_ai_reasoning_chunk("writer", "first");
+    t.on_llm_end(
+        "writer",
+        1,
+        "model",
+        "provider",
+        "answer",
+        None,
+        Some("request"),
+    );
+    t.on_stage_end("writer", &reason, StageStatus::Done);
+    t.on_subagent_stop("main", "writer", "write result", false);
+    t.on_subagent_stop("main", "writer", "duplicate", true);
+    assert!(!t.subagent.has_invocation("main", "a"));
+    assert!(!t.subagent.has_invocation("main", "b"));
+    drop(t);
+
+    let events = session.events_snapshot();
+    let children = agent_obs_completions(&events);
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].2.as_ref().unwrap()["text"], "read result");
+    assert_eq!(children[1].2.as_ref().unwrap()["text"], "write result");
+    let generations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::GenerationCreate { body, .. } => Some(body),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(generations.len(), 1);
+    let generation = generations[0];
+    assert_eq!(
+        generation.parent_observation_id.as_ref(),
+        Some(&reason.span_id)
+    );
+    assert!(generation.completion_start_time.is_some());
+    let metadata = generation.metadata.as_ref().unwrap();
+    assert_eq!(metadata["request_id"], "request");
+    assert_eq!(metadata["retry_count"], 1);
+    assert!(metadata.get("start_missing").is_none());
+    let graph = parent_map(&events);
+    let read = events
+        .iter()
+        .find_map(|e| match e {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.name.as_deref() == Some("Read") =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        graph[read.parent_observation_id.as_ref().unwrap()].as_ref(),
+        Some(&act.span_id)
+    );
+}
+
+#[tokio::test]
+async fn background_start_can_arrive_after_parent_flush() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("turn");
+    let input = serde_json::json!({"prompt":"late"});
+    t.on_tool_start("main", "late", "Agent", &input);
+    t.on_tool_end("main", "late", "spawned", false);
+    t.on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
+    t.on_subagent_start_with_call_id("main", "child", "late", true, Some("late"));
+    t.on_subagent_stop("main", "child", "finished", false);
+    assert!(!t.subagent.has_invocation("main", "late"));
+    let events = session.events_snapshot();
+    let children = agent_obs_completions(&events);
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].2.as_ref().unwrap()["text"], "finished");
+    assert!(events.iter().any(|event| matches!(event,
+        IngestionEvent::ObservationCreate { body, .. } if body.input.as_ref() == Some(&input)
+        && body.metadata.as_ref().unwrap()["parent_tool_call_id"] == "late")));
+}
+
+#[test]
+fn unsampled_abandoned_children_do_not_leak_or_erase_newer_traces() {
+    let (mut t, session) = make_tracer(0.0);
+    t.on_turn_start("turn");
+    t.on_subagent_start("main", "abandoned", "late", true);
+    t.on_subagent_start("main", "reused", "late", true);
+    session.turn_traces().register("reused", "new-trace", None);
+    drop(t);
+    assert!(session.turn_traces().resolve("abandoned").is_none());
+    assert_eq!(
+        session.turn_traces().resolve("reused").unwrap().trace_id,
+        "new-trace"
+    );
+    assert_eq!(session.event_count(), 0);
+    assert_eq!(session.flush_count(), 0);
+}
+
+#[tokio::test]
+async fn reversed_pending_starts_below_background_root_survive_main_turn() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("turn");
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({}));
+    t.on_subagent_start("main", "A", "A", true);
+    t.on_tool_end("main", "a", "spawned", false);
+
+    // C 的 Start 比 B 先到，B 的 ToolStart 也还在等 A 启动 B 后重放。
+    t.on_subagent_start("B", "C", "C", false);
+    t.on_llm_start("C", 0, &[], &[]);
+    t.on_subagent_start("A", "B", "B", false);
+    t.on_tool_start("B", "c", "Agent", &serde_json::json!({}));
+    t.on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
+    assert_eq!(t.subagent.gated_len(), 2);
+    for child in ["B", "C"] {
+        assert_eq!(
+            t.subagent.status_of(child),
+            Some(&SubagentStatus::PendingInvocation)
+        );
+        assert_eq!(
+            session.turn_traces().resolve(child).unwrap().trace_id,
+            t.trace_id
+        );
+    }
+
+    t.on_tool_start("A", "b", "Agent", &serde_json::json!({}));
+    assert_eq!(t.subagent.gated_len(), 0);
+    assert!(t.generation.contains("C", 0));
+    let (a, _, _) = cached_agent(&t, "A");
+    let (b, _, _) = cached_agent(&t, "B");
+    let (c, _, _) = cached_agent(&t, "C");
+    t.on_llm_end("C", 0, "model", "provider", "answer", None, None);
+    t.on_subagent_stop("B", "C", "answer", false);
+    t.on_tool_end("B", "c", "answer", false);
+    t.on_subagent_stop("A", "B", "done", false);
+    t.on_tool_end("A", "b", "done", false);
+    t.on_subagent_stop("main", "A", "done", false);
+    assert_eq!(t.subagent.incomplete_count(), 0);
+    assert!(session.turn_traces().resolve("C").is_none());
+    let events = session.events_snapshot();
+    let graph = parent_map(&events);
+    assert_eq!(graph[&c].as_ref(), Some(&b));
+    assert_eq!(graph[&b].as_ref(), Some(&a));
+    assert_eq!(agent_obs_creates(&events).len(), 3);
+    assert!(events.iter().any(|event| matches!(event,
+        IngestionEvent::GenerationCreate { body, .. } if body.parent_observation_id.as_ref() == Some(&c))));
+}
+
+#[tokio::test]
+async fn stopped_child_waits_for_background_parent_tool_end_after_main_turn() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("turn");
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({}));
+    t.on_subagent_start("main", "A", "A", true);
+    t.on_tool_end("main", "a", "spawned", false);
+    t.on_tool_start("A", "b", "Agent", &serde_json::json!({}));
+    t.on_subagent_start("A", "B", "B", false);
+    t.on_subagent_stop("A", "B", "", false);
+    t.on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
+    assert!(agent_obs_completions(&session.events_snapshot()).is_empty());
+    assert_eq!(
+        t.subagent.status_of("B"),
+        Some(&SubagentStatus::StopReceived)
+    );
+    assert!(t.subagent.has_invocation("A", "b"));
+    assert!(session.turn_traces().resolve("B").is_none());
+
+    t.on_tool_end("A", "b", "late output", false);
+    assert!(!t.subagent.has_invocation("A", "b"));
+    assert_eq!(t.subagent.status_of("B"), Some(&SubagentStatus::Closed));
+    t.on_subagent_stop("main", "A", "done", false);
+    drop(t);
+    let events = session.events_snapshot();
+    assert_eq!(agent_obs_creates(&events).len(), 2);
+    assert!(events.iter().any(|event| matches!(event,
+        IngestionEvent::ObservationCreate { body, .. } if body.name.as_deref() == Some("subagent-B")
+        && body.output.as_ref().unwrap()["text"] == "late output"
+        && body.metadata.as_ref().unwrap().get("incomplete_reason").is_none())));
 }

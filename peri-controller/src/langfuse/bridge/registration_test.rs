@@ -828,3 +828,90 @@ async fn test_gate_cache_overflow_bounded() {
         "缓存溢出应计数 incomplete"
     );
 }
+
+/// 两个 forwarder 各自有序，子任务的开始顺序可以和父工具顺序相反。
+#[test]
+fn parallel_call_ids_survive_streaming_previews_and_reordered_starts() {
+    let h = harness();
+    h.tracer.lock().on_turn_start("two agents");
+    let tool = |call: &str, input| {
+        h.b1.process_render_event(&RenderEvent::ToolStarted {
+            attempt_id: h.turn.clone(),
+            agent_id: h.main,
+            tool_call_id: call.to_owned(),
+            name: "Agent".into(),
+            input,
+            origin_message_id: None,
+            origin_readable: None,
+        });
+    };
+    let start = |child, call: &str| {
+        h.b2.process_observe_event(&ObserveEvent::SubagentStart {
+            attempt_id: h.turn.clone(),
+            agent_id: h.main,
+            child_agent_id: child,
+            agent_name: "reviewer".into(),
+            is_background: false,
+            parent_tool_call_id: Some(call.to_owned()),
+        });
+    };
+    let (a, b) = (child_id(1), child_id(2));
+    h.main_stage_start(Stage::Reason);
+    tool("a", serde_json::Value::Null);
+    tool("b", serde_json::Value::Null);
+    start(b, "b");
+    assert_eq!(
+        h.tracer.lock().subagent.observation_id_of(&b.to_string()),
+        None
+    );
+    h.main_stage_end(Stage::Reason, StageStatus::Done);
+
+    h.main_stage_start(Stage::Act);
+    let act_id = h
+        .tracer
+        .lock()
+        .stages
+        .active_handle(&h.main.to_string())
+        .unwrap()
+        .span_id
+        .clone();
+    tool("a", serde_json::json!({"prompt":"alpha"}));
+    assert_eq!(
+        h.tracer.lock().subagent.observation_id_of(&b.to_string()),
+        None
+    );
+    tool("b", serde_json::json!({"prompt":"beta"}));
+    h.main_tool_end("a");
+    start(a, "a");
+    h.child_stop(b, "review-b");
+    h.child_stop(a, "review-a");
+    h.main_tool_end("b");
+    h.main_stage_end(Stage::Act, StageStatus::Done);
+
+    let events = h.session.events_snapshot();
+    let children: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.r#type == ObservationType::Agent =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(children.len(), 2);
+    for (child, call, input, output) in
+        [(a, "a", "alpha", "review-a"), (b, "b", "beta", "review-b")]
+    {
+        let child_id = child.to_string();
+        let body = children
+            .iter()
+            .find(|body| body.metadata.as_ref().unwrap()["child_thread_id"] == child_id)
+            .expect("missing child observation");
+        assert_eq!(body.parent_observation_id.as_ref(), Some(&act_id));
+        assert_eq!(body.metadata.as_ref().unwrap()["parent_tool_call_id"], call);
+        assert_eq!(body.input.as_ref().unwrap()["prompt"], input);
+        assert_eq!(body.output.as_ref().unwrap()["text"], output);
+    }
+}

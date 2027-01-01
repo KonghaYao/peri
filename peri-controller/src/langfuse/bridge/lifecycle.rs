@@ -69,7 +69,7 @@ pub(super) fn finish_stage(
         // 乱序场景:StageStarted 被注册闸门缓存后重放,handle 在 tracer 侧
         if let Some(handle) = t.take_replayed_stage_handle(agent_id) {
             t.on_stage_end(agent_id, &handle, status);
-        } else {
+        } else if !t.gate_stage_end(agent_id, status) {
             tracing::warn!(
                 target: "langfuse::forward",
                 %agent_id,

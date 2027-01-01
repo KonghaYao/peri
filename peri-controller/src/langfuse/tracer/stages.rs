@@ -150,12 +150,10 @@ impl StageSpans {
         true
     }
 
-    /// 取出全部活跃 stage handle 并清空（turn 结束 / subagent 关闭兜底用）。
-    /// 对应 stage 的 StageEnded 可能因事件流截断/乱序丢失，由调用方立即补发
-    /// 合并 SpanCreate，否则工具 batch 的 parent 引用一个从未创建的 span。
-    pub(crate) fn take_all_active(&mut self) -> Vec<StageHandle> {
+    /// 父执行结束时，后台子任务仍需用原句柄接收自己的 StageEnded。
+    pub(crate) fn take_except(&mut self, running: &HashSet<String>) -> Vec<StageHandle> {
         self.active
-            .drain()
+            .extract_if(|agent, _| !running.contains(agent))
             .map(|(_, a)| a.handle)
             .collect::<Vec<_>>()
     }

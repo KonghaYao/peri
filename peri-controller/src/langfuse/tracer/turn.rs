@@ -107,10 +107,12 @@ impl LangfuseTracer {
     pub fn on_turn_end(&mut self, outcome: AttemptTelemetryOutcome) -> tokio::task::JoinHandle<()> {
         use std::sync::Arc;
 
-        // 先清理本 turn 的活跃登记（主 sid 与前台子 agent sid；compare-and-remove
-        // 按 trace 匹配，不误删后一 turn；后台子 agent 跨 turn 存活，保留到自身
-        // stop），之后发出的指标回退独立 root trace。
-        self.session.turn_traces().clear_trace(&self.trace_id);
+        // 后台任务的事件桥仍持有原 tracer。保留该子树的观测与指标归属，
+        // 其余登记按 trace 匹配清理，不误删后一 turn。
+        let running = self.subagent.running_background_agents();
+        self.session
+            .turn_traces()
+            .clear_trace_except(&self.trace_id, &running);
 
         let fallback_status = GenerationFallbackStatus::for_outcome(&outcome);
         let failure = fallback_status.failure;
@@ -124,17 +126,17 @@ impl LangfuseTracer {
             .unwrap_or_else(|| fallback_status.error_class.clone());
         let is_error = failure.is_some();
 
-        self.close_stage_parents();
-
-        self.close_abandoned_generations(&fallback_status, &error_class);
+        self.close_stage_parents(&running);
+        self.close_abandoned_generations(&fallback_status, &error_class, |agent| {
+            !running.contains(agent)
+        });
 
         // 先 flush tools batch，发出 batch span + 所有工具 span
         let flush = self.tool_batch.flush();
         self.emit_tools_flush(flush);
 
-        // 兜底:清理未收 Stop 的活跃 subagent(pending/gate/残留 invocation),
-        // 关闭其 AGENT obs(metadata 携带 incomplete_reason)。
-        let closed_list = self.subagent.cleanup_turn_end();
+        // 前台与异常观测在此收尾；后台任务的工具批次及调用关联保留至各自的 Stop。
+        let closed_list = self.subagent.cleanup_parent_end(&running);
         for closed in closed_list {
             self.emit_subagent_close(closed);
         }
@@ -220,5 +222,17 @@ impl LangfuseTracer {
                 warn_flush_failure(&trace_id, &error);
             }
         })
+    }
+}
+
+impl Drop for LangfuseTracer {
+    fn drop(&mut self) {
+        // 最后一个桥已释放，不会再有 Stop。只同步入队，排空和关闭仍归部署 owner。
+        self.session.turn_traces().retire_trace(&self.trace_id);
+        if !std::thread::panicking() {
+            for closed in self.subagent.cleanup_turn_end() {
+                self.emit_subagent_close(closed);
+            }
+        }
     }
 }

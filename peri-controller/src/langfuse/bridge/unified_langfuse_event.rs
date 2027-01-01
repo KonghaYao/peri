@@ -67,11 +67,13 @@ pub enum UnifiedLangfuseEvent {
     },
     /// Compact 阶段开始（含真实策略和触发方式）
     CompactStarted {
+        agent_id: String,
         strategy: CompactStrategy,
         trigger: CompactTrigger,
     },
     /// Compact 阶段结束（成功或失败）
     CompactEnded {
+        agent_id: String,
         summary: String,
         files_count: usize,
         skills_count: usize,
@@ -143,9 +145,9 @@ pub enum UnifiedLangfuseEvent {
         tool_calls: usize,
     },
     /// 子 Agent 启动（v2 ObserveEvent::SubagentStart 直达；v1 直发事件不映射）。
-    /// C4 最小接入：仅注册/日志/计数，归属逻辑由阶段② tracer registry 接管。
     SubagentStart {
         parent_agent_id: String,
+        parent_tool_call_id: Option<String>,
         child_agent_id: String,
         agent_name: String,
         is_background: bool,
