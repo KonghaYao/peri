@@ -1,30 +1,44 @@
 include!("user_input_mailbox_enqueue_retry_test.rs");
 include!("user_input_mailbox_withdraw_retry_test.rs");
 
-/// 并发/重投 enqueue 同一输入 ID 但插件选择不同必须拒绝，不能把先到者的行
-/// 当作本次请求的成功回执。
+/// 同一输入 ID 变更插件选择：存储内容指纹单处裁决为身份冲突，
+/// 不借用先到者的成功回执；相同选择的重试保持幂等。
 #[tokio::test]
 async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
-    let (mailbox, _inbox) = make_mailbox();
+    let (mailbox, inbox) = make_mailbox();
     let mut first = make_input(&mailbox, "同一输入");
     first.plugin_selections = vec![PluginSelection::new("alpha")];
     mailbox
         .enqueue_sync(&first)
         .expect("first enqueue must be admitted");
-    let mut second = first.clone();
-    second.command_id = uuid::Uuid::now_v7().to_string();
-    second.plugin_selections = vec![PluginSelection::new("beta")];
+    // 模拟并发窗口/记录裁剪：邮箱运行期记录不可见，仍由存储内容指纹裁决冲突。
+    mailbox.state.lock().records.clear();
+
+    let mut changed = first.clone();
+    changed.command_id = uuid::Uuid::now_v7().to_string();
+    changed.plugin_selections = vec![PluginSelection::new("beta")];
     assert_eq!(
-        mailbox.enqueue_sync(&second).unwrap_err(),
+        mailbox.enqueue_sync(&changed).unwrap_err(),
         UserInputQueueError::IdentityConflict,
         "选择不同时不得把先到者的 MQ 行当作本次请求的成功回执"
     );
-    let replay = mailbox.enqueue_sync(&first).expect("same request replays");
-    assert_eq!(replay.results[0].input_id, first.input_id);
-    assert!(matches!(
-        replay.results[0].state,
-        UserInputState::Queued | UserInputState::Dispatching
-    ));
+
+    let mut replay = first.clone();
+    replay.command_id = uuid::Uuid::now_v7().to_string();
+    let receipt = mailbox
+        .enqueue_sync(&replay)
+        .expect("相同选择的重试必须保持幂等");
+    assert_eq!(receipt.results[0].input_id, first.input_id);
+    assert_eq!(
+        inbox
+            .queue_for_test()
+            .query(peri_acp_types::session::MqFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "不产生第二条 MQ 行"
+    );
 }
 
 #[tokio::test]
@@ -48,20 +62,27 @@ async fn concurrent_reuse_of_a_command_id_cannot_admit_different_inputs() {
     assert_eq!(queue.len().await.unwrap(), 1);
 }
 
-/// [回归] `AlreadyHandedOff` 的 entry 来自当前请求，选择比较必须回读邮箱在
-/// MQ await 期间写入的记录/终态身份指纹。
+/// [回归] 已移交身份冲突以邮箱终态账本指纹为内存权威：同 ID 不同正文必须拒绝。
 #[test]
 fn test_already_handed_off_uses_stored_identity_fingerprint() {
-    assert!(
-        super::commands::ensure_stored_fingerprint(None, 7).is_ok(),
-        "没有权威身份时不能凭空判定冲突"
+    let (mailbox, _inbox) = make_mailbox();
+    let first = make_input(&mailbox, "handed off");
+    let fingerprint = super::state::fingerprint_for(
+        &first.input_id,
+        &first.content,
+        &first.original_draft,
+        &first.plugin_selections,
     );
-    assert!(
-        super::commands::ensure_stored_fingerprint(Some(7), 7).is_ok(),
-        "相同指纹的并发重试保持幂等"
+    super::window::retain_terminal(
+        &mut mailbox.state.lock(),
+        &first.input_id,
+        Some((fingerprint, UserInputState::Delivered)),
     );
+    let mut changed = first.clone();
+    changed.command_id = uuid::Uuid::now_v7().to_string();
+    changed.content = MessageContent::text("edited after hand off");
     assert_eq!(
-        super::commands::ensure_stored_fingerprint(Some(8), 7).unwrap_err(),
+        mailbox.enqueue_sync(&changed).unwrap_err(),
         UserInputQueueError::IdentityConflict,
         "已有输入的选择/正文与请求不同时必须拒绝"
     );

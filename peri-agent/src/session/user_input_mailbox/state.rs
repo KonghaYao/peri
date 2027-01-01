@@ -88,9 +88,9 @@ pub(super) fn remember_command(
     results: Vec<UserInputItemResult>,
     taken_back: Option<UserInput>,
 ) {
-    store_command(
-        state,
-        command,
+    let is_new = !state.commands.contains_key(command);
+    state.commands.insert(
+        command.to_owned(),
         CommandReceipt {
             fingerprint,
             pending: None,
@@ -98,46 +98,58 @@ pub(super) fn remember_command(
             taken_back,
         },
     );
-}
-
-pub(super) fn store_command(state: &mut MailboxState, command: &str, receipt: CommandReceipt) {
-    let is_new = !state.commands.contains_key(command);
-    let has_taken_back = receipt.taken_back.is_some();
-    state.commands.insert(command.to_owned(), receipt);
     if is_new {
         state.command_order.push_back(command.to_owned());
     }
-    state.taken_back_order.retain(|id| id != command);
-    if has_taken_back {
+    prune_commands(state);
+    if state
+        .commands
+        .get(command)
+        .is_some_and(|receipt| receipt.taken_back.is_some())
+    {
+        state.taken_back_order.retain(|key| key != command);
         state.taken_back_order.push_back(command.to_owned());
-    }
-    while state.taken_back_order.len() > super::window::TAKEN_BACK_CAPACITY {
-        let Some(oldest) = state.taken_back_order.pop_front() else {
-            break;
-        };
-        if let Some(receipt) = state.commands.get_mut(&oldest) {
-            receipt.taken_back = None;
+        while state.taken_back_order.len()
+            > crate::session::user_input_mailbox::window::TAKEN_BACK_DRAFT_CAPACITY
+        {
+            let Some(oldest) = state.taken_back_order.pop_front() else {
+                break;
+            };
+            if let Some(receipt) = state.commands.get_mut(&oldest) {
+                receipt.taken_back = None;
+            }
         }
     }
-    let mut remaining = state.command_order.len();
-    while state.commands.len() > super::window::COMMAND_CAPACITY && remaining > 0 {
-        remaining -= 1;
+}
+
+/// 有界回收命令回执：优先淘汰已完成项；全部进行中时也淘汰最旧一条以保持有界。
+pub(super) fn prune_commands(state: &mut MailboxState) {
+    let mut rotated = 0usize;
+    while state.commands.len()
+        > crate::session::user_input_mailbox::window::COMMAND_RECEIPT_CAPACITY
+    {
         let Some(oldest) = state.command_order.pop_front() else {
             break;
         };
-        if !state.commands.contains_key(&oldest) {
-            continue;
+        match state.commands.get(&oldest) {
+            Some(receipt) if receipt.pending.is_some() => {
+                state.command_order.push_back(oldest);
+                rotated += 1;
+                if rotated >= state.command_order.len() {
+                    if let Some(evicted) = state.command_order.pop_front() {
+                        state.commands.remove(&evicted);
+                        state.taken_back_order.retain(|key| key != &evicted);
+                    }
+                    rotated = 0;
+                }
+            }
+            Some(_) => {
+                state.commands.remove(&oldest);
+                state.taken_back_order.retain(|key| key != &oldest);
+                rotated = 0;
+            }
+            None => rotated = 0,
         }
-        if state
-            .commands
-            .get(&oldest)
-            .is_some_and(|receipt| receipt.pending.is_some())
-        {
-            state.command_order.push_back(oldest);
-            continue;
-        }
-        state.commands.remove(&oldest);
-        state.taken_back_order.retain(|id| id != &oldest);
     }
 }
 

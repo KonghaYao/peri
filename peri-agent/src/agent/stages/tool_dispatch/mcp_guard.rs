@@ -281,6 +281,7 @@ mod tests {
 
         let bound = TestSession::open().await;
         let queue = bound.queue();
+        let foreign = bound.create_child(&bound.thread_id()).await;
         let entry = queue
             .enqueue(QueuedMessage::defer(
                 MessageSource::SubAgentComplete,
@@ -289,11 +290,11 @@ mod tests {
             .await
             .unwrap()
             .entry;
-        // Another writer wins the same identity between enqueue and Receive.
+        // Another writer wins the same identity in a foreign thread between enqueue and Receive.
         bound
             .resources()
             .append_history(
-                &bound.thread_id,
+                &foreign,
                 &[PersistedPayload::Message(BaseMessage::Human {
                     id: entry.id,
                     content: "different".into(),

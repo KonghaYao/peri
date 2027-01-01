@@ -9,6 +9,7 @@ use parking_lot::RwLock;
 use crate::messages::BaseMessage;
 use crate::session::transcript::MessageTranscript;
 use crate::session::transcript::PersistOp;
+use crate::session::transcript::TranscriptEntry;
 use peri_acp_types::store::history;
 use peri_acp_types::store::PersistedPayload;
 
@@ -32,7 +33,7 @@ impl MessageTranscript {
             .into_iter()
             .map(PersistedPayload::Message)
             .collect();
-        let (writer, revision, state, previous) = {
+        let (writer, prefix, start_len, state, previous) = {
             let mut current = transcript.write();
             if let Some(error) = current.persistence_failure() {
                 return Err(anyhow!("transcript persistence failed: {error}"));
@@ -59,7 +60,9 @@ impl MessageTranscript {
                     "a transcript commit is already pending; reload the session"
                 ));
             }
-            (writer, current.view_revision(), state, previous)
+            let prefix = current.compact_prefix();
+            let start_len = current.entries.len();
+            (writer, prefix, start_len, state, previous)
         };
 
         // The same writer drains earlier appends before the indivisible transaction.
@@ -73,13 +76,43 @@ impl MessageTranscript {
             anyhow!("transcript persistence writer closed during exchange commit")
         })??;
         let mut current = transcript.write();
-        if current.view_revision() != revision || current.staged.is_some() {
+        // 只校验影响逻辑前缀的破坏性变更；并发尾部追加按持久化顺序在交换之后保留。
+        if current.compact_prefix() != prefix || current.staged.is_some() {
             return Err(anyhow!(
                 "transcript changed during exchange commit; reload the session"
             ));
         }
-        for payload in payloads {
-            current.push_loaded_payload(payload);
+        if payloads
+            .iter()
+            .any(|payload| current.id_index.contains_key(&payload.id()))
+        {
+            return Err(anyhow!(
+                "transcript changed during exchange commit; reload the session"
+            ));
+        }
+        if start_len >= current.entries.len() {
+            for payload in payloads {
+                current.push_loaded_payload(payload);
+            }
+        } else {
+            let inserted: Vec<TranscriptEntry> = payloads
+                .into_iter()
+                .map(|payload| match payload {
+                    PersistedPayload::Message(message) => TranscriptEntry::Message(message),
+                    PersistedPayload::SystemReminder { id, reminder } => {
+                        TranscriptEntry::Reminder { id, reminder }
+                    }
+                })
+                .collect();
+            current.entries.splice(start_len..start_len, inserted);
+            let tail_ids: Vec<_> = current.entries[start_len..]
+                .iter()
+                .map(TranscriptEntry::id)
+                .collect();
+            for (offset, id) in tail_ids.into_iter().enumerate() {
+                current.id_index.insert(id, start_len + offset);
+            }
+            current.bump_append_revision();
         }
         state.restore(previous);
         Ok(())

@@ -81,6 +81,19 @@ impl UserInputQueueError {
             Self::Unconfirmed(error.to_string())
         }
     }
+
+    /// 入队写入失败：存储层的身份冲突是确定未受理的同一输入冲突。
+    pub(super) fn enqueue(error: anyhow::Error) -> Self {
+        use peri_acp_types::session_resources::{SessionResourceError, SessionResourceErrorKind};
+
+        if error
+            .downcast_ref::<SessionResourceError>()
+            .is_some_and(|cause| matches!(cause.kind(), SessionResourceErrorKind::Conflict { .. }))
+        {
+            return Self::IdentityConflict;
+        }
+        Self::mutation(error)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,10 +247,14 @@ pub(super) struct MailboxState {
     /// 记录序号的下一个值；用于判断一条记录是否早于某次 MQ 查询。
     pub(super) next_seq: u64,
     pub(super) records: Vec<InputRecord>,
-    // 终态身份窗口有界：只保留最近 TERMINAL_IDENTITY_CAPACITY 条，
-    // 更早的身份随窗口淘汰，避免长会话无界常驻。
+    // 终态身份有界窗口：淘汰最旧且不再被记录引用的身份，旧 ID 重投仍由存储/历史
+    // 的同 ID 内容规则兜底。生命周期随 generation 结束，另有容量上限防止长会话无界增长。
+    //
+    // 空间：input_id 已是规范 UUID，这里用 16B UUID 作为紧凑身份键（而不是
+    // 36B 字符串 + 堆分配）。每条记录约 16B key + 8B fingerprint + 1B state，
+    // 加 HashMap 开销约 40-56B。
     pub(super) terminal_identities: HashMap<uuid::Uuid, TerminalIdentity>,
-    pub(super) terminal_order: VecDeque<uuid::Uuid>,
+    pub(super) terminal_identity_order: VecDeque<uuid::Uuid>,
     pub(super) terminal_display: Vec<TerminalDisplay>,
     pub(super) ready: Vec<String>,
     pub(super) commands: HashMap<String, CommandReceipt>,
@@ -436,16 +453,22 @@ impl MailboxState {
         fingerprint: u64,
         pending: PendingCommand,
     ) {
-        super::state::store_command(
-            self,
-            command,
-            CommandReceipt {
-                pending: Some(pending),
-                fingerprint,
-                results: Vec::new(),
-                taken_back: None,
-            },
-        );
+        let is_new = self
+            .commands
+            .insert(
+                command.to_owned(),
+                CommandReceipt {
+                    pending: Some(pending),
+                    fingerprint,
+                    results: Vec::new(),
+                    taken_back: None,
+                },
+            )
+            .is_none();
+        if is_new {
+            self.command_order.push_back(command.to_owned());
+        }
+        crate::session::user_input_mailbox::state::prune_commands(self);
     }
 
     pub(super) fn interrupt_for_steer(&mut self, force: bool) {
@@ -509,7 +532,7 @@ impl UserInputMailbox {
                 next_seq: 0,
                 records: Vec::new(),
                 terminal_identities: HashMap::new(),
-                terminal_order: VecDeque::new(),
+                terminal_identity_order: VecDeque::new(),
                 terminal_display: Vec::new(),
                 ready: Vec::new(),
                 commands: HashMap::new(),

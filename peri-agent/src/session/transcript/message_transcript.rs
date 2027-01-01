@@ -157,6 +157,8 @@ pub struct MessageTranscript {
     pub(super) view_revision: u64,
     /// Only destructive edits invalidate a reserved prefix. Appends still invalidate the view.
     pub(super) prefix_generation: u64,
+    /// 已提交条目的内容版本缓存；正文仅在 replace/rebuild/破坏性变更后失效。
+    pub(super) version_cache: parking_lot::Mutex<HashMap<MessageId, String>>,
 }
 
 impl Debug for MessageTranscript {
@@ -205,6 +207,7 @@ impl MessageTranscript {
             view_instance: view::next_instance_id(),
             view_revision: 0,
             prefix_generation: 0,
+            version_cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
@@ -897,6 +900,7 @@ impl MessageTranscript {
             // 重建整体替换内容：修订号必须前进（旧视图一律失效）
             view_revision: self.view_revision.wrapping_add(1),
             prefix_generation: self.prefix_generation.wrapping_add(1),
+            version_cache: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 }

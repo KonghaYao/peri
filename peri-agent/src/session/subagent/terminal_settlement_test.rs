@@ -82,8 +82,8 @@ async fn settle_commits_terminal_work_state_and_result_together() {
     );
 }
 
-/// [回归] 正常终态已写库后执行才 panic：panic 兜底以同一 task_id 再结算一次
-/// 更换终态和正文必须明确报告冲突，原有终态仍是唯一事实。
+/// [回归] 正常终态已写库后执行才 panic：panic 兜底以同一 task_id 重放是成功 no-op，
+/// 不改写终态也不追加结果；原有首次终态仍是唯一事实。
 #[tokio::test]
 async fn settle_is_final_after_the_first_terminal() {
     let session = TestSession::open().await;
@@ -98,11 +98,10 @@ async fn settle_is_final_after_the_first_terminal() {
     let mut panicked = result("task-panic");
     panicked.success = false;
     panicked.output = "Background sub-agent execution panicked: boom".into();
-    let conflict = route
+    route
         .settle(&child, AgentStatus::Error, &panicked)
         .await
-        .expect_err("changed terminal body must conflict");
-    assert!(conflict.contains("conflict"));
+        .expect("已终态 child 的 panic 兜底重放必须成功 no-op");
     route
         .settle(&child, AgentStatus::Done, &result("task-panic"))
         .await

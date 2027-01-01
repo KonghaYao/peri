@@ -182,7 +182,8 @@ async fn history_rows(fixture: &Fixture, thread: &ThreadId) -> i64 {
         .unwrap()
 }
 
-/// 条件插入：第一次接纳，第二次复用原水位；不同内容与跨 thread 都是身份冲突。
+/// 条件插入：第一次接纳，第二次复用原水位；同 ID 身份冲突只对 prompt+user_input 严格，
+/// 其它来源按已移交/既有忽略。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn enqueue_is_conditional_and_conflicts_on_identity() {
@@ -206,9 +207,31 @@ async fn enqueue_is_conditional_and_conflicts_on_identity() {
     assert_eq!(again.entry.enqueued_at, first.entry.enqueued_at);
     assert_eq!(mq_rows(&fixture, &main).await, 1);
 
-    let conflict = fixture
+    let replay = fixture
         .data
         .mq_enqueue(&main, input(id, "different"))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.disposition,
+        MqEnqueueDisposition::Existing,
+        "非严格来源复用旧 ID 不按冲突丢失投递"
+    );
+
+    let strict_id = MessageId::new();
+    let strict = |text: &str| {
+        let mut message = input(strict_id, text);
+        message.source = MessageSource::UserInput;
+        message
+    };
+    fixture
+        .data
+        .mq_enqueue(&main, strict("same"))
+        .await
+        .unwrap();
+    let conflict = fixture
+        .data
+        .mq_enqueue(&main, strict("different"))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -391,11 +414,9 @@ async fn receive_conflict_keeps_history_and_drops_the_pending_row() {
     let fixture = fixture().await;
     let main = thread("mq-thread");
     let id = MessageId::new();
-    let entry = fixture
-        .data
-        .mq_enqueue(&main, input(id, "pending"))
-        .await
-        .unwrap();
+    let mut pending = input(id, "pending");
+    pending.source = MessageSource::UserInput;
+    let entry = fixture.data.mq_enqueue(&main, pending).await.unwrap();
     fixture
         .data
         .append_history(&main, &[PersistedPayload::Message(human(id, "history"))])
@@ -657,10 +678,12 @@ async fn remote_reaccepting_handed_off_message_keeps_idle() {
         WorkState::Idle
     );
 
-    // 稳定 ID（ACP v2 幂等键派生）下，同 ID 不同正文不是重试而是冲突。
+    // 稳定 ID（ACP v2 幂等键派生）下，prompt+user_input 同 ID 不同正文不是重试而是冲突。
+    let mut strict_replay = input(id, "edited after hand off");
+    strict_replay.source = MessageSource::UserInput;
     let changed = fixture
         .data
-        .mq_enqueue(&thread, input(id, "edited after hand off"))
+        .mq_enqueue(&thread, strict_replay)
         .await
         .unwrap_err();
     assert!(
@@ -735,16 +758,16 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
     let fixture = fixture().await;
     let thread = thread("mq-thread");
     let id = MessageId::new();
+    let mut original = input(id, "first");
+    original.source = MessageSource::UserInput;
+    let mut changed = original.clone();
+    changed.payload = PersistedPayload::Message(human(id, "different content"));
     fixture
         .data
         .set_work_state(&thread, WorkState::Idle)
         .await
         .unwrap();
-    fixture
-        .data
-        .mq_enqueue(&thread, input(id, "first"))
-        .await
-        .unwrap();
+    fixture.data.mq_enqueue(&thread, original).await.unwrap();
     fixture
         .data
         .set_work_state(&thread, WorkState::Idle)
@@ -752,11 +775,7 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
         .unwrap();
 
     assert!(
-        fixture
-            .data
-            .mq_enqueue(&thread, input(id, "different content"))
-            .await
-            .is_err(),
+        fixture.data.mq_enqueue(&thread, changed).await.is_err(),
         "同 ID 不同内容必须冲突"
     );
     assert_eq!(

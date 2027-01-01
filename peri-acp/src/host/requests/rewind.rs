@@ -236,22 +236,18 @@ struct RewindPlan {
 impl RewindPlan {
     /// 保留前缀的**有效视图**（payload 口径）：本计划的唯一重建结果，提交成功后的热态、
     /// `RewindCompleted` 事件载荷与 wire `history` 都取这一份。
-    fn effective_payloads(
-        &self,
-        canonical: &CanonicalRewind,
-    ) -> Result<Vec<PersistedPayload>, AcpError> {
+    fn effective_payloads(&self, canonical: &CanonicalRewind) -> Vec<PersistedPayload> {
         let mut active = effective_view(
             &canonical.payloads[..self.keep_len],
             &self.clear_excluded,
             &canonical.flags,
         );
-        history::restore_compact_order(
+        history::restore_compact_order_read(
             &mut active[canonical.own_start..],
             &canonical.flags,
             PersistedPayload::id,
-        )
-        .map_err(|error| AcpError::new(-32603, format!("invalid compact history: {error}")))?;
-        Ok(active)
+        );
+        active
     }
 }
 
@@ -317,7 +313,7 @@ pub(super) async fn handle_rewind(
     // 保留前缀的**有效视图**只算一次，三处共用：事件载荷、发布到热态、wire 的 `history`
     // 字段。事件若用 canonical 前缀（含仍被存活摘要覆盖的正文），TUI 会以它重建出模型与
     // 存储都不认为有效的 transcript（F4）。
-    let effective = plan.effective_payloads(&canonical)?;
+    let effective = plan.effective_payloads(&canonical);
     let effective_history = message_projection(&effective);
     let completion = crate::session::event_sink::AttemptCompletion::default();
     let event_sink: Arc<dyn crate::session::event_sink::EventSink> = Arc::new(

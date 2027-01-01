@@ -1544,7 +1544,7 @@ async fn fork_remaps_compact_references_and_keeps_original_bodies() {
         .any(|payload| payload.id() == first));
     assert!(remapped.payloads.iter().any(|payload| payload.id() == last));
     assert!(range.after.is_none());
-    let active = remapped.active_payloads().expect("active fork view");
+    let active = remapped.active_payloads();
     assert_eq!(active.len(), 2);
     assert_eq!(active[0].id(), mapped_summary);
     match &active[1] {

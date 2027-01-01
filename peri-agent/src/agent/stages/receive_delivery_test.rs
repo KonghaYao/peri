@@ -217,7 +217,7 @@ async fn stable_terminal_delivery_id_is_recorded_once_across_receive_runs() {
     let conflicting = TrustedSystemReminderFactory::for_producer()
         .construct(conflicting)
         .expect("the construct fixture result is required for this assertion");
-    let conflict = queue
+    let replay = queue
         .enqueue(QueuedMessage::system_reminder_with_delivery_id(
             MessageKind::Defer,
             MessageSource::McpNotification,
@@ -225,15 +225,29 @@ async fn stable_terminal_delivery_id_is_recorded_once_across_receive_runs() {
             delivery_id,
         ))
         .await
-        .expect_err("changed content cannot replace an accepted message");
-    assert!(conflict.to_string().contains("conflict"));
+        .expect("非严格来源已接纳结果的正文变化按既有忽略");
+    assert_eq!(
+        replay.disposition,
+        MqEnqueueDisposition::AlreadyHandedOff,
+        "已移交结果不再入队"
+    );
     assert!(queue.is_empty_sync());
     crate::agent::stages::receive::run_receive(ReceiveInput {
         context: context.clone(),
     })
     .await
     .expect("the run receive fixture result is required for this assertion");
-    assert_eq!(context.session.transcript.read().active_payloads().len(), 1);
+    {
+        let transcript = context.session.transcript.read();
+        let active = transcript.active_payloads();
+        assert_eq!(active.len(), 1);
+        match &active[0] {
+            peri_acp_types::store::PersistedPayload::SystemReminder { reminder, .. } => {
+                assert_eq!(reminder.as_reminder().body, "completed", "保留首次结果");
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]

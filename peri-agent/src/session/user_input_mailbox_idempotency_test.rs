@@ -700,10 +700,10 @@ async fn test_enqueue_of_handed_off_input_reports_delivered() {
         .enqueue(&different)
         .await
         .expect_err("同一 ID 的正文必须一致");
-    assert!(
-        matches!(error, UserInputQueueError::Store(ref message)
-            if message.contains("a different message already uses this id")),
-        "{error:?}"
+    assert_eq!(
+        error,
+        UserInputQueueError::IdentityConflict,
+        "存储内容指纹冲突按身份冲突单处上报"
     );
 }
 

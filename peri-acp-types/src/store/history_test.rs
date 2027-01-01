@@ -705,7 +705,7 @@ fn compact_order_survives_a_fork_with_remapped_sources_and_prior_receipts() {
     let forked =
         super::remap_fork_history(&"target".to_owned(), &payloads, &flags, deterministic_ids())
             .unwrap();
-    let active = forked.active_payloads().unwrap();
+    let active = forked.active_payloads();
     assert_eq!(
         active
             .iter()
@@ -742,4 +742,39 @@ fn compact_order_accepts_summary_chains_and_rejects_missing_or_ambiguous_anchors
         flags.insert(b, range_flags(MessageId::new(), bad));
         assert!(super::restore_compact_order(&mut active, &flags, |id| *id).is_err());
     }
+}
+
+#[test]
+fn compact_order_read_keeps_canonical_order_on_invalid_metadata() {
+    let a = MessageId::new();
+    let b = MessageId::new();
+    let tail = MessageId::new();
+    let canonical = [tail, a, b];
+    let mut active = canonical;
+    // 坏摘要：前驱缺失/成环均不得让读取路径失败或改写 canonical 顺序。
+    let flags = HashMap::from([
+        (a, range_flags(MessageId::new(), Some(MessageId::new()))),
+        (b, range_flags(MessageId::new(), Some(b))),
+    ]);
+    super::restore_compact_order_read(&mut active, &flags, |id| *id);
+    assert_eq!(active, canonical, "读取路径降级为 canonical 顺序");
+
+    // fork 发布有效视图同样降级，不因坏元数据硬失败。
+    let payloads: Vec<_> = ["tail", "a", "b"]
+        .into_iter()
+        .map(|text| PersistedPayload::Message(BaseMessage::human(text)))
+        .collect();
+    let ids: Vec<_> = payloads.iter().map(PersistedPayload::id).collect();
+    let fork_flags = HashMap::from([
+        (ids[1], range_flags(ids[0], Some(MessageId::new()))),
+        (ids[2], range_flags(ids[0], Some(ids[2]))),
+    ]);
+    let forked = super::remap_fork_history(
+        &"target".to_owned(),
+        &payloads,
+        &fork_flags,
+        deterministic_ids(),
+    )
+    .expect("fork 结构校验不因 compact 顺序元数据异常失败");
+    assert_eq!(forked.active_payloads().len(), 3);
 }

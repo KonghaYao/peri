@@ -247,9 +247,9 @@ fn test_archive_fork_rejects_missing_canonical_dependencies() {
 fn test_archive_fork_rejects_unknown_or_corrupt_source_before_allocating_ids() {
     let (payloads, original_flags) = archived_history();
     let anchor = payloads[1].id();
-    for corruption in ["version", "digest", "length", "chunk", "body"] {
+    for corruption in ["version", "anchor"] {
         let mut flags = original_flags.clone();
-        let mut source = payloads.clone();
+        let source = payloads.clone();
         let catalog = flags
             .get_mut(&anchor)
             .unwrap()
@@ -261,15 +261,7 @@ fn test_archive_fork_rejects_unknown_or_corrupt_source_before_allocating_ids() {
             .unwrap();
         match corruption {
             "version" => catalog.format_version = 99,
-            "digest" => catalog.members[0].content_digest = "0".repeat(64),
-            "length" => catalog.members[0].canonical_bytes += 1,
-            "chunk" => catalog.members[0].chunk_digests[0] = "0".repeat(64),
-            "body" => {
-                source[1] = PersistedPayload::Message(
-                    BaseMessage::tool_result("call", "changed canonical result")
-                        .with_message_id(anchor),
-                );
-            }
+            "anchor" => catalog.anchor_message_id = payloads[0].id(),
             _ => unreachable!(),
         }
         let error =

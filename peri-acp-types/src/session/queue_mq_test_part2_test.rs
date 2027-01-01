@@ -28,6 +28,8 @@ async fn system_reminder_delivery_id_is_fixed_on_enqueue() {
     ));
 }
 
+/// 稳定投递 ID（系统提醒/后台结果）复用旧 ID 时按既有忽略正文变化；
+/// 只有 prompt+user_input 的同 ID 正文变化才是身份冲突。
 #[tokio::test]
 async fn same_delivery_id_is_idempotent_and_conflicts_are_rejected() {
     let queue = MessageQueue::new();
@@ -45,14 +47,40 @@ async fn same_delivery_id_is_idempotent_and_conflicts_are_rejected() {
     assert_eq!(again.entry.id, inserted.entry.id);
     assert_eq!(again.entry.enqueued_at, inserted.entry.enqueued_at);
 
-    let conflicting = QueuedMessage::system_reminder_with_delivery_id(
+    let changed = QueuedMessage::system_reminder_with_delivery_id(
         MessageKind::Defer,
         MessageSource::SubAgentComplete,
         reminder("different"),
         id,
     );
-    assert!(queue.enqueue(conflicting).await.is_err());
+    let replay = queue.enqueue(changed).await.unwrap();
+    assert_eq!(
+        replay.disposition,
+        MqEnqueueDisposition::Existing,
+        "非严格来源的同 ID 重投必须幂等忽略正文变化"
+    );
     assert_eq!(queue.len().await.unwrap(), 1);
+
+    let prompt_id = MessageId::new();
+    let prompt = |text: &str| {
+        QueuedMessage::prompt(
+            MessageSource::UserInput,
+            crate::messages::BaseMessage::human(text).with_message_id(prompt_id),
+        )
+    };
+    queue.enqueue(prompt("same prompt")).await.unwrap();
+    let conflict = queue.enqueue(prompt("edited prompt")).await.unwrap_err();
+    assert!(
+        matches!(
+            conflict.downcast_ref::<crate::session_resources::SessionResourceError>(),
+            Some(error)
+                if matches!(
+                    error.kind(),
+                    crate::session_resources::SessionResourceErrorKind::Conflict { .. }
+                )
+        ),
+        "prompt+user_input 同 ID 不同正文必须报告冲突: {conflict:?}"
+    );
 }
 
 #[tokio::test]

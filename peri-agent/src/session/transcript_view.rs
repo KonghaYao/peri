@@ -57,6 +57,7 @@ impl MessageTranscript {
     /// 提交（[`Self::commit_staged`]）时才递增。
     pub(super) fn bump_view_revision(&mut self) {
         self.prefix_generation = self.prefix_generation.wrapping_add(1);
+        self.version_cache.get_mut().clear();
         self.bump_append_revision();
     }
 

@@ -223,29 +223,28 @@ impl RemoteSessionData {
             return Err(super::session_data::not_found());
         }
         if current.is_terminal() {
-            return self
-                .enqueue_mq_fact(
-                    target,
-                    &RawMqRow {
-                        id: &message_id,
-                        enqueued_at: "",
-                        kind: &kind,
-                        source: &source,
-                        policy_json: &policy,
-                        payload_json: &payload,
-                        original_draft: input.original_draft.as_deref(),
-                    },
-                )
-                .await?
-                .ok_or_else(|| {
-                    crate::sessions::failure::conflict(
-                        "child already settled without accepting this result identity",
-                    )
-                });
+            if let Some((owner, _)) = &message {
+                if owner != target.as_str() {
+                    return Err(crate::sessions::failure::conflict(
+                        "message id already belongs to another thread's history",
+                    ));
+                }
+            }
+            if let Some(row) = &mq {
+                if row.thread_id != target.as_str() {
+                    return Err(crate::sessions::failure::conflict(
+                        "message id already belongs to another thread",
+                    ));
+                }
+            }
+            // 已终态 child 的重复/变化结算（含 panic 兜底）是成功 no-op：不覆盖终态、
+            // 不追加结果行。跨 thread 的结果 ID 冲突仍如实拒绝。
+            return Ok(crate::sessions::mq_rows::settled_without_write(input));
         }
+        let strict = crate::sessions::mq_rows::same_id_requires_same_content_tokens(&kind, &source);
         if let Some((owner, content)) = &message {
             if owner != target.as_str()
-                || !crate::sessions::mq_rows::same_payload(content, &payload)
+                || (strict && !crate::sessions::mq_rows::same_payload(content, &payload))
             {
                 return Err(crate::sessions::failure::conflict(
                     "message id already belongs to another thread's history",
@@ -262,7 +261,7 @@ impl RemoteSessionData {
                 || row.source != source
                 || row.policy_json != policy
                 || row.original_draft != input.original_draft
-                || !crate::sessions::mq_rows::same_payload(&row.payload_json, &payload)
+                || (strict && !crate::sessions::mq_rows::same_payload(&row.payload_json, &payload))
             {
                 return Err(crate::sessions::failure::conflict(
                     "a different message already uses this id in the thread MQ",
@@ -533,7 +532,13 @@ impl RemoteSessionData {
                     "message id already belongs to another thread's history",
                 ));
             }
-            if !crate::sessions::mq_rows::same_payload(&content, incoming.payload_json) {
+            // 用户 prompt 的稳定 ID 由幂等键派生：只有正文一致才是同一次提交的重试。
+            // 其它来源沿用「已移交即忽略」的既有语义。
+            if crate::sessions::mq_rows::same_id_requires_same_content_tokens(
+                incoming.kind,
+                incoming.source,
+            ) && !crate::sessions::mq_rows::same_payload(&content, incoming.payload_json)
+            {
                 return Err(crate::sessions::failure::conflict(
                     "a different message already uses this id in the thread history",
                 ));
@@ -554,10 +559,18 @@ impl RemoteSessionData {
                 "message id already belongs to another thread",
             ));
         }
+        let strict = crate::sessions::mq_rows::same_id_requires_same_content_tokens(
+            incoming.kind,
+            incoming.source,
+        );
         let same = row.kind == incoming.kind
             && row.source == incoming.source
             && row.policy_json == incoming.policy_json
-            && crate::sessions::mq_rows::same_payload(&row.payload_json, incoming.payload_json)
+            && (!strict
+                || crate::sessions::mq_rows::same_payload(
+                    &row.payload_json,
+                    incoming.payload_json,
+                ))
             && row.original_draft.as_deref() == incoming.original_draft;
         if !same {
             return Err(crate::sessions::failure::conflict(
@@ -741,13 +754,17 @@ impl RemoteSessionData {
                         match message {
                             Some((owner, content))
                                 if owner == thread_id.as_str()
-                                    && crate::sessions::mq_rows::same_payload(
-                                        &content,
-                                        &crate::sessions::mq_rows::payload_json(
-                                            &item.entry.payload,
-                                            &item.entry.plugin_selections,
-                                        )?,
-                                    ) =>
+                                    && (!crate::sessions::mq_rows::same_id_requires_same_content(
+                                        item.entry.kind,
+                                        &item.entry.source,
+                                    )
+                                        || crate::sessions::mq_rows::same_payload(
+                                            &content,
+                                            &crate::sessions::mq_rows::payload_json(
+                                                &item.entry.payload,
+                                                &item.entry.plugin_selections,
+                                            )?,
+                                        )) =>
                             {
                                 MqReceiveStatus::AlreadyPresent
                             }

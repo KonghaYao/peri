@@ -166,12 +166,11 @@ impl SessionDataPort for SqliteSessionData {
             .await
             .map_err(super::read_failure)?;
         tx.commit().await.map_err(|error| super::map_sqlx(&error))?;
-        peri_acp_types::store::history::restore_compact_order(
+        peri_acp_types::store::history::restore_compact_order_read(
             &mut payloads,
             &state.own_flags,
             PersistedPayload::id,
-        )
-        .map_err(|error| super::read_failure(error.into()))?;
+        );
         Ok(ActiveSessionSnapshot {
             meta,
             binding,

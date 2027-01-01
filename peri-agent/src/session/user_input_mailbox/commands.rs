@@ -57,20 +57,6 @@ impl Drop for Admission<'_> {
     }
 }
 
-/// 用邮箱内已持久化的身份指纹复核等待期间出现的并发事实。
-///
-/// `AlreadyHandedOff` 的 `entry` 是本次请求的投影，无法据此比较选择；第一请求的
-/// 记录或终态身份可能在 MQ await 期间写入邮箱，指纹包含选择与正文，可作为权威来源。
-pub(super) fn ensure_stored_fingerprint(
-    stored: Option<u64>,
-    requested: u64,
-) -> Result<(), UserInputQueueError> {
-    if stored.is_some_and(|stored| stored != requested) {
-        return Err(UserInputQueueError::IdentityConflict);
-    }
-    Ok(())
-}
-
 /// 撤回回执的插件选择来源。
 ///
 /// 被删除的 MQ 行与名称同批写入，是并发对账下仍可读取的事实；运行期记录可能
@@ -119,6 +105,7 @@ impl UserInputMailbox {
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
+        self.validate_current(&request.command_id)?;
         crate::session::user_input_mailbox::state::validate_input_id(&request.input_id)?;
         let input_uuid =
             uuid::Uuid::parse_str(&request.input_id).expect("input id was validated above");
@@ -133,7 +120,7 @@ impl UserInputMailbox {
         );
         let early = {
             let mut state = self.state.lock();
-            self.validate(&state, &request.command_id)?;
+            self.validate_state(&state, &request.command_id)?;
             if let Some(index) = state
                 .records
                 .iter()
@@ -231,13 +218,13 @@ impl UserInputMailbox {
             .queue()
             .enqueue(message)
             .await
-            .map_err(UserInputQueueError::mutation)?;
+            .map_err(UserInputQueueError::enqueue)?;
 
         let (results, cancel_inserted, conflict) = {
             let mut state = self.state.lock();
             reservation.release(&mut state);
-            // 并发 enqueue 都可能通过前置指纹检查，等待期间产生的冲突仍要拒绝。
-            // MQ 存储已在相同身份上校验内容/插件选择；这里只核对邮箱权威指纹。
+            // 并发 enqueue 都可能通过前置指纹检查：等待期间 mailbox 的记录或终态身份
+            // 若与本次不同必须拒绝。持久 MQ/历史的同 ID 内容一致性由存储内容指纹单处裁决。
             let stored_fingerprint = state
                 .records
                 .iter()
@@ -249,13 +236,13 @@ impl UserInputMailbox {
                         .get(&input_uuid)
                         .map(|identity| identity.fingerprint)
                 });
-            let conflict = ensure_stored_fingerprint(stored_fingerprint, input_fingerprint).err();
-            if let Some(error) = conflict {
-                // 身份冲突发生在 MQ 提交之后：本次 Inserted 的行必须撤回，否则调用方
-                // 收到失败后下一次 Receive 仍会消费它。Existing 行属于先到者，不能替
-                // 对方删除。
+            if stored_fingerprint.is_some_and(|stored| stored != input_fingerprint) {
                 let cancel_inserted = outcome.disposition == MqEnqueueDisposition::Inserted;
-                (Vec::new(), cancel_inserted, Some(error))
+                (
+                    Vec::new(),
+                    cancel_inserted,
+                    Some(UserInputQueueError::IdentityConflict),
+                )
             } else {
                 // 撤回与 enqueue 的 MQ await 可以交错：take_back 在等待期间清理了
                 // Queued 记录并写入 `Withdrawn` 身份，而本调用仍持有已提交的 MQ 行。
@@ -269,28 +256,25 @@ impl UserInputMailbox {
                     MqEnqueueDisposition::Inserted | MqEnqueueDisposition::Existing => {
                         if terminal.is_some() {
                             cancel_inserted = true;
-                        } else {
-                            if !state
-                                .records
-                                .iter()
-                                .any(|record| record.input_id == request.input_id)
-                            {
-                                let seq = state.next_record_seq();
-                                let mut record =
-                                    crate::session::user_input_mailbox::InputRecord::new(
-                                        request.input_id.clone(),
-                                        input_fingerprint,
-                                        seq,
-                                        request.content.clone(),
-                                        request.original_draft.clone(),
-                                        request.plugin_selections.clone(),
-                                    );
-                                record.admission = InputAdmission::Unconfirmed;
-                                let index = state.records.len();
-                                state.records.push(record);
-                                state.revision += 1;
-                                state.confirm_enqueue(&request.command_id, index);
-                            }
+                        } else if !state
+                            .records
+                            .iter()
+                            .any(|record| record.input_id == request.input_id)
+                        {
+                            let seq = state.next_record_seq();
+                            let mut record = crate::session::user_input_mailbox::InputRecord::new(
+                                request.input_id.clone(),
+                                input_fingerprint,
+                                seq,
+                                request.content.clone(),
+                                request.original_draft.clone(),
+                                request.plugin_selections.clone(),
+                            );
+                            record.admission = InputAdmission::Unconfirmed;
+                            let index = state.records.len();
+                            state.records.push(record);
+                            state.revision += 1;
+                            state.confirm_enqueue(&request.command_id, index);
                         }
                     }
                     _ => {}
@@ -365,6 +349,7 @@ impl UserInputMailbox {
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
+        self.validate_current(&request.command_id)?;
         let mut distinct = std::collections::HashSet::new();
         if request.input_ids.iter().any(|id| {
             crate::session::user_input_mailbox::state::validate_input_id(id).is_err()
@@ -379,7 +364,7 @@ impl UserInputMailbox {
         };
         let (promoted, seq) = {
             let mut state = self.state.lock();
-            self.validate(&state, &request.command_id)?;
+            self.validate_state(&state, &request.command_id)?;
             // 发送序号属于命令。重试只能核对当初选中的行，不能在 Stop 后重新取得许可。
             if let Some(PendingCommand::Dispatch(seq)) = state
                 .commands
@@ -552,12 +537,13 @@ impl UserInputMailbox {
         if let Some(receipt) = self.replay(&request.command_id, fingerprint).await? {
             return Ok(receipt);
         }
+        self.validate_current(&request.command_id)?;
         crate::session::user_input_mailbox::state::validate_input_id(&request.input_id)?;
         let uuid = uuid::Uuid::parse_str(&request.input_id).expect("validated input id");
         let _withdrawal = self.lock_operation(OperationKey::Withdrawal(uuid)).await;
         let queued = {
             let mut state = self.state.lock();
-            self.validate(&state, &request.command_id)?;
+            self.validate_state(&state, &request.command_id)?;
             // 同一输入可能已预留但尚未进入 MQ 的在途计数，此时还不能删除。
             if state.admissions_in_flight.contains(&uuid) {
                 return Err(UserInputQueueError::Unconfirmed(
@@ -815,7 +801,11 @@ impl UserInputMailbox {
         Ok(())
     }
 
-    fn validate(&self, state: &MailboxState, command: &str) -> Result<(), UserInputQueueError> {
+    fn validate_state(
+        &self,
+        state: &MailboxState,
+        command: &str,
+    ) -> Result<(), UserInputQueueError> {
         if !state.valid {
             return Err(UserInputQueueError::Closed);
         }
@@ -823,6 +813,11 @@ impl UserInputMailbox {
             return Err(UserInputQueueError::InvalidIdentity);
         }
         Ok(())
+    }
+
+    fn validate_current(&self, command: &str) -> Result<(), UserInputQueueError> {
+        let state = self.state.lock();
+        self.validate_state(&state, command)
     }
 
     async fn replay(

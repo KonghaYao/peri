@@ -15,12 +15,12 @@ use crate::session::user_input_mailbox::UserInputMailbox;
 
 pub(super) const TERMINAL_CAPACITY: usize = 128;
 pub(super) const DELIVERY_JOURNAL_CAPACITY: usize = 128;
-/// Bounded idempotency window for terminal input identities.
-pub(super) const TERMINAL_IDENTITY_CAPACITY: usize = 1024;
-/// Bounded idempotency window for completed command receipts.
-pub(super) const COMMAND_CAPACITY: usize = 256;
-/// Only recent withdrawal receipts keep the full draft body resident.
-pub(super) const TAKEN_BACK_CAPACITY: usize = 16;
+/// 终态身份账本的容量窗口；超出后淘汰最旧且未被记录引用的身份。
+pub(super) const TERMINAL_IDENTITY_CAPACITY: usize = 4096;
+/// 已完成命令回执的容量窗口；进行中的命令永不淘汰。
+pub(super) const COMMAND_RECEIPT_CAPACITY: usize = 256;
+/// 仍保留完整 `taken_back` 原稿的回执数量；更旧回执只保留结果。
+pub(super) const TAKEN_BACK_DRAFT_CAPACITY: usize = 16;
 
 /// 已进入 canonical transcript、等待事件泵按序推送的交付确认。
 #[derive(Clone, Debug)]
@@ -113,22 +113,39 @@ pub(super) fn retain_terminal(
             state: terminal_state,
         },
     );
-    state.terminal_order.push_back(input_uuid);
+    state.terminal_identity_order.push_back(input_uuid);
+    prune_terminal_identities(state);
     state.terminal_display.push(TerminalDisplay {
         input_id: id.to_owned(),
         published: false,
     });
+}
+
+/// 淘汰最旧的终态身份；仍被运行期记录引用的身份保留到记录清理之后。
+fn prune_terminal_identities(state: &mut MailboxState) {
+    let mut rotated = 0usize;
     while state.terminal_identities.len() > TERMINAL_IDENTITY_CAPACITY {
-        let Some(evicted) = state.terminal_order.pop_front() else {
+        let Some(oldest) = state.terminal_identity_order.pop_front() else {
             break;
         };
-        if state.terminal_identities.remove(&evicted).is_some() {
-            let evicted_id = evicted.to_string();
-            state
-                .terminal_display
-                .retain(|item| item.input_id != evicted_id);
-            state.delivered_notifications.remove(&evicted_id);
+        if !state.terminal_identities.contains_key(&oldest) {
+            rotated = 0;
+            continue;
         }
+        let referenced = state
+            .records
+            .iter()
+            .any(|record| record.input_id == oldest.to_string());
+        if referenced {
+            state.terminal_identity_order.push_back(oldest);
+            rotated += 1;
+            if rotated >= state.terminal_identity_order.len() {
+                break;
+            }
+            continue;
+        }
+        state.terminal_identities.remove(&oldest);
+        rotated = 0;
     }
 }
 

@@ -28,6 +28,7 @@ use super::mq::MqReceiveSelection;
 use super::mq::MqReceiveStatus;
 use super::mq::MqWatermark;
 use super::mq::ThreadMqStore;
+use super::MessageKind;
 use super::MessageSource;
 use super::PluginSelection;
 use crate::messages::MessageId;
@@ -110,7 +111,12 @@ impl ThreadMqStore for InMemoryMqStore {
             }
             // 与 Receive 的 `AlreadyPresent`/`Conflict` 同一判定：同 ID 只有正文一致
             // 才是同一次提交的重试。本后端两侧文本都由同一序列化派生，直接比较即可。
-            if history.payload_json != payload_json {
+            // 只有用户 prompt 的稳定身份（ACP v2 幂等键）要求正文一致；其它来源沿用
+            // 「已移交即忽略」的既有语义。
+            if input.kind == MessageKind::Prompt
+                && input.source == MessageSource::UserInput
+                && history.payload_json != payload_json
+            {
                 return Err(conflict(
                     "a different message already uses this id in the thread history",
                 ));
@@ -135,10 +141,12 @@ impl ThreadMqStore for InMemoryMqStore {
             if row.thread_id != *thread_id {
                 return Err(conflict("message id already belongs to another thread"));
             }
+            let strict =
+                input.kind == MessageKind::Prompt && input.source == MessageSource::UserInput;
             let same = row.entry.kind == input.kind
                 && row.entry.source == input.source
                 && row.entry.policy == input.policy
-                && row.payload_json == payload_json
+                && (!strict || row.payload_json == payload_json)
                 && row.entry.original_draft == input.original_draft;
             if !same {
                 return Err(conflict(
@@ -331,7 +339,9 @@ impl ThreadMqStore for InMemoryMqStore {
                 MqReceiveDisposition::Suppress => MqReceiveStatus::Suppressed,
                 MqReceiveDisposition::Commit => match state.history.get(&item.entry.id) {
                     Some(history) if history.thread_id == *thread_id => {
-                        if history.payload_json == payload_json {
+                        let strict = item.entry.kind == MessageKind::Prompt
+                            && item.entry.source == MessageSource::UserInput;
+                        if !strict || history.payload_json == payload_json {
                             MqReceiveStatus::AlreadyPresent
                         } else {
                             MqReceiveStatus::Conflict
