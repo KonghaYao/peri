@@ -87,7 +87,11 @@ impl UnifiedLangfuseEvent {
             }),
             ExecutorEvent::CompactStarted {
                 strategy, trigger, ..
-            } => Some(UnifiedLangfuseEvent::CompactStarted { strategy, trigger }),
+            } => Some(UnifiedLangfuseEvent::CompactStarted {
+                agent_id: MAIN_AGENT_KEY.to_string(),
+                strategy,
+                trigger,
+            }),
             ExecutorEvent::CompactCompleted {
                 summary,
                 files,
@@ -96,6 +100,7 @@ impl UnifiedLangfuseEvent {
                 estimated_tokens_saved,
                 ..
             } => Some(UnifiedLangfuseEvent::CompactEnded {
+                agent_id: MAIN_AGENT_KEY.to_string(),
                 summary,
                 files_count: files.len(),
                 skills_count: skills.len(),

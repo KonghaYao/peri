@@ -97,32 +97,35 @@ impl UnifiedLangfuseEvent {
                 step,
                 body,
             }),
-            ObserveEvent::CompactStarted { strategy, .. } => {
+            ObserveEvent::CompactStarted {
+                agent_id, strategy, ..
+            } => {
                 Some(UnifiedLangfuseEvent::CompactStarted {
+                    agent_id: agent_id.to_string(),
                     strategy,
                     trigger: CompactTrigger::Auto, // v2 自动触发
                 })
             }
-            // S1.4：cancel 且未提交变更的 CompactEnded → 闭合 compact span。
-            // 不携带 token 估算（无变更发生）；outcome 字段区分
-            // Interrupted（取消未提交）与 MessagesCompacted 路径。
-            ObserveEvent::CompactEnded { outcome, .. } => {
-                Some(UnifiedLangfuseEvent::CompactEnded {
-                    summary: String::new(),
-                    files_count: 0,
-                    skills_count: 0,
-                    micro_cleared: 0,
-                    is_error: false,
-                    error_message: String::new(),
-                    estimated_tokens_saved: 0,
-                    estimated_tokens_before: 0,
-                    estimated_tokens_after: 0,
-                    cache_hit_rate_before: 0.0,
-                    full_escalation_reason: None,
-                    outcome: Some(format!("{:?}", outcome)),
-                })
-            }
+            // 无变更终态也要区分压缩失败、主动延后和取消。
+            ObserveEvent::CompactEnded {
+                agent_id, outcome, ..
+            } => Some(UnifiedLangfuseEvent::CompactEnded {
+                agent_id: agent_id.to_string(),
+                summary: String::new(),
+                files_count: 0,
+                skills_count: 0,
+                micro_cleared: 0,
+                is_error: compact_failed(outcome),
+                error_message: String::new(),
+                estimated_tokens_saved: 0,
+                estimated_tokens_before: 0,
+                estimated_tokens_after: 0,
+                cache_hit_rate_before: 0.0,
+                full_escalation_reason: None,
+                outcome: Some(format!("{:?}", outcome)),
+            }),
             ObserveEvent::MessagesCompacted {
+                agent_id,
                 summary,
                 files,
                 skills,
@@ -134,11 +137,12 @@ impl UnifiedLangfuseEvent {
                 outcome,
                 ..
             } => Some(UnifiedLangfuseEvent::CompactEnded {
+                agent_id: agent_id.to_string(),
                 summary,
                 files_count: files.len(),
                 skills_count: skills.len(),
                 micro_cleared: 0, // v2 无此字段
-                is_error: false,
+                is_error: compact_failed(outcome),
                 error_message: String::new(),
                 estimated_tokens_saved,
                 estimated_tokens_before,
@@ -192,9 +196,11 @@ impl UnifiedLangfuseEvent {
                 child_agent_id,
                 agent_name,
                 is_background,
+                parent_tool_call_id,
                 ..
             } => Some(UnifiedLangfuseEvent::SubagentStart {
                 parent_agent_id: agent_id.to_string(),
+                parent_tool_call_id,
                 child_agent_id: child_agent_id.to_string(),
                 agent_name,
                 is_background,
@@ -215,4 +221,12 @@ impl UnifiedLangfuseEvent {
             }),
         }
     }
+}
+
+fn compact_failed(outcome: peri_acp_types::compact::CompactOutcome) -> bool {
+    use peri_acp_types::compact::CompactOutcome;
+    matches!(
+        outcome,
+        CompactOutcome::Failed | CompactOutcome::FullFailed | CompactOutcome::MicroFailed
+    )
 }

@@ -201,11 +201,22 @@ impl GenerationTracker {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn take_all_active(&mut self) -> Vec<AbandonedGeneration> {
-        self.active_step = None;
-        self.active_step_by_agent.clear();
+        self.take_matching(|_| true)
+    }
+
+    /// 只释放本次收尾的 agent；仍在运行的同 step 子任务继续使用原快照及重试记录。
+    pub(crate) fn take_matching(
+        &mut self,
+        close: impl Fn(&str) -> bool,
+    ) -> Vec<AbandonedGeneration> {
+        self.active_step_by_agent.retain(|agent, _| !close(agent));
+        if self.active_step_by_agent.is_empty() {
+            self.active_step = None;
+        }
         self.generation_data
-            .drain()
+            .extract_if(|(agent, _), _| close(agent))
             .map(|((agent_id, step), cached)| {
                 let retry_metadata = self
                     .retry_attempts

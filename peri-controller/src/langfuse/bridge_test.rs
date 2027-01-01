@@ -983,3 +983,6 @@ fn an_llm_call_without_provider_usage_does_not_bill_zero_tokens() {
         "request_id 与 usage 独立，必须写入 metadata"
     );
 }
+
+#[path = "bridge/compact_interleaving_test.rs"]
+mod compact_interleaving;

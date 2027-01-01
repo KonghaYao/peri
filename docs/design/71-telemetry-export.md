@@ -16,6 +16,14 @@
 
 `langfuse.trace.tags` 以 OTLP 字符串数组编码。逐项保留观测等级、状态消息和 Generation 的提示词版本，只有错误映射到 OTLP ERROR。参见 [Langfuse 属性约定](https://langfuse.com/integrations/native/opentelemetry) 和 [用量分项约定](https://langfuse.com/docs/observability/features/token-and-cost-tracking#usage-details-contract)。
 
+## 并行与跨轮观测
+
+同一批 Act 可以并发启动多个子任务。子任务用父 agent 和 `parent_tool_call_id` 匹配工具调用，启动顺序不决定归属。只有旧事件缺少调用 ID 时才按同一父 agent 的调用顺序匹配。流式预告的空参数不能代替正式派发的输入。已结束的子任务用新的调用 ID 恢复时生成新的观测，重复的启动事件不会复用旧调用。
+
+父轮结束时，仍在运行的后台任务保留自己的阶段、模型请求快照、工具批次和调用关系。子任务停止后按原 trace 导出，最后一个追踪器释放时才兜底关闭仍缺终态的后台观测。收尾只尝试同步入队，部署仍持有排空和关闭权限。
+
+阶段即使不足一毫秒也能成为有效父节点。没有实际压缩工作且未报错的 Compact 阶段仍省略。压缩起止按 agent 匹配并沿用开始时的父节点。`Failed` 为错误，主动延后或取消不计作失败。Micro 或 Smart 已提交而后续 Full 失败时，保留收益并标记为 WARNING。
+
 ## 如何判定交付
 
 | 观察点 | 可得结论与处理 |

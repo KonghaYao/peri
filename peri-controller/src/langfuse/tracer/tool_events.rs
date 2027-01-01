@@ -60,7 +60,9 @@ impl LangfuseTracer {
             }
             Ownership::Unknown => return false,
         }
-        if is_agent_tool {
+        // 流式 ToolStarted(null) 可能在 Reason 到达。先保留可失败的工具记录，
+        // 只用派发时的实际参数与父级建立子任务关联。
+        if is_agent_tool && !input.is_null() {
             if let Some(outcome) =
                 self.subagent
                     .register_invocation(agent_id, tool_call_id, input, &parent_id)

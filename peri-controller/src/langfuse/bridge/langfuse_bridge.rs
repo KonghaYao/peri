@@ -153,10 +153,15 @@ impl LangfuseBridge {
             } => {
                 t.on_tool_end(agent_id, tool_call_id, output, *is_error);
             }
-            UnifiedLangfuseEvent::CompactStarted { strategy, trigger } => {
-                t.on_compact_start(*strategy, *trigger);
+            UnifiedLangfuseEvent::CompactStarted {
+                agent_id,
+                strategy,
+                trigger,
+            } => {
+                t.on_agent_compact_start(agent_id, *strategy, *trigger);
             }
             UnifiedLangfuseEvent::CompactEnded {
+                agent_id,
                 summary,
                 files_count,
                 skills_count,
@@ -183,20 +188,23 @@ impl LangfuseBridge {
                     skills_count,
                     "CompactCompleted"
                 );
-                t.on_compact_end(crate::langfuse::tracer::compact::CompactEndInfo {
-                    summary: summary.clone(),
-                    files_count: *files_count,
-                    skills_count: *skills_count,
-                    micro_cleared: *micro_cleared,
-                    is_error: *is_error,
-                    error_message: error_message.clone(),
-                    estimated_tokens_saved: *estimated_tokens_saved,
-                    estimated_tokens_before: *estimated_tokens_before,
-                    estimated_tokens_after: *estimated_tokens_after,
-                    cache_hit_rate_before: *cache_hit_rate_before,
-                    full_escalation_reason: full_escalation_reason.clone(),
-                    outcome: outcome.clone(),
-                });
+                t.on_agent_compact_end(
+                    agent_id,
+                    crate::langfuse::tracer::compact::CompactEndInfo {
+                        summary: summary.clone(),
+                        files_count: *files_count,
+                        skills_count: *skills_count,
+                        micro_cleared: *micro_cleared,
+                        is_error: *is_error,
+                        error_message: error_message.clone(),
+                        estimated_tokens_saved: *estimated_tokens_saved,
+                        estimated_tokens_before: *estimated_tokens_before,
+                        estimated_tokens_after: *estimated_tokens_after,
+                        cache_hit_rate_before: *cache_hit_rate_before,
+                        full_escalation_reason: full_escalation_reason.clone(),
+                        outcome: outcome.clone(),
+                    },
+                );
             }
             UnifiedLangfuseEvent::BudgetWarning {
                 percentage,
@@ -268,6 +276,7 @@ impl LangfuseBridge {
             // bridge 只统计事件；观测归属与生命周期由 tracer registry 裁决。
             UnifiedLangfuseEvent::SubagentStart {
                 parent_agent_id,
+                parent_tool_call_id,
                 child_agent_id,
                 agent_name,
                 is_background,
@@ -279,7 +288,13 @@ impl LangfuseBridge {
                     *is_background,
                 );
                 // tracer registry:AGENT obs 创建(join 成功后) + gate 重放
-                t.on_subagent_start(parent_agent_id, child_agent_id, agent_name, *is_background);
+                t.on_subagent_start_with_call_id(
+                    parent_agent_id,
+                    child_agent_id,
+                    agent_name,
+                    *is_background,
+                    parent_tool_call_id.as_deref(),
+                );
             }
             UnifiedLangfuseEvent::SubagentStop {
                 parent_agent_id,

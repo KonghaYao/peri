@@ -25,6 +25,11 @@ impl LangfuseTracer {
             };
             return Some((owner, h.span_id.clone()));
         }
+        self.agent_owner(agent_id)
+    }
+
+    // 各阶段互为兄弟节点。即使先前阶段漏发结束事件，也不能将其当成父节点。
+    fn agent_owner(&self, agent_id: &str) -> Option<(Ownership, String)> {
         if let Some(obs) = self.subagent.observation_id_of(agent_id) {
             return Some((Ownership::Subagent, obs));
         }
@@ -62,7 +67,7 @@ impl LangfuseTracer {
         if !self.sampling.should_emit(&self.trace_id, &self.session_id) {
             return None;
         }
-        let parent = match self.content_owner(agent_id) {
+        let parent = match self.agent_owner(agent_id) {
             Some((_, p)) => p,
             None => {
                 self.subagent.try_gate(GateEvent::StageStarted {
@@ -103,14 +108,21 @@ impl LangfuseTracer {
         Some(handle)
     }
 
+    pub(crate) fn gate_stage_end(&mut self, agent_id: &str, status: StageStatus) -> bool {
+        self.sampling.should_emit(&self.trace_id, &self.session_id)
+            && self.agent_owner(agent_id).is_none()
+            && self.subagent.try_gate(GateEvent::StageEnded {
+                agent_id: agent_id.to_owned(),
+                status,
+            })
+    }
+
     /// StageEnded 分支领取乱序重放的 stage handle(active_stage 未命中时)
     pub(crate) fn take_replayed_stage_handle(&mut self, agent_id: &str) -> Option<StageHandle> {
         self.replayed_stage_handles.remove(agent_id)
     }
 
-    /// SubagentStart：join 成功后仅缓存身份、开始时间、输入及 parent，
-    /// 并重放该 child 被注册闸门缓存的内容事件。结束双信号齐备或 turn-end 兜底时，
-    /// 一次导出含开始和结束时间的完整 ObservationCreate，不导出 open 观测。
+    #[cfg(test)]
     pub(crate) fn on_subagent_start(
         &mut self,
         parent_agent_id: &str,
@@ -118,11 +130,42 @@ impl LangfuseTracer {
         agent_name: &str,
         is_background: bool,
     ) {
-        // 子 agent 的 thread id 就是 child_agent_id（与子 agent 会话上下文里的
-        // session_id 一致）。先登记、再按采样早退：子 agent 的工具失败等指标经其
-        // thread id 归到本 turn trace，而不是各自开 root trace。后台子 agent 可能
-        // 活过父 turn，登记随其自身 stop 清理，不随 turn 结束清理。
+        self.on_subagent_start_with_call_id(
+            parent_agent_id,
+            child_agent_id,
+            agent_name,
+            is_background,
+            None,
+        );
+    }
+
+    /// SubagentStart：join 成功后仅缓存身份、开始时间、输入及 parent，
+    /// 并重放该 child 被注册闸门缓存的内容事件。结束双信号齐备或 turn-end 兜底时，
+    /// 一次导出含开始和结束时间的完整 ObservationCreate，不导出 open 观测。
+    pub(crate) fn on_subagent_start_with_call_id(
+        &mut self,
+        parent_agent_id: &str,
+        child_agent_id: &str,
+        agent_name: &str,
+        is_background: bool,
+        parent_tool_call_id: Option<&str>,
+    ) {
+        // 子 agent 的 thread id 就是 child_agent_id。采样时先确认这次 Start
+        // 有效，防止旧事件重建已停止的指标归属，或覆盖恢复后新一轮的登记。
         let sampled = self.sampling.should_emit(&self.trace_id, &self.session_id);
+        let outcome = sampled.then(|| {
+            self.subagent.on_subagent_start_with_call_id(
+                parent_agent_id,
+                child_agent_id,
+                agent_name,
+                is_background,
+                parent_tool_call_id,
+            )
+        });
+        if matches!(outcome, Some(registry::SubagentStartOutcome::Duplicate)) {
+            return;
+        }
+        // 未采样时仍需登记指标，后台子 agent 的登记随其自身 stop 清理。
         let parent = sampled.then(|| self.trace_id.clone());
         let registry = self.session.turn_traces();
         if is_background {
@@ -131,16 +174,9 @@ impl LangfuseTracer {
             registry.register(child_agent_id, &self.trace_id, parent.as_deref());
         }
 
-        if !sampled {
-            return;
+        if let Some(outcome) = outcome {
+            self.handle_join_outcome(outcome);
         }
-        let outcome = self.subagent.on_subagent_start(
-            parent_agent_id,
-            child_agent_id,
-            agent_name,
-            is_background,
-        );
-        self.handle_join_outcome(outcome);
     }
 
     /// SubagentStop:两信号齐备时导出完整 AGENT observation 并 flush。
@@ -189,6 +225,21 @@ impl LangfuseTracer {
                         // 乱序重放:bridge 的 active_stage 未参与,handle 由 StageEnded 领取
                         self.replayed_stage_handles.insert(agent_id, h);
                     }
+                }
+                GateEvent::StageEnded { agent_id, status } => {
+                    if let Some(handle) = self.take_replayed_stage_handle(&agent_id) {
+                        self.on_stage_end(&agent_id, &handle, status);
+                    }
+                }
+                GateEvent::CompactStarted {
+                    agent_id,
+                    strategy,
+                    trigger,
+                } => {
+                    self.on_agent_compact_start(&agent_id, strategy, trigger);
+                }
+                GateEvent::CompactEnded { agent_id, info } => {
+                    self.on_agent_compact_end(&agent_id, *info);
                 }
                 GateEvent::LlmCallStart {
                     agent_id,
@@ -241,6 +292,13 @@ impl LangfuseTracer {
         if let Some(handle) = self.replayed_stage_handles.remove(&closed.agent_id) {
             self.emit_stage_span_close(&handle, StageStatus::Done, None);
         }
+        // Stop 在子事件排空后交付，缺失的 LlmCallEnd 只对这个子任务做兜底。
+        let fallback = super::turn_fallback::GenerationFallbackStatus::for_outcome(
+            &peri_acp_types::session::AttemptTelemetryOutcome::Completed,
+        );
+        self.close_abandoned_generations(&fallback, &fallback.error_class, |agent| {
+            agent == closed.agent_id
+        });
         // 先 flush child 的工具批次(工具 span 挂在 child 的 batch/stage 下)
         self.emit_tools_flush(closed.flush);
         let level = if closed.is_error {
@@ -265,6 +323,9 @@ impl LangfuseTracer {
             // 子 Agent 的 thread 身份，用于跨 trace 关联该子会话产生的观测
             "child_thread_id": closed.agent_id,
         });
+        if let Some((_, call_id)) = self.subagent.invocation_key_of(&closed.agent_id) {
+            metadata["parent_tool_call_id"] = serde_json::json!(call_id);
+        }
         if let Some(reason) = &closed.incomplete_reason {
             metadata["incomplete_reason"] = serde_json::json!(format!("{:?}", reason));
         }

@@ -2,6 +2,7 @@ use crate::langfuse::config::LangfuseConfig;
 use crate::langfuse::fake_session::FakeLangfuseSession;
 use crate::langfuse::tracer::registry::types::SubagentStatus;
 use crate::langfuse::tracer::LangfuseTracer;
+use crate::langfuse::LangfuseSessionLike;
 use langfuse_client::types::ObservationType;
 use langfuse_client::IngestionEvent;
 use peri_agent::agent::events::Stage;
@@ -620,4 +621,147 @@ async fn test_nested_parent_no_cross_binding() {
     tokio::task::yield_now().await;
     assert_eq!(t.subagent.incomplete_count(), 0);
     let _ = main_act;
+}
+
+#[test]
+fn explicit_calls_match_within_parent_even_when_both_tools_are_available() {
+    let (mut t, _) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({"task":"A"}));
+    t.on_tool_start("main", "b", "Task", &serde_json::json!({"task":"B"}));
+
+    // 同 ID 但不同父级、同父级但 ID 不存在、已绑定的 ID，均不可退回 FIFO。
+    for (parent, child, call) in [
+        ("other", "other-child", "b"),
+        ("main", "unknown-id", "c"),
+        ("main", "second", "b"),
+        ("main", "duplicate-id", "b"),
+        ("main", "first", "a"),
+    ] {
+        t.on_subagent_start_with_call_id(parent, child, "worker", true, Some(call));
+    }
+    for child in ["other-child", "unknown-id", "duplicate-id"] {
+        assert_eq!(t.subagent.invocation_key_of(child), None, "{child}");
+    }
+    for (child, call) in [("second", "b"), ("first", "a")] {
+        assert_eq!(
+            t.subagent.invocation_key_of(child),
+            Some(("main".to_owned(), call.to_owned()))
+        );
+    }
+}
+
+#[test]
+fn pending_explicit_call_wins_over_older_fifo_start_and_keeps_early_stop() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_subagent_start("main", "legacy", "worker", false);
+    t.on_subagent_start_with_call_id("main", "exact", "worker", false, Some("a"));
+    t.on_subagent_stop("main", "exact", "done", false);
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({"task":"A"}));
+    assert_eq!(t.subagent.invocation_key_of("legacy"), None);
+    assert_eq!(
+        t.subagent.status_of("exact"),
+        Some(&SubagentStatus::StopReceived)
+    );
+    t.on_tool_end("main", "a", "dispatched", false);
+    assert_eq!(t.subagent.status_of("exact"), Some(&SubagentStatus::Closed));
+    assert_eq!(agent_obs_creates(&session.events_snapshot()).len(), 1);
+
+    t.on_tool_start("main", "b", "Agent", &serde_json::json!({"task":"B"}));
+    assert_eq!(
+        t.subagent.invocation_key_of("legacy"),
+        Some(("main".into(), "b".into()))
+    );
+}
+
+#[test]
+fn resumed_child_thread_gets_a_new_observation_for_each_distinct_invocation() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_turn_start("resume");
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({"prompt":"new"}));
+    t.on_subagent_start_with_call_id("main", "child", "worker", false, Some("a"));
+    t.on_tool_end("main", "a", "dispatched", false);
+    t.on_subagent_stop("main", "child", "first", false);
+
+    // 同一线程恢复时，新的 Start 可以先于 ToolStarted 到达。
+    t.on_subagent_start_with_call_id("main", "child", "worker", true, Some("b"));
+    assert_eq!(
+        t.subagent.status_of("child"),
+        Some(&SubagentStatus::PendingInvocation)
+    );
+    let resume = serde_json::json!({"resume_thread_id":"child", "prompt":"more"});
+    t.on_tool_start("main", "b", "Agent", &resume);
+    // 旧 Start 迟到不能替换新执行的指标归属。
+    t.on_subagent_start_with_call_id("main", "child", "worker", false, Some("a"));
+    assert!(
+        session
+            .turn_traces()
+            .resolve("child")
+            .unwrap()
+            .outlives_turn
+    );
+    t.on_subagent_stop("main", "child", "second", false);
+    t.on_tool_end("main", "b", "dispatched", false);
+
+    // 已消费、缺失或空白的调用 ID 都不能重开已关闭的线程。
+    for id in [Some("b"), Some("a"), None, Some(" ")] {
+        t.on_subagent_start_with_call_id("main", "child", "worker", true, id);
+        assert_eq!(t.subagent.status_of("child"), Some(&SubagentStatus::Closed));
+        assert!(session.turn_traces().resolve("child").is_none());
+    }
+
+    let events = session.events_snapshot();
+    let agents: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            IngestionEvent::ObservationCreate { body, .. }
+                if body.name.as_deref() == Some("subagent-worker") =>
+            {
+                Some(body)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(agents.len(), 2);
+    assert_ne!(agents[0].id, agents[1].id);
+    assert_eq!(agents[0].input.as_ref().unwrap()["prompt"], "new");
+    assert_eq!(agents[1].input.as_ref(), Some(&resume));
+    for (agent, call, result) in [(agents[0], "a", "first"), (agents[1], "b", "second")] {
+        let metadata = agent.metadata.as_ref().unwrap();
+        assert_eq!(metadata["child_thread_id"], "child");
+        assert_eq!(metadata["parent_tool_call_id"], call);
+        assert_eq!(agent.output.as_ref().unwrap()["text"], result);
+    }
+}
+
+#[test]
+fn new_call_cannot_take_over_until_both_stop_and_tool_end() {
+    let (mut t, session) = make_tracer(1.0);
+    t.set_main_agent_id("main".into());
+    t.on_tool_start("main", "a", "Agent", &serde_json::json!({}));
+    t.on_subagent_start_with_call_id("main", "child", "worker", false, Some("a"));
+    t.on_subagent_stop("main", "child", "first", false);
+    t.on_tool_start(
+        "main",
+        "b",
+        "Agent",
+        &serde_json::json!({"resume_thread_id":"child"}),
+    );
+    t.on_subagent_start_with_call_id("main", "child", "worker", false, Some("b"));
+    assert_eq!(
+        t.subagent.status_of("child"),
+        Some(&SubagentStatus::StopReceived)
+    );
+    assert!(session.turn_traces().resolve("child").is_none());
+    t.on_tool_end("main", "a", "dispatched", false);
+
+    t.on_subagent_start_with_call_id("main", "child", "worker", false, Some("b"));
+    t.on_tool_end("main", "b", "dispatched", false);
+    t.on_subagent_stop("main", "child", "second", false);
+    let completions = agent_obs_completions(&session.events_snapshot());
+    assert_eq!(completions.len(), 2);
+    assert_eq!(completions[0].2.as_ref().unwrap()["text"], "first");
+    assert_eq!(completions[1].2.as_ref().unwrap()["text"], "second");
 }
