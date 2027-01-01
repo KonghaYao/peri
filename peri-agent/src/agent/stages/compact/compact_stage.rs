@@ -1,5 +1,7 @@
 use super::{context_pressure, pending};
-use crate::agent::compact_v2::{extract_file_info, extract_skill_names, CompactOutcome};
+use crate::agent::compact_v2::{
+    extract_file_info, extract_skill_names, CompactConfig, CompactOutcome,
+};
 use crate::agent::events::CompactStrategy;
 use crate::agent::events_v2::ObserveEvent;
 use crate::agent::stages::{CompactInput, CompactOutput, StageContext};
@@ -7,9 +9,15 @@ use crate::error::{AgentError, AgentResult};
 use crate::session::MessageTranscript;
 
 /// A proactive summary triggered by the token threshold must reclaim at least
-/// a tenth of the window. Smaller rewrites would break the provider prompt
-/// cache without buying real headroom.
+/// a tenth of the window across its selectable history. Smaller rewrites would
+/// break the provider prompt cache without buying real headroom.
 const MIN_TOKEN_THRESHOLD_GAIN_DIVISOR: u64 = 10;
+
+/// Each continuation segment of a triggered compaction work must reclaim at
+/// least a twentieth of the window, or close the remaining gap to target.
+/// This bounds chaining on heavily fragmented history while still letting a
+/// few segments reach the target watermark.
+const CONTINUATION_GAIN_DIVISOR: u64 = 20;
 
 pub async fn run_compact(input: CompactInput) -> AgentResult<CompactOutput> {
     run_compact_core(input).await
@@ -30,6 +38,32 @@ fn pressure(ctx: &StageContext) -> (u64, u64) {
         .map(|budget| u64::from(budget.context_window.saturating_sub(budget.output_reserve)))
         .unwrap_or(u64::MAX);
     (tokens, available)
+}
+
+fn window_tokens(ctx: &StageContext) -> Option<u64> {
+    ctx.compact
+        .context_budget
+        .as_ref()
+        .filter(|budget| budget.context_window > 0)
+        .map(|budget| u64::from(budget.context_window))
+}
+
+fn target_tokens(ctx: &StageContext, config: &CompactConfig) -> Option<u64> {
+    let window = window_tokens(ctx)?;
+    let target = if config.auto_compact_target.is_finite() {
+        config.auto_compact_target
+    } else {
+        1.0
+    };
+    let threshold = if config.auto_compact_threshold.is_finite() {
+        config.auto_compact_threshold
+    } else {
+        1.0
+    };
+    // Never leave a compacted view above its trigger threshold, even when a
+    // caller configures a target looser than the threshold.
+    let ratio = target.min(threshold).clamp(0.0, 1.0);
+    Some((window as f64 * ratio).floor() as u64)
 }
 
 fn blocked(ctx: &StageContext, reason: &'static str) -> AgentError {
@@ -154,24 +188,21 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
                 .unwrap_or(0)
                 .saturating_sub(available)
         };
-        // Resident history pressure is an independent trigger. It must compact
-        // even when the reclaimed bytes are a small fraction of the token window.
-        let min_window_gain = if due && !over {
-            ctx.compact
-                .context_budget
-                .as_ref()
-                .filter(|budget| budget.context_window > 0)
-                .map(|budget| {
-                    u64::from(budget.context_window).div_ceil(MIN_TOKEN_THRESHOLD_GAIN_DIVISOR)
-                })
+        // The proactive threshold gate applies to the whole reclaimable
+        // history, not one segment: a target-reaching work may chain several
+        // smaller safe runs separated by protected boundaries.
+        let min_work_gain = if due && !over {
+            window_tokens(ctx)
+                .map(|window| window.div_ceil(MIN_TOKEN_THRESHOLD_GAIN_DIVISOR))
                 .unwrap_or(0)
         } else {
             0
         };
-        let scheduled =
-            ctx.compact
-                .pending_compact
-                .start(ctx, config, required_saving, min_window_gain)?;
+        let required_saving = required_saving.max(min_work_gain);
+        let scheduled = ctx
+            .compact
+            .pending_compact
+            .start(ctx, config, required_saving, 0)?;
         if over {
             if ctx.session.turn.is_cancelled() {
                 return Err(AgentError::Interrupted);
@@ -196,20 +227,51 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
         context_pressure::refresh(ctx)?;
     }
     let (tokens, available) = pressure(ctx);
-    if tokens > available {
-        // Compare the two actual request projections using the same estimator.
-        // A new summary is protected, so this can only select a distinct range.
-        if tokens < previous {
-            if let Some(config) = &ctx.compact.compact_config {
-                if ctx
-                    .compact
-                    .pending_compact
-                    .start(ctx, config, tokens - available, 0)?
-                {
-                    return Err(AgentError::CompactPending);
-                }
-            }
+    let over = tokens > available;
+    let Some(config) = ctx
+        .compact
+        .compact_config
+        .as_ref()
+        .filter(|c| c.auto_compact_enabled)
+    else {
+        if over {
+            return Err(blocked(
+                ctx,
+                "The request still exceeds the budget and no further safe reduction is available.",
+            ));
         }
+        return Ok(());
+    };
+    let target = target_tokens(ctx, config);
+    // A triggered compaction work iterates distinct safe segments until the
+    // request fits and estimated usage reaches the target watermark. Once the
+    // request already fits, stopping short of target is allowed when no safe
+    // segment can make the required progress.
+    let above_target = target.is_some_and(|target| tokens > target);
+    if !over && !above_target {
+        return Ok(());
+    }
+    // Compare the two actual request projections using the same estimator.
+    // A new summary is protected, so this can only select a distinct range.
+    if tokens < previous {
+        let (required_saving, min_window_gain) = if over {
+            (tokens.saturating_sub(available), 0)
+        } else {
+            let gap = tokens.saturating_sub(target.unwrap_or(tokens));
+            let floor = window_tokens(ctx)
+                .map(|window| window.div_ceil(CONTINUATION_GAIN_DIVISOR))
+                .unwrap_or(0);
+            (gap, gap.min(floor))
+        };
+        if ctx
+            .compact
+            .pending_compact
+            .start(ctx, config, required_saving, min_window_gain)?
+        {
+            return Err(AgentError::CompactPending);
+        }
+    }
+    if over {
         return Err(blocked(
             ctx,
             "The request still exceeds the budget and no further safe reduction is available.",

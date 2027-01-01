@@ -10,6 +10,7 @@ fn test_default_values() {
     let config = CompactConfig::default();
     assert!(config.auto_compact_enabled);
     assert!((config.auto_compact_threshold - 0.95).abs() < 0.001);
+    assert!((config.auto_compact_target - 0.60).abs() < 0.001);
     assert!(
         config.excluded_tools.is_empty(),
         "工具目录提供语义保护，不按名字永久豁免"
@@ -160,4 +161,32 @@ fn test_auto_compact_threshold_default_is_valid() {
     let config = CompactConfig::default();
     assert!((config.auto_compact_threshold - 0.95).abs() < 0.001);
     assert!(config.auto_compact_threshold >= 0.0 && config.auto_compact_threshold <= 1.0);
+}
+
+#[test]
+fn test_auto_compact_target_default_deserialize_and_clamp() {
+    let config: CompactConfig = serde_json::from_str(r#"{"auto_compact_threshold":0.9}"#)
+        .expect("from_str must accept this test fixture representation");
+    assert!((config.auto_compact_target - 0.60).abs() < 0.001);
+
+    let config: CompactConfig = serde_json::from_str(r#"{"auto_compact_target":0.5}"#)
+        .expect("from_str must accept this test fixture representation");
+    assert!((config.auto_compact_target - 0.5).abs() < 0.001);
+
+    let config: CompactConfig = serde_json::from_str(r#"{"auto_compact_target":1.5}"#)
+        .expect("from_str must accept this test fixture representation");
+    assert!((config.auto_compact_target - 1.0).abs() < 0.001);
+
+    let config: CompactConfig = serde_json::from_str(r#"{"auto_compact_target":-0.2}"#)
+        .expect("from_str must accept this test fixture representation");
+    assert!((config.auto_compact_target - 0.0).abs() < 0.001);
+
+    let serialized = serde_json::to_string(&CompactConfig {
+        auto_compact_target: 0.45,
+        ..Default::default()
+    })
+    .expect("to_string must accept this test fixture representation");
+    let back: CompactConfig = serde_json::from_str(&serialized)
+        .expect("from_str must accept this test fixture representation");
+    assert!((back.auto_compact_target - 0.45).abs() < 0.001);
 }

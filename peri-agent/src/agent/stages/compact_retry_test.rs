@@ -1017,3 +1017,211 @@ fn failed_ranges_are_versioned_and_never_count_toward_required_savings() {
     let (_, messages) = select(&history, &rejected, 1_500).unwrap();
     assert_eq!(messages[0].id(), first);
 }
+
+#[test]
+fn proactive_gain_gate_counts_total_reclaimable_across_safe_runs() {
+    use crate::agent::compact_v2::selection::{Retention, Segment};
+    let config = CompactConfig::default();
+    let tools = Retention::new();
+    let mut history = crate::session::transcript::MessageTranscript::new();
+    history.append(BaseMessage::ai("a".repeat(6_000)));
+    history.append(BaseMessage::human("barrier"));
+    let later = history.append(BaseMessage::ai("b".repeat(6_000)));
+    let (_, messages) = Segment::capture(&history, &config, &tools, u64::MAX, 2_000, 0)
+        .unwrap()
+        .expect("separate safe runs collectively meet the work gain floor");
+    assert_eq!(messages[0].id(), later);
+    assert!(
+        Segment::capture(&history, &config, &tools, u64::MAX, 4_000, 0)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn compaction_work_reaches_target_watermark_and_widens_trigger_interval() {
+    const WINDOW: u32 = 20_000;
+    const THRESHOLD: u64 = 19_000;
+    const TARGET: u64 = 12_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    {
+        let mut history = ctx.session.transcript.write();
+        for i in 0..4 {
+            if i > 0 {
+                history.append(BaseMessage::human(format!("barrier {i}")));
+            }
+            history.append(BaseMessage::ai(format!("{i}").repeat(19_100)));
+        }
+    }
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    let initial = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!((THRESHOLD..=19_200).contains(&initial), "initial={initial}");
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+
+    // Publishing the first segment meets the target gap only partially, so
+    // the same compaction work chains another distinct safe segment.
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after_target = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after_target <= TARGET,
+        "after_target={after_target} target={TARGET}"
+    );
+
+    // No immediate re-trigger without new pressure.
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+
+    // Ordinary per-turn growth below the threshold does not start another work.
+    for _ in 0..3 {
+        let before = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap();
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai("g".repeat(2_400)));
+        assert!(!step(&ctx).await.unwrap());
+        let after_growth = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap();
+        assert!(after_growth > before);
+        assert!(after_growth < THRESHOLD);
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    }
+
+    // Crossing the threshold again starts a new work only after that growth.
+    let current = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    let need = THRESHOLD.saturating_sub(current) + 50;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("h".repeat(need as usize * 4)));
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    complete(&ctx, &worker).await;
+}
+
+#[tokio::test]
+async fn configured_target_watermark_controls_chained_segment_count() {
+    const WINDOW: u32 = 20_000;
+    const TARGET: u64 = 8_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .auto_compact_target = 0.40;
+    {
+        let mut history = ctx.session.transcript.write();
+        for i in 0..4 {
+            if i > 0 {
+                history.append(BaseMessage::human(format!("barrier {i}")));
+            }
+            history.append(BaseMessage::ai(format!("{i}").repeat(19_100)));
+        }
+    }
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    for expected in 2..=3 {
+        assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+        tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(worker.calls.load(Ordering::SeqCst), expected);
+        complete(&ctx, &worker).await;
+    }
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(after <= TARGET, "after={after} target={TARGET}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn threshold_trigger_accepts_fragmented_history_below_single_run_floor() {
+    const WINDOW: u32 = 20_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    {
+        let config = ctx.compact.compact_config.as_mut().unwrap();
+        config.auto_compact_threshold = 0.5;
+        config.auto_compact_target = 0.4;
+    }
+    {
+        let mut history = ctx.session.transcript.write();
+        for i in 0..7 {
+            if i > 0 {
+                history.append(BaseMessage::human(format!("barrier {i}")));
+            }
+            history.append(BaseMessage::ai("x".repeat(6_000)));
+        }
+    }
+    worker.paused.store(true, Ordering::SeqCst);
+    // Each run saves ~1,500 tokens (< 10% of the window), but their total
+    // reclaimable history exceeds the 2,000-token proactive floor.
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .expect("fragmented reclaimable history must still start a work");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(after <= 8_000, "after={after}");
+}

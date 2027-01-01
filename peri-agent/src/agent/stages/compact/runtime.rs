@@ -30,17 +30,40 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
             // publish a still-running job against its restored active history.
             if matches!(outcome, LoopResult::Completed) {
                 if let Some(job) = context.compact.pending_compact.take_ready() {
-                    if let Err(error) = publish(&context, job).await {
-                        if context
-                            .session
-                            .transcript
-                            .read()
-                            .compaction_commit_state()
-                            .is_uncertain()
-                        {
-                            return LoopResult::Error(error);
+                    match publish(&context, job).await {
+                        Ok(previous) => {
+                            if let Err(error) = check_after_publish(&context, previous) {
+                                if context
+                                    .session
+                                    .transcript
+                                    .read()
+                                    .compaction_commit_state()
+                                    .is_uncertain()
+                                {
+                                    return LoopResult::Error(error);
+                                }
+                                // A started continuation remains session-scoped
+                                // background work for the next entry.
+                                if !matches!(error, AgentError::CompactPending) {
+                                    tracing::warn!(
+                                        %error,
+                                        "chained compaction could not continue after settlement"
+                                    );
+                                }
+                            }
                         }
-                        tracing::warn!(%error, "discarded completed summary during settlement");
+                        Err(error) => {
+                            if context
+                                .session
+                                .transcript
+                                .read()
+                                .compaction_commit_state()
+                                .is_uncertain()
+                            {
+                                return LoopResult::Error(error);
+                            }
+                            tracing::warn!(%error, "discarded completed summary during settlement");
+                        }
                     }
                 }
             }

@@ -463,6 +463,9 @@ fn default_true() -> bool {
 fn default_threshold_095() -> f64 {
     0.95
 }
+fn default_auto_compact_target() -> f64 {
+    0.60
+}
 /// 显式配置只可增加保护；语义策略来自工具目录，不再按名字永久豁免。
 fn default_excluded_tools() -> Vec<String> {
     Vec::new()
@@ -478,27 +481,37 @@ fn default_summary_max_requests() -> u32 {
 fn default_max_resident_history_bytes() -> u64 {
     128 * 1024 * 1024
 }
-/// serde 反序列化时校验 compact 阈值在 [0.0, 1.0] 范围内，
-/// 超出则 clamp 并发出警告，防止配置错误导致自动压缩阈值
+/// serde 反序列化时校验 compact 比例在 [0.0, 1.0] 范围内，
+/// 超出则 clamp 并发出警告，防止配置错误导致触发或目标水位
 /// 被静默绕过（如 auto_compact_threshold 误设为 1.2 时 budget_pct 永不满足条件）。
-fn deserialize_threshold_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
+fn deserialize_compact_ratio<'de, D>(deserializer: D, field: &'static str) -> Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let val = f64::deserialize(deserializer)?;
     if !val.is_finite() || val < 0.0 {
-        tracing::warn!(
-            "compact_v2 配置: auto_compact_threshold={val} 无效（非正数或非有限），已 clamp 到 0.0"
-        );
+        tracing::warn!("compact_v2 配置: {field}={val} 无效（非正数或非有限），已 clamp 到 0.0");
         return Ok(0.0);
     }
     if val > 1.0 {
-        tracing::warn!(
-            "compact_v2 配置: auto_compact_threshold={val} 超出合法范围 (0.0..=1.0)，已 clamp 到 1.0"
-        );
+        tracing::warn!("compact_v2 配置: {field}={val} 超出合法范围 (0.0..=1.0)，已 clamp 到 1.0");
         return Ok(1.0);
     }
     Ok(val)
+}
+
+fn deserialize_threshold_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_compact_ratio(deserializer, "auto_compact_threshold")
+}
+
+fn deserialize_target_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_compact_ratio(deserializer, "auto_compact_target")
 }
 
 /// Compact 系统配置（纯数据契约；配置来源为外部配置文件）。
@@ -515,6 +528,15 @@ pub struct CompactConfig {
         deserialize_with = "deserialize_threshold_range"
     )]
     pub auto_compact_threshold: f64,
+    /// Async Compact 目标水位（窗口比例，0.0–1.0）。
+    ///
+    /// 一次由自动阈值、超窗或驻留预算触发的压缩工作会迭代多个安全选段，
+    /// 直到估测上下文利用率不高于该水位，或没有满足最小进展的安全选段。
+    #[serde(
+        default = "default_auto_compact_target",
+        deserialize_with = "deserialize_target_range"
+    )]
+    pub auto_compact_target: f64,
     /// 显式附加保护工具名；默认空，工具目录中的语义保护仍优先。
     #[serde(default = "default_excluded_tools", alias = "micro_excluded_tools")]
     pub excluded_tools: Vec<String>,
@@ -552,6 +574,7 @@ impl Default for CompactConfig {
         Self {
             auto_compact_enabled: default_true(),
             auto_compact_threshold: default_threshold_095(),
+            auto_compact_target: default_auto_compact_target(),
             excluded_tools: default_excluded_tools(),
             summary_max_tokens: default_summary_max_tokens(),
             summary_max_requests: default_summary_max_requests(),
