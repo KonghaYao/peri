@@ -710,6 +710,7 @@ async fn test_ordered_flow_graph() {
 #[tokio::test]
 async fn test_main_structure_unchanged() {
     let h = harness();
+    h.tracer.lock().on_turn_start("hello");
     h.main_stage_start(Stage::Reason);
     h.main_llm_start(0);
     h.main_llm_end(0, "hello");
@@ -983,3 +984,6 @@ fn an_llm_call_without_provider_usage_does_not_bill_zero_tokens() {
         "request_id 与 usage 独立，必须写入 metadata"
     );
 }
+
+#[path = "bridge/compact_interleaving_test.rs"]
+mod compact_interleaving;

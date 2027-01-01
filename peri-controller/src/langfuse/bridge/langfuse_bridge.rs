@@ -1,5 +1,7 @@
 //! Langfuse bridge.
 
+use peri_acp_types::identity::AgentId;
+
 use super::{
     fmt, lifecycle, tracing, Arc, Debug, Formatter, HashMap, LangfuseTracer, Mutex, ObserveEvent,
     RenderEvent, StageHandle, UnifiedLangfuseEvent, MAIN_AGENT_KEY,
@@ -16,6 +18,8 @@ use super::{
 pub struct LangfuseBridge {
     pub(super) tracer: Arc<Mutex<LangfuseTracer>>,
     pub(super) provider_display_name: String,
+    /// 只有主事件桥可以写入轮次正文，子任务桥共享 tracer 但没有此身份。
+    turn_agent: Option<AgentId>,
     /// 各 agent 活跃的 Stage Span 句柄（StageStarted→StageEnded 间持有）。
     /// 按 agent_id 隔离：并行 subagent 的 stage 事件交错到达时互不覆盖，
     /// StageEnded 精确配对到发起 agent 的 handle。
@@ -50,6 +54,7 @@ impl LangfuseBridge {
         Self {
             tracer,
             provider_display_name,
+            turn_agent: main_agent_id.and_then(|id| AgentId::try_from(id).ok()),
             active_stage: Arc::new(Mutex::new(HashMap::new())),
             llm_start_steps: Arc::new(Mutex::new(HashMap::new())),
             subagent_telemetry: Arc::new(Mutex::new(lifecycle::SubagentTelemetry::default())),
@@ -153,10 +158,15 @@ impl LangfuseBridge {
             } => {
                 t.on_tool_end(agent_id, tool_call_id, output, *is_error);
             }
-            UnifiedLangfuseEvent::CompactStarted { strategy, trigger } => {
-                t.on_compact_start(*strategy, *trigger);
+            UnifiedLangfuseEvent::CompactStarted {
+                agent_id,
+                strategy,
+                trigger,
+            } => {
+                t.on_agent_compact_start(agent_id, *strategy, *trigger);
             }
             UnifiedLangfuseEvent::CompactEnded {
+                agent_id,
                 summary,
                 files_count,
                 skills_count,
@@ -183,20 +193,23 @@ impl LangfuseBridge {
                     skills_count,
                     "CompactCompleted"
                 );
-                t.on_compact_end(crate::langfuse::tracer::compact::CompactEndInfo {
-                    summary: summary.clone(),
-                    files_count: *files_count,
-                    skills_count: *skills_count,
-                    micro_cleared: *micro_cleared,
-                    is_error: *is_error,
-                    error_message: error_message.clone(),
-                    estimated_tokens_saved: *estimated_tokens_saved,
-                    estimated_tokens_before: *estimated_tokens_before,
-                    estimated_tokens_after: *estimated_tokens_after,
-                    cache_hit_rate_before: *cache_hit_rate_before,
-                    full_escalation_reason: full_escalation_reason.clone(),
-                    outcome: outcome.clone(),
-                });
+                t.on_agent_compact_end(
+                    agent_id,
+                    crate::langfuse::tracer::compact::CompactEndInfo {
+                        summary: summary.clone(),
+                        files_count: *files_count,
+                        skills_count: *skills_count,
+                        micro_cleared: *micro_cleared,
+                        is_error: *is_error,
+                        error_message: error_message.clone(),
+                        estimated_tokens_saved: *estimated_tokens_saved,
+                        estimated_tokens_before: *estimated_tokens_before,
+                        estimated_tokens_after: *estimated_tokens_after,
+                        cache_hit_rate_before: *cache_hit_rate_before,
+                        full_escalation_reason: full_escalation_reason.clone(),
+                        outcome: outcome.clone(),
+                    },
+                );
             }
             UnifiedLangfuseEvent::BudgetWarning {
                 percentage,
@@ -268,6 +281,7 @@ impl LangfuseBridge {
             // bridge 只统计事件；观测归属与生命周期由 tracer registry 裁决。
             UnifiedLangfuseEvent::SubagentStart {
                 parent_agent_id,
+                parent_tool_call_id,
                 child_agent_id,
                 agent_name,
                 is_background,
@@ -279,7 +293,13 @@ impl LangfuseBridge {
                     *is_background,
                 );
                 // tracer registry:AGENT obs 创建(join 成功后) + gate 重放
-                t.on_subagent_start(parent_agent_id, child_agent_id, agent_name, *is_background);
+                t.on_subagent_start_with_call_id(
+                    parent_agent_id,
+                    child_agent_id,
+                    agent_name,
+                    *is_background,
+                    parent_tool_call_id.as_deref(),
+                );
             }
             UnifiedLangfuseEvent::SubagentStop {
                 parent_agent_id,
@@ -306,6 +326,22 @@ impl LangfuseBridge {
 
 impl peri_agent::agent::LangfuseBridgeLike for LangfuseBridge {
     fn process_render_event(&self, ev: &RenderEvent) {
+        if self.turn_agent == Some(ev.agent_id()) {
+            let mut tracer = self.tracer.lock();
+            if &tracer.attempt_id == ev.attempt_id() {
+                tracer.turn_content.observe(ev);
+            }
+        }
+        // 交付内容与流式片段可能很大；只借用它们，不经通用转换复制正文。
+        if matches!(
+            ev,
+            RenderEvent::UserInputDelivered { .. }
+                | RenderEvent::StepCommitted { .. }
+                | RenderEvent::TextChunk { .. }
+                | RenderEvent::ThinkingChunk { .. }
+        ) {
+            return;
+        }
         if let Some(u) = UnifiedLangfuseEvent::from_render_event(ev.clone()) {
             let mut guard = self.active_stage.lock();
             self.process_event(&u, &mut guard);

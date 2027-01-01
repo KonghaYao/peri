@@ -302,13 +302,12 @@ mod tests {
         );
     }
 
-    /// BG 子 agent:Start join 创建 AGENT obs,Stop 永不到达 → on_turn_end 兜底
-    /// 关闭(ObservationCreate + incomplete_reason)。验证:父 ToolEnded 不关闭,
-    /// 兜底关闭存在且 metadata 携带 incomplete_reason。
+    /// 后台子任务可跨越父轮结束，收到真实 Stop 时才导出一次完整观测。
     #[tokio::test]
-    async fn test_e2e_bg_subagent_defers_until_turn_end() {
+    async fn test_e2e_bg_subagent_defers_until_late_stop() {
         let session = FakeLangfuseSession::new("sess_e2e_bg");
         let (bridge, tracer, attempt_id, main_id, child_id) = make_bridge(session.clone());
+        tracer.lock().on_turn_start("hello");
 
         bridge.process_observe_event(&ObserveEvent::StageStarted {
             attempt_id: attempt_id.clone(),
@@ -345,7 +344,7 @@ mod tests {
             subagent_failure: None,
         });
 
-        // 子 agent 内部执行(Stop 永不出现)
+        // 子 agent 内部执行，Stop 延迟到父轮结束后
         bridge.process_observe_event(&ObserveEvent::StageStarted {
             attempt_id: attempt_id.clone(),
             agent_id: child_id,
@@ -391,14 +390,24 @@ mod tests {
             );
         }
 
-        // Turn 结束——兜底关闭 bg 子 agent
         let _h = tracer
             .lock()
             .on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
         tokio::task::yield_now().await;
+        assert!(!session.events_snapshot().iter().any(|e| matches!(
+            e, IngestionEvent::ObservationCreate { body, .. }
+            if body.name.as_deref() == Some("subagent-bg")
+        )));
+        bridge.process_observe_event(&ObserveEvent::SubagentStop {
+            attempt_id,
+            agent_id: main_id,
+            child_agent_id: child_id,
+            agent_name: "bg".to_string(),
+            result: "搜索完成，发现 3 个结果".to_string(),
+            is_error: false,
+            subagent_failure: None,
+        });
         let events = session.events_snapshot();
-
-        // 断言 1:兜底关闭存在(ObservationCreate)
         let sa_completions: Vec<_> = events
             .iter()
             .filter(|e| {
@@ -406,21 +415,19 @@ mod tests {
                     if body.name.as_deref().is_some_and(|n| n.starts_with("subagent-")))
             })
             .collect();
-        assert_eq!(
-            sa_completions.len(),
-            1,
-            "BG 子 agent：turn_end 兜底应有恰好 1 个 AGENT ObservationCreate"
-        );
+        assert_eq!(sa_completions.len(), 1);
         if let IngestionEvent::ObservationCreate { body, .. } = sa_completions[0] {
             assert_eq!(body.r#type, ObservationType::Agent);
-            assert!(body.end_time.is_some(), "兜底关闭应带 end_time");
-            assert!(
-                body.metadata
-                    .as_ref()
-                    .and_then(|m| m.get("incomplete_reason"))
-                    .is_some(),
-                "兜底关闭 metadata 应携带 incomplete_reason"
+            assert!(body.end_time.is_some());
+            assert_eq!(
+                body.output.as_ref().unwrap()["text"],
+                "搜索完成，发现 3 个结果"
             );
+            assert!(body
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("incomplete_reason"))
+                .is_none());
         }
 
         // 断言 2:agent-run 仍存在(主 agent 的 observation)

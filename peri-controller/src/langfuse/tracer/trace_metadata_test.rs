@@ -54,6 +54,10 @@ async fn sampled_turn_writes_configured_metadata_and_tags_on_trace() {
         config_with_trace_attrs(1.0),
     );
     tracer.on_turn_start("hello");
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
 
     let traces = trace_bodies(&session);
     assert_eq!(traces.len(), 1, "采样轮次只创建一条 trace");
@@ -73,6 +77,10 @@ async fn empty_config_keeps_trace_metadata_and_tags_absent() {
         LangfuseConfig::default(),
     );
     tracer.on_turn_start("hello");
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
 
     let traces = trace_bodies(&session);
     assert_eq!(traces.len(), 1);
@@ -120,7 +128,14 @@ async fn sampled_error_turn_keeps_single_trace_with_configured_metadata() {
         config_with_trace_attrs(1.0),
     );
     tracer.on_turn_start("hello");
-    tracer.emit_error_turn(true, None, "internal_failure");
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Failed {
+            failure: Box::new(peri_acp_types::session::ExecutionFailure::internal(
+                "internal failure",
+            )),
+        })
+        .await
+        .unwrap();
 
     let traces = trace_bodies(&session);
     assert_eq!(traces.len(), 1, "采样错误轮次复用 turn 开始时的 trace");
@@ -143,6 +158,7 @@ async fn configured_trace_metadata_reaches_otlp_attributes() {
             secret_key: Some("sk-capture".into()),
             host: server.url.clone(),
             trace_sampling: 1.0,
+            batch_max_events: 1,
             // 未压缩 OTLP JSON 才能逐字段核对已上线的属性；暂存关闭时部署只用内存快照。
             compression: LangfuseCompression::None,
             spool_enabled: false,
@@ -154,30 +170,77 @@ async fn configured_trace_metadata_reaches_otlp_attributes() {
     .await
     .expect("合法部署配置必须构造出真实 session");
     let session: Arc<dyn LangfuseSessionLike> = Arc::new(session);
+    let baseline = session.memory_budget().used();
     let mut config = config_with_trace_attrs(1.0);
+    config.user_id = Some("user-otlp".into());
     config.tags.push("checks:one,two".to_string());
-    let mut tracer = LangfuseTracer::new(session, "sess_otlp".to_string(), config);
-
+    let mut tracer = LangfuseTracer::new(Arc::clone(&session), "sess_otlp".to_string(), config);
+    tracer.set_main_agent_id("main".into());
     tracer.on_turn_start("hello");
-    tracer
-        .on_turn_end(AttemptTelemetryOutcome::Completed)
-        .await
-        .expect("turn 结束任务不得 panic");
+    let trace_name = format!("turn {}", tracer.trace_id);
 
-    let trace_span = server
-        .spans()
-        .into_iter()
-        .find(|span| span.name.starts_with("turn "))
-        .expect("OTLP 必须包含 trace 根 span");
-    assert_eq!(trace_span.tags, ["env:prod", "checks:one,two"]);
-    for (key, expected) in [
-        ("langfuse.trace.metadata.agent_id", AGENT_ID),
-        ("langfuse.trace.metadata.session_name", SESSION_NAME),
-    ] {
-        assert_eq!(
-            trace_span.attributes.get(key).map(String::as_str),
-            Some(expected),
-            "缺少 OTLP 属性 {key}"
-        );
+    // 同一部署同时运行第二个 trace，不能从上一次登记继承 user、tags 或 metadata。
+    let mut other = LangfuseTracer::new(
+        Arc::clone(&session),
+        "other".into(),
+        LangfuseConfig {
+            trace_sampling: 1.0,
+            ..Default::default()
+        },
+    );
+    other.on_turn_start("second");
+    let other_name = format!("turn {}", other.trace_id);
+    tracer.on_budget_threshold_hit("warning", 0.9, 90, 10);
+    tracer.on_llm_start("main", 1, &[], &[]);
+    tracer.on_llm_end("main", 1, "model", "provider", "answer", None, None);
+    session.flush().await.unwrap();
+    let first = server.spans();
+    assert!(first.iter().any(|span| span.name == "budget-threshold-hit"));
+    assert!(first.iter().any(|span| span.name.starts_with("step-")
+        && span.attributes.contains_key("langfuse.observation.input")));
+    assert!(first.iter().all(|span| span.name != trace_name));
+
+    other.on_budget_threshold_hit("warning", 0.9, 90, 10);
+    let other_done = other.on_turn_end(AttemptTelemetryOutcome::Completed);
+    let tracer_done = tracer.on_turn_end(AttemptTelemetryOutcome::Completed);
+    // 在 worker 继续运行前释放两个注册者，已准入事件仍须持有各自的属性。
+    drop((other, tracer));
+    other_done.await.unwrap();
+    tracer_done.await.unwrap();
+    session.flush().await.unwrap();
+
+    let spans = server.spans();
+    assert!(spans.iter().any(|span| span.name == trace_name));
+    assert!(spans.iter().any(|span| span.name == other_name));
+    let mut counts = [0; 2];
+    for span in spans {
+        let attrs = &span.attributes;
+        match attrs["langfuse.session.id"].as_str() {
+            "sess_otlp" => {
+                counts[0] += 1;
+                if span.name == "turn-result" {
+                    assert_eq!(attrs["langfuse.trace.input"], r#""hello""#);
+                    assert_eq!(attrs["langfuse.trace.output"], "null");
+                    assert!(!attrs.contains_key("langfuse.observation.input"));
+                    assert_eq!(attrs["langfuse.observation.metadata.outcome"], "completed");
+                }
+                assert_eq!(attrs["langfuse.trace.name"], trace_name);
+                assert_eq!(attrs["langfuse.user.id"], "user-otlp");
+                assert_eq!(span.tags, ["env:prod", "checks:one,two"]);
+                assert_eq!(attrs["langfuse.trace.metadata.agent_id"], AGENT_ID);
+                assert_eq!(attrs["langfuse.trace.metadata.session_name"], SESSION_NAME);
+            }
+            "other" => {
+                counts[1] += 1;
+                assert_eq!(attrs["langfuse.trace.name"], other_name);
+                assert!(span.tags.is_empty());
+                assert!(!attrs.contains_key("langfuse.user.id"));
+                assert!(!attrs.contains_key("langfuse.trace.metadata.agent_id"));
+            }
+            _ => panic!("unexpected session"),
+        }
     }
+    // 每轮各有根、agent-run、预算告警、结果事件，第一轮另有 prepared generation。
+    assert_eq!(counts, [5, 4]);
+    assert_eq!(session.memory_budget().used(), baseline);
 }

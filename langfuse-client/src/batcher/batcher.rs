@@ -5,6 +5,7 @@ use super::{
     InputSource, LangfuseClient, LangfuseError, MemoryBudget, Mutex, Ordering, ShutdownReport,
     SnapshotSource, SpoolStore, TelemetryEvent, WorkerOwner,
 };
+use crate::snapshot::TraceAttributeRegistry;
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 
@@ -63,6 +64,8 @@ pub(super) enum BatcherCommand {
 /// 单个 turn 只调用 [`Self::flush`]。Drop 仅尽力通知排空，不能等待后台任务结束。
 pub struct Batcher {
     pub(super) admission: Admission,
+    trace_attributes: Option<Arc<TraceAttributeRegistry>>,
+    max_encoded_bytes: usize,
     pub(super) worker: Mutex<WorkerOwner>,
     pub(super) backpressure: BackpressurePolicy,
     /// 部署预算：唯一 worker、准入与冻结共用同一份身份。
@@ -116,6 +119,10 @@ impl Batcher {
         // 不任取一个（契约 §3.6）。
         let export = client.export_config();
         ensure_export_agrees(&config, export)?;
+        let max_encoded_bytes = match export.compression {
+            crate::config::Compression::None => export.max_request_bytes.min(export.max_wire_bytes),
+            crate::config::Compression::Gzip => export.max_request_bytes,
+        };
         let budget = MemoryBudget::for_batcher(&config, export)?;
         let snapshot_allowance =
             budget::snapshot_allowance(&config.telemetry, config.max_event_bytes);
@@ -137,6 +144,8 @@ impl Batcher {
         let handle = tokio::spawn(worker.run(rx, closing, config.flush_interval));
         Ok(Self {
             admission,
+            trace_attributes: None,
+            max_encoded_bytes,
             worker: Mutex::new(WorkerOwner::Running(handle)),
             backpressure: config.backpressure,
             budget,
@@ -147,6 +156,24 @@ impl Batcher {
             ledger,
             shutdown_grace: config.telemetry.shutdown_grace,
         })
+    }
+
+    /// 启用本部署的跨批次 trace 属性传播；未显式启用时不查表、不推断归属。
+    #[must_use]
+    pub fn enable_trace_attributes(&mut self) -> Arc<TraceAttributeRegistry> {
+        Arc::clone(
+            self.trace_attributes.get_or_insert_with(|| {
+                Arc::new(TraceAttributeRegistry::new(Arc::clone(&self.budget)))
+            }),
+        )
+    }
+
+    fn bind_trace(&self, mut event: TelemetryEvent) -> TelemetryEvent {
+        if let Some(registry) = &self.trace_attributes {
+            registry.bind(&mut event);
+            event.omit_oversized_parent_content(self.max_encoded_bytes);
+        }
+        event
     }
 
     /// 部署预算身份；SessionLike 透传用，不允许外部替换预算。
@@ -186,7 +213,7 @@ impl Batcher {
             BackpressurePolicy::Block => {
                 let prepared = self.prepare_direct(event);
                 let result = match prepared {
-                    Ok(event) => self.admission.send(event).await,
+                    Ok(event) => self.admission.send(self.bind_trace(event)).await,
                     Err(error) => Err(error),
                 };
                 if result.is_ok() {
@@ -362,7 +389,10 @@ impl Batcher {
 
     /// 队列准入与交付账本的唯一提交点。
     pub(super) fn admit(&self, event: TelemetryEvent) -> Result<(), LangfuseError> {
-        match self.admission.try_add(event, self.backpressure) {
+        match self
+            .admission
+            .try_add(self.bind_trace(event), self.backpressure)
+        {
             Ok(AdmissionOutcome::Accepted) => {
                 self.record_accepted(1);
                 Ok(())

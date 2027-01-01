@@ -2,12 +2,12 @@
 
 use crate::langfuse::tracer::registry::types::ClosedSubagent;
 use crate::langfuse::tracer::registry::types::IncompleteReason;
-use crate::langfuse::tracer::registry::types::StartPending;
 use crate::langfuse::tracer::registry::types::SubagentStatus;
 use crate::langfuse::tracer::registry::types::SubagentStopInfo;
 use crate::langfuse::tracer::registry::ActiveSubagent;
 use crate::langfuse::tracer::registry::SubagentRegistry;
 use crate::langfuse::tracer::tool_batch::{ToolBatch, ToolsBatchFlush};
+use std::collections::{HashMap, HashSet};
 
 impl SubagentRegistry {
     /// 父 ToolEnded:结束 invocation(不关闭 AGENT obs)。两信号齐备(Stop 已到)
@@ -151,76 +151,96 @@ impl SubagentRegistry {
         Some(closed)
     }
 
-    // ── on_turn_end 兜底 ─────────────────────────────────────────────────────
-
-    /// 清理未收 Stop 的活跃条目、pending Start、gate 缓存与残留 invocation。
-    /// 返回兜底关闭的 AGENT obs(metadata 携带 incomplete_reason)。
-    pub(crate) fn cleanup_turn_end(&mut self) -> Vec<ClosedSubagent> {
-        let mut closed = Vec::new();
-        // 1. pending Start 未 join → ParentLost(父 ToolStart 丢失)
-        let pending: Vec<StartPending> = self.pending_starts.drain(..).collect();
-        for sp in pending {
-            self.mark_incomplete(&sp.child_agent_id, IncompleteReason::ParentLost);
-        }
-        // 2. gate 缓存残留(Start 从未到达)→ UnknownAgent(按 agent 去重计数)
-        let remaining: std::collections::HashSet<String> =
-            self.gate_cache.drain(..).map(|(agent, _)| agent).collect();
-        for agent in remaining {
-            self.mark_incomplete(&agent, IncompleteReason::UnknownAgent);
-        }
-        // 3. 关闭所有已打开且尚未关闭的观测，包括已有 Incomplete 诊断的条目
-        let active: Vec<String> = self
-            .by_agent_id
-            .iter()
-            .filter(|(_, sa)| !sa.observation_id.is_empty() && !sa.observation_closed)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for agent in active {
-            let flush = self
-                .by_agent_id
-                .get_mut(&agent)
-                .map(|sa| std::mem::replace(&mut sa.tool_batch, ToolBatch::new()).flush())
-                .unwrap_or_else(|| ToolBatch::new().flush());
-            let (key, deferred) = {
-                let sa = self.by_agent_id.get(&agent).expect("active observation IDs originate from this registry and remain registered during closure");
-                let deferred = match &sa.invocation_key {
-                    Some(k) => self
-                        .invocations
-                        .get(k)
-                        .and_then(|i| i.deferred_output.clone()),
-                    None => None,
-                };
-                (sa.invocation_key.clone(), deferred)
-            };
-            let sa = self.by_agent_id.get_mut(&agent).expect(
-                "closing an observation must retain its registry entry until closure completes",
-            );
-            let reason = match &sa.status {
-                SubagentStatus::Incomplete(reason) => reason.clone(),
-                _ => IncompleteReason::MissingStop,
-            };
-            closed.push(finish_observation(
-                sa,
-                &agent,
-                deferred,
-                flush,
-                Some(reason),
-            ));
-            if let Some(key) = key {
-                self.invocations.remove(&key);
-                self.unbounded_invocations.retain(|k| k != &key);
+    /// 父 turn 只收尾自己的前台任务。后台任务的整个子树仍可能收到事件，
+    /// 包括已收到 Stop、还在等父 ToolEnded 的子任务。先建边再遍历，避免依赖 Start 到达顺序。
+    pub(crate) fn running_background_agents(&self) -> HashSet<String> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut stack = Vec::new();
+        for (agent, sa) in &self.by_agent_id {
+            if !matches!(
+                sa.status,
+                SubagentStatus::Active | SubagentStatus::StopReceived
+            ) {
+                continue;
+            }
+            if sa.is_background && sa.status == SubagentStatus::Active {
+                stack.push(agent.as_str());
+            }
+            if let Some((parent, _)) = &sa.invocation_key {
+                children.entry(parent).or_default().push(agent);
             }
         }
-        // 4. 残留 invocation(Start 丢失)→ 清除
-        if !self.invocations.is_empty() {
-            tracing::warn!(
-                target: "langfuse::subagent",
-                left = self.invocations.len(),
-                "on_turn_end:残留未绑定 invocation 清除(Start 丢失)"
-            );
-            self.invocations.clear();
-            self.unbounded_invocations.clear();
+        for pending in &self.pending_starts {
+            children
+                .entry(&pending.parent_agent_id)
+                .or_default()
+                .push(&pending.child_agent_id);
         }
+        let mut running = HashSet::new();
+        while let Some(agent) = stack.pop() {
+            if running.insert(agent.to_owned()) {
+                if let Some(descendants) = children.remove(agent) {
+                    stack.extend(descendants);
+                }
+            }
+        }
+        running
+    }
+
+    /// 最后一个事件桥已释放，未配对的调用不再可能收到 Start。
+    pub(crate) fn cleanup_turn_end(&mut self) -> Vec<ClosedSubagent> {
+        let closed = self.cleanup_parent_end(&HashSet::new());
+        self.invocations.clear();
+        self.unbounded_invocations.clear();
+        closed
+    }
+
+    pub(crate) fn cleanup_parent_end(&mut self, running: &HashSet<String>) -> Vec<ClosedSubagent> {
+        for pending in std::mem::take(&mut self.pending_starts) {
+            if running.contains(&pending.child_agent_id) {
+                self.pending_starts.push_back(pending);
+            } else {
+                self.mark_incomplete(&pending.child_agent_id, IncompleteReason::ParentLost);
+            }
+        }
+        let mut unknown = HashSet::new();
+        self.gate_cache.retain(|(agent, _)| {
+            if running.contains(agent) {
+                return true;
+            }
+            unknown.insert(agent.clone());
+            false
+        });
+        for agent in unknown {
+            self.mark_incomplete(&agent, IncompleteReason::UnknownAgent);
+        }
+
+        let mut closed = Vec::new();
+        for (agent, sa) in &mut self.by_agent_id {
+            if sa.observation_id.is_empty() || sa.observation_closed || running.contains(agent) {
+                continue;
+            }
+            let flush = std::mem::replace(&mut sa.tool_batch, ToolBatch::new()).flush();
+            let deferred = sa
+                .invocation_key
+                .as_ref()
+                .and_then(|key| self.invocations.remove(key))
+                .and_then(|inv| inv.deferred_output);
+            let reason = match &sa.status {
+                SubagentStatus::Incomplete(reason) => reason.clone(),
+                SubagentStatus::StopReceived => IncompleteReason::ParentLost,
+                _ => IncompleteReason::MissingStop,
+            };
+            closed.push(finish_observation(sa, agent, deferred, flush, Some(reason)));
+        }
+        // 父工具返回只证明交接完成，子 forwarder 可能尚未消费 Start。
+        self.invocations
+            .retain(|(parent, _), inv| match &inv.bound_child {
+                Some(child) => running.contains(child),
+                None => inv.tool_ended || running.contains(parent),
+            });
+        self.unbounded_invocations
+            .retain(|key| self.invocations.contains_key(key));
         closed
     }
 }
@@ -249,7 +269,7 @@ fn finish_observation(
         parent_observation_id: sa.parent_observation_id.clone(),
         start_time: sa.start_time.clone(),
         agent_name: sa.agent_name.clone(),
-        input: sa.input.clone(),
+        input: sa.input.take(),
         output,
         stop_time: later_rfc3339(&stop.stop_time, &sa.last_content_time),
         is_error: stop.is_error,

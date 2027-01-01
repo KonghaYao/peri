@@ -52,12 +52,13 @@ SHA-256 映射；父子关系共用 span ID 映射。类型以观测字段及 na
 | TRACE | `turn <uuid>` | id、start_time、session_id | input、output、metadata、tags | 每个 turn 一条；metadata/tags 可由 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 透传（`LANGFUSE_TAGS` 逗号分隔）；未采样错误轮次的合成 trace 另含内部 `synthetic_error`/`error_class`/`error_schema_version`，内部键优先、配置同键不覆盖 |
 | GENERATION | `step-N` | id(`gen_*`)、input、output、model、usage_details、parent | metadata（retry/request_id/completion_start_source/first_reasoning_ms/first_visible_text_ms）、completion_start_time | **input 优先使用实际 provider 请求体**；未收到实际请求体时可用 `messages + tools` 初始快照。快照冻结被拒时不伪造 input，metadata 标记 `input_snapshot_rejected=true`；parent = 该 agent 活跃 stage span。completion_start_time 只取首个 reasoning 分片（metadata source=`reasoning_chunk`）；无 reasoning 时保持 null 且 source=`unavailable`；首个可见文本无独立事件，`first_visible_text_ms` 恒为 null（不可测量，不代表 0） |
 | SPAN(stage) | `stage-receive/reason/act/compact/end` | id(`span_*`)、parent | input | 仅 receive 阶段 input 携带 MQ 计数与 `queue_wait_ms`（Receive 起点 − 本批最早 `enqueued_at`；无可用时间时为 null）；其余阶段无 input 为**设计行为**，非缺陷 |
-| SPAN(turn) | `turn <uuid>` | id、parent | input | turn 根 span |
+| SPAN(turn) | `turn <uuid>` | id、start_time、end_time | input、output | 无父节点，与 agent-run 的时间区间一致，正文同时提供 observation 和 trace 属性 |
 | SPAN(tool-batch) | `batch_*` | id、input（批量摘要）、output | — | 工具批处理聚合 |
 | SPAN(workflow) | `workflow-<id>` | id(`span_*`)、input（`{"plan": ...}`）、output | — | Act 阶段 Workflow 子 span，input 含 plan |
-| SPAN(compact) | `compact` / `micro-compact` | id(`span_*`)、input、output | metadata | **name 即类型**：当前异步压缩记录 `compact`，旧版 Micro 事件保留 `micro-compact`；`CompactStrategy`/`CompactOutcome` 旧值与 `full_escalation_reason` 等旧字段仅用于历史事件解码。input=执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before），output=执行结果（summary/files_count/skills_count/micro_cleared/duration_ms/estimated_tokens_saved/estimated_tokens_after/full_escalation_reason/outcome）；失败时 output=`{"error_class":"compact_failure","message":...}` |
+| SPAN(compact) | `compact` / `micro-compact` | id(`span_*`)、input、output | metadata | **name 即类型**：当前异步压缩记录 `compact`，旧版 Micro 事件保留 `micro-compact`；`CompactStrategy`/`CompactOutcome` 旧值与 `full_escalation_reason` 等旧字段仅用于历史事件解码。input=执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before），output=执行结果（summary/files_count/skills_count/micro_cleared/duration_ms/estimated_tokens_saved/estimated_tokens_after/full_escalation_reason/outcome）；失败时保留 outcome，标为 ERROR，error_class 为 compact_failure。部分成功后 Full 失败标为 WARNING，保留已提交的收益 |
 | TOOL | 工具名（Bash/Read/Edit…） | id(`obs_*`)、input（工具入参）、output | level、metadata（`tool_call_id`） | 失败时 output 为 `{"error_class": "tool_failure"}`；`tool_call_id` 与同批 Generation `tool_calls[].id` 对齐 |
-| AGENT | `agent-run` / `subagent-*` | id、output、input | metadata（`child_thread_id` 等） | input = on_turn_start 的对话输入；subagent AGENT obs 以 `child_thread_id` 关联子会话 |
+| AGENT | `agent-run` / `subagent-*` | id、output、input | metadata（`child_thread_id` 等） | 主 agent 以实际交付的输入和已提交的可见回复为准，无交付事件时回退到启动输入；subagent AGENT obs 以 `child_thread_id` 关联子会话 |
+| EVENT | `turn-result` | id、parent、metadata | trace 输入与输出 | 与 agent-run 结束时间一致，按实际结束时刻确认整轮内容，避免按开始时间归并的接收端长期保留阶段占位数据 |
 | EVENT | `cache-hit-rate-low` | id、input（告警指标）、level | output | 告警类；指标事件（`tool.error` / `mcp.error` 等）同属 EVENT，来源见 `peri-controller/src/langfuse/langfuse_metrics_sink.rs`。归属：指标事件挂到该会话活跃 turn 的 trace 根 span 下（父观测 = trace id 映射的根 span，不再制造第二个 root observation）；子 agent 的 thread id 在 `on_subagent_start` 登记，其指标归同一 trace；前台子 agent 随 turn 结束清理，**后台子 agent 活过父 turn**，登记保留到自身 `on_subagent_stop`，避免 turn 结束后仍在产生的指标分裂成独立 root trace；未采样 turn 仍有登记，其指标共享该 turn trace 但无父观测；仅无活跃登记（turn 未开始 / 前台 turn 已结束 / 无 `sid`）才回退独立 root trace，事件不丢（`turn_traces.rs` 注册表，turn 开始登记、结束按 trace 清理，`clear_trace` 保留跨 turn 存活的后台登记） |
 
 ### 字段来源规则（OTLP attribute 映射）
@@ -147,7 +148,7 @@ bunx langfuse-cli api traces list --limit 10 --json                        # CLI
 | # | 异常模式 | 检查命令 | 判据 | 历史 |
 |---|----------|----------|------|------|
 | 1 | **GENERATION 全部/部分无 input** | §3.1 按天趋势 | 某天起 input 完整率骤降为 0 | 曾因 tracer 事件构造 `input` 硬编码 `None` 引入；**修复需重启 peri 进程生效** |
-| 2 | **AGENT 无 input**（agent-run/subagent） | §3.1 类型统计 | AGENT 完整率低 | 曾因重构删除 `agent_input` 存储逻辑；现由 `on_turn_start` 暂存到 agent-run input |
+| 2 | **AGENT 无 input**（agent-run/subagent） | §3.1 类型统计 | AGENT 完整率低 | 检查主事件桥的 agent、attempt 和 UserInputDelivered，核对字节上限与无正文诊断 |
 | 3 | **TOOL 无 input** | §3.1 类型统计 | TOOL 完整率低 | 已修复；若出现新缺口按天断点定位 |
 | 4 | SPAN 数量爆炸（>> turn × 5） | `SELECT COUNT(*) FROM observations WHERE type='SPAN'` | 单 turn 理论 stage 数 5 + batch | stage span 未成对关闭会堆积；按本页的 trace 与父 ID 查询定位异常 stage |
 | 5 | 缓存命中率异常（0% 或缺失 cache_read） | `trace-tokens.ts` / usage 直查 | 同模型同 prompt 应命中缓存 | 曾出现缓存 token 未记录；查 Git 历史 |
@@ -156,7 +157,7 @@ bunx langfuse-cli api traces list --limit 10 --json                        # CLI
 | 8 | token 计费异常（input cost 为负等） | `daily-report.ts --days 7` | cost/token 比例异常 | 脚本侧已修 |
 | 9 | 上报偶发丢失（batcher 慢 flush 丢弃） | 对拍 trace 数量：UI 数 vs telemetry.db 数 | 差异突增 | batcher 慢 flush 会丢事件；查 Git 历史 |
 | 10 | 401 / 连接失败 | §3.2 | 区分「key 未注册」vs「服务未启动」vs「host 配错」 | `.env` 用 `LANGFUSE_BASE_URL`；仅设置 `LANGFUSE_HOST` 不会给 Peri 配置上报地址 |
-| 11 | **compact 结构异常** | 类型统计按 name 分组 | 当前异步压缩应为 `compact`，旧版 Micro 事件为 `micro-compact`；input 应含 before 状态、output 应含 token 指标 | 此前 name 统一 `compact`（micro 不可区分）、input 缺失、estimated_tokens_*/cache_hit_rate_before 被 bridge 丢弃；需重启生效 |
+| 11 | **compact 结构异常** | 类型统计按 name 分组 | 当前异步压缩应为 `compact`，旧版 Micro 事件为 `micro-compact`，按 strategy 和 outcome 确认结果；input 应含 before 状态、output 应含 token 指标 | 此前 name 统一 `compact`（micro 不可区分）、input 缺失、estimated_tokens_*/cache_hit_rate_before 被 bridge 丢弃；需重启生效 |
 
 ### 排查流程（固定套路）
 

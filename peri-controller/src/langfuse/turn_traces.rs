@@ -14,8 +14,12 @@
 //! 的登记；`clear_trace` 不清理声明跨 turn 存活的后台子 agent。没有活跃 trace
 //! 时（未登记 / 已清理 / 指标无 sid）由出口回退独立 root trace，不丢事件。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use std::sync::Arc;
+
+use langfuse_client::snapshot::TraceAttributeRegistry;
+use langfuse_client::types::TraceBody;
 use parking_lot::Mutex;
 
 /// 活跃 turn 的归属信息：指标事件挂到哪个 trace、哪个父观测下。
@@ -33,9 +37,26 @@ pub struct ActiveTurnTrace {
 #[derive(Default, Debug)]
 pub struct TurnTraceRegistry {
     active: Mutex<HashMap<String, ActiveTurnTrace>>,
+    attributes: Option<Arc<TraceAttributeRegistry>>,
 }
 
 impl TurnTraceRegistry {
+    pub(crate) fn with_attributes(attributes: Arc<TraceAttributeRegistry>) -> Self {
+        Self {
+            attributes: Some(attributes),
+            ..Self::default()
+        }
+    }
+
+    /// 在第一条子观测之前登记，不依赖根 span 的入队或送达时机。
+    pub(crate) fn register_attributes(&self, trace: &TraceBody) {
+        if let Some(attributes) = &self.attributes {
+            if attributes.register(trace).is_err() {
+                tracing::warn!("langfuse: trace attributes unavailable for child observations");
+            }
+        }
+    }
+
     /// turn 开始时登记 sid 的活跃 trace；同 sid 重复登记以最后一次为准。
     ///
     /// `parent_observation_id` 是该 turn 根 span 的 id：采样的 turn 有根 span，
@@ -87,9 +108,24 @@ impl TurnTraceRegistry {
     /// 仍是 compare-and-remove：只移除仍指向该 trace 的登记，后一 turn 的
     /// 登记不受影响；跨 turn 存活的后台子 agent 保留到其自身 stop。
     pub fn clear_trace(&self, trace_id: &str) {
+        self.clear_trace_except(trace_id, &HashSet::new());
+    }
+
+    /// 后台任务启动的前台子任务也可以活过主 turn，等它自己的 Stop 再清理。
+    pub(crate) fn clear_trace_except(&self, trace_id: &str, running: &HashSet<String>) {
+        self.active.lock().retain(|sid, current| {
+            current.trace_id != trace_id || current.outlives_turn || running.contains(sid)
+        });
+    }
+
+    /// 最后一个事件桥释放后，回收缺少 Stop 的后台登记，保留同 sid 的后续执行。
+    pub(crate) fn retire_trace(&self, trace_id: &str) {
+        if let Some(attributes) = &self.attributes {
+            attributes.retire(trace_id);
+        }
         self.active
             .lock()
-            .retain(|_, current| current.trace_id != trace_id || current.outlives_turn);
+            .retain(|_, entry| entry.trace_id != trace_id);
     }
 
     /// 取 sid 当前的活跃 turn 归属。

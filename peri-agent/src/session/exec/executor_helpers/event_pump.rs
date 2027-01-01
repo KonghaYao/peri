@@ -35,8 +35,7 @@ pub struct SpawnPumpRequest {
     pub sink: Arc<dyn EventSink>,
     pub session_id: String,
     pub effective_context_window: u32,
-    /// Langfuse trace 启动闭包（L5：ACP 侧捕获 tracer + 本轮输入，pump 任务
-    /// 开头调用 `on_turn_start`——trace 语义与迁移前一致）。
+    /// ACP 捕获 tracer 和本轮输入，事件泵返回前同步登记，避免转发器先消费首条事件。
     pub langfuse_on_turn_start: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Langfuse trace 收尾闭包（L5：ACP 侧捕获 tracer，构造 JoinHandle 后
     /// 由调用方在 pump_done 之后 drop——fire-and-forget，不得阻塞管线）。
@@ -362,7 +361,7 @@ async fn recover_lag(ctx: &PumpSinkContext<'_>, health: &BusHealth, skipped: u64
 /// 启动主事件泵任务。
 ///
 /// 任务循环（事件三层化：发射点 → [`EventPublisher`](peri_acp_types::event::EventPublisher) → 本泵订阅）：
-/// 1. trace_start → 订阅事件流（按 session_id 过滤）→ 协议化推送 sink
+/// 1. 同步登记 trace 后再启动任务，按 session_id 过滤订阅事件并推送 sink
 /// 2. 发射点全部结束（`event_rx.closed()`）→ drain 广播在途事件 → 退出事件循环
 /// 3. trace_end + push_done → signal pump completion（在 Langfuse flush 之前）
 /// 4. Langfuse flush（fire-and-forget，不得阻塞管线）
@@ -387,12 +386,12 @@ pub fn spawn_event_pump(req: SpawnPumpRequest) -> PumpHandle {
         debug!(session_id = %session_id, "Langfuse tracer received for turn");
     }
 
-    tokio::spawn(async move {
-        // Start Langfuse trace
-        if let Some(ref f) = langfuse_on_turn_start {
-            f();
-        }
+    // 调用方拿到 PumpHandle 即可启动 forwarder，不能依赖两个异步任务的调度顺序。
+    if let Some(start) = langfuse_on_turn_start {
+        start();
+    }
 
+    tokio::spawn(async move {
         let mut last_error: Option<String> = None;
         let mut emitted_deliveries = DeliveryEmissions::default();
         let mut delivery_failed = false;

@@ -19,6 +19,11 @@ use crate::payload::InputSnapshot;
 use crate::stable_json::StableJson;
 use crate::types::IngestionEvent;
 
+#[path = "snapshot/trace_attributes.rs"]
+mod trace_attributes;
+pub use trace_attributes::TraceAttributeRegistry;
+pub(crate) use trace_attributes::TraceAttributes;
+
 /// 可被遥测借用并按紧凑 JSON 冻结的来源。
 ///
 /// 实现必须给出包含其树容量的保守上界；未知动态分配量应返回错误而不是记 0。
@@ -84,6 +89,7 @@ pub enum InputSource {
 #[derive(Debug)]
 pub struct TelemetryEvent {
     pub(crate) event: IngestionEvent,
+    pub(crate) trace: Option<Arc<TraceAttributes>>,
     pub(crate) input: Option<InputSource>,
     pub(crate) output: Option<InputSource>,
     pub(crate) permit: MemoryPermit,
@@ -125,6 +131,7 @@ impl TelemetryEvent {
         let permit = budget.try_reserve(measure_event(&event)?)?;
         Ok(Self {
             event,
+            trace: None,
             input,
             output,
             permit,

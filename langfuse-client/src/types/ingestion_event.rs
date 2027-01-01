@@ -278,6 +278,11 @@ pub struct EventBody {
     pub environment: Option<String>,
 }
 
+impl EventBody {
+    /// 启用 trace 属性登记时，用本事件在结果产生的时刻明确写入轮次 I/O。
+    pub const TRACE_RESULT: &'static str = "turn-result";
+}
+
 /// Score Body（ScoreCreate 使用）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

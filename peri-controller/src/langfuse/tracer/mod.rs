@@ -5,6 +5,7 @@
 //!
 //! - `mod.rs`：定义唯一的 `LangfuseTracer` 状态、构造器和普通诊断事件。
 //! - `turn.rs`：turn 生命周期编排与最终 flush；所有观测先同步入队。
+//! - `turn_content.rs`：有界保留本轮实际交付的输入和已提交的最终答复。
 //! - `turn_fallback.rs`：遗留 stage/generation 的收尾投影。
 //! - `turn_error.rs`：稳定错误分类和未采样错误 turn 的观测投影。
 //! - `event_builder.rs`：基础设施层，统一时间戳、UUID、入队与丢弃计数。
@@ -41,6 +42,7 @@ mod subagent_events;
 mod tool_batch;
 mod tool_events;
 mod turn;
+mod turn_content;
 mod turn_error;
 mod turn_fallback;
 mod usage;

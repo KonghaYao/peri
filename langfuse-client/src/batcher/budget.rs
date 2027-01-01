@@ -53,9 +53,24 @@ pub(super) fn event_bytes(event: &IngestionEvent, limit: usize) -> Result<usize,
     Ok(counter.bytes)
 }
 
+impl IngestionEvent {
+    /// 使用与入队相同的 JSON 计量判断可选正文是否超过单事件限制，不分配序列化副本。
+    #[must_use]
+    pub fn exceeds_raw_limit(&self, limit: usize) -> bool {
+        matches!(
+            event_bytes(self, limit),
+            Err(LangfuseError::PayloadTooLarge { .. })
+        )
+    }
+}
+
 /// 队列记账字节：事件原文 + 每个冻结来源的描述账单。
 pub(super) fn queued_bytes(event: &TelemetryEvent, limit: usize) -> Result<usize, LangfuseError> {
     let mut bytes = event_bytes(&event.event, limit)?;
+    // 投影本体共享一份 retained permit；队列只持有 Arc，编码后的完整属性仍由 OTLP 计量。
+    if event.trace.is_some() {
+        bytes = bytes.saturating_add(std::mem::size_of_val(&event.trace));
+    }
     {
         let snapshot_sources = [event.input.as_ref(), event.output.as_ref()]
             .into_iter()

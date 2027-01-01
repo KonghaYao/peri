@@ -60,9 +60,7 @@ pub(super) fn generation_create(
         sink.attr_int("langfuse.observation.prompt.version", i64::from(version))?;
     }
     append_completion_start(sink, body.completion_start_time.as_deref())?;
-    if let Some(session_id) = body.session_id.as_deref() {
-        sink.attr_str("langfuse.session.id", session_id)?;
-    }
+    view.append_trace_attrs(sink, body.session_id.as_deref())?;
     super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }
 
