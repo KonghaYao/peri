@@ -324,7 +324,7 @@ async fn terminal_settlement_is_final_for_a_child() {
         .await
         .unwrap();
 
-    fixture
+    let replay = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -334,7 +334,8 @@ async fn terminal_settlement_is_final_for_a_child() {
             terminal_input(id, "panic B"),
         )
         .await
-        .expect_err("同 ID 不同正文必须报告冲突");
+        .expect("已写下的终态必须让重复结算成为成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
 
     assert_eq!(
         terminal_facts(&fixture, &child).await,
@@ -355,9 +356,9 @@ async fn terminal_settlement_is_final_for_a_child() {
     }
 }
 
-/// 同一状态也必须核对投递身份与正文。
+/// 同一状态、变化正文的重复结算（panic 兜底）也必须成功 no-op。
 #[tokio::test]
-async fn terminal_settlement_rejects_changed_content_with_the_same_status() {
+async fn terminal_settlement_ignores_changed_content_with_the_same_status() {
     use peri_acp_types::thread::{AgentStatus, WorkState};
 
     let fixture = Fixture::new().await;
@@ -376,7 +377,7 @@ async fn terminal_settlement_rejects_changed_content_with_the_same_status() {
         .await
         .unwrap();
 
-    fixture
+    let replay = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -386,7 +387,8 @@ async fn terminal_settlement_rejects_changed_content_with_the_same_status() {
             terminal_input(id, "panic B"),
         )
         .await
-        .expect_err("同 ID 不同正文必须报告冲突");
+        .expect("结果 ID 已落地时重复结算必须成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
 
     assert_eq!(
         terminal_facts(&fixture, &child).await,

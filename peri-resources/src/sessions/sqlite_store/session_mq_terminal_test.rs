@@ -41,11 +41,12 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
             terminal_input(second, "result B"),
         )
         .await
-        .unwrap_err();
-    assert!(matches!(
-        late.kind(),
-        SessionResourceErrorKind::Conflict { .. }
-    ));
+        .unwrap();
+    assert_eq!(
+        late.disposition,
+        MqEnqueueDisposition::Existing,
+        "已终态 child 的不同结果 ID 只成功 no-op"
+    );
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("done".to_owned(), Some("idle".to_owned())),
@@ -70,7 +71,7 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
     }
 }
 
-/// 重投同一内容是幂等操作，正文改变时必须明确报告冲突。
+/// 已终态 child 的重放与变化正文（含 panic 兜底）都是成功 no-op，保留首次结果。
 #[tokio::test]
 async fn finalize_replaying_the_same_result_id_is_a_noop() {
     use peri_acp_types::thread::{AgentStatus, WorkState};
@@ -96,7 +97,7 @@ async fn finalize_replaying_the_same_result_id_is_a_noop() {
             .unwrap();
         assert_eq!(outcome.disposition, expected);
     }
-    let conflict = fixture
+    let replay = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -106,11 +107,8 @@ async fn finalize_replaying_the_same_result_id_is_a_noop() {
             terminal_input(id, "panic B"),
         )
         .await
-        .expect_err("the receiver must keep the original result");
-    assert!(matches!(
-        conflict.kind(),
-        SessionResourceErrorKind::Conflict { .. }
-    ));
+        .expect("已终态 child 的重复/变化结算必须成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("done".to_owned(), Some("idle".to_owned()))
@@ -331,11 +329,12 @@ async fn late_finalize_converges_terminal_child_residual_working() {
                 terminal_input(MessageId::new(), "late result"),
             )
             .await
-            .unwrap_err();
-        assert!(matches!(
-            outcome.kind(),
-            SessionResourceErrorKind::Conflict { .. }
-        ));
+            .unwrap();
+        assert_eq!(
+            outcome.disposition,
+            MqEnqueueDisposition::Existing,
+            "迟到结算成功 no-op"
+        );
         assert_eq!(
             terminal_facts(&fixture, &child).await,
             (

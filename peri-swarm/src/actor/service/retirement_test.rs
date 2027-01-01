@@ -784,3 +784,131 @@ async fn expired_artifact_binding_replaces_only_idle_confirmed_hosts() {
     assert!(!service.is_live(&id));
     worker.abort();
 }
+
+/// 后台探测失败不合成 pending=1：有界重试 + 退避，预算耗尽后升级停止宿主。
+#[tokio::test(start_paused = true)]
+async fn idle_retirement_backs_off_then_escalates_unconfirmed_background() {
+    use super::session_runtime::BackgroundProbe;
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    fixture.runtime.set_pending_background(1);
+    let requests = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&requests);
+    let server = Arc::clone(&fixture.server);
+    let responder = tokio::spawn(async move {
+        while let Some(message) = server.recv().await {
+            let peri_acp::transport::types::IncomingMessage::Request { id, method, .. } = message
+            else {
+                continue;
+            };
+            if method == "session/bg-tasks" {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = server
+                    .send_response(id, Err(AcpError::new(-32603, "host unavailable")))
+                    .await;
+            }
+        }
+    });
+
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        fixture
+            .runtime
+            .probe_background(now, Duration::from_secs(2))
+            .await,
+        BackgroundProbe::Unconfirmed { attempts: 1 }
+    );
+    assert_eq!(
+        fixture.runtime.pending_background(),
+        1,
+        "未知不得把末次宿主快照改写成其它值"
+    );
+    // 退避窗口内不重复 RPC。
+    assert_eq!(
+        fixture
+            .runtime
+            .probe_background(now, Duration::from_secs(2))
+            .await,
+        BackgroundProbe::Unconfirmed { attempts: 1 }
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.background_unconfirmed, "未知作为独立阻断项");
+    assert_eq!(blockers.pending_background, 1, "保留末次快照而不是合成");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "退避期间空闲检查不再发起 RPC"
+    );
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let blockers = expect_blocked(idle(&fixture.service).await);
+    assert!(blockers.background_unconfirmed);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    tokio::time::advance(Duration::from_secs(15)).await;
+    match idle(&fixture.service).await {
+        RetirementOutcome::Retired { reports } => {
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].complete);
+        }
+        other => panic!("bounded retries must escalate to retirement, got {other:?}"),
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3, "有界探测次数");
+    responder.abort();
+    let _ = responder.await;
+}
+
+/// 成功确认空闲后租约内复用结果，不在每次检查时重复探测。
+#[tokio::test(start_paused = true)]
+async fn background_probe_lease_avoids_repeated_rpc_until_expiry() {
+    use super::session_runtime::BackgroundProbe;
+    let fixture = fixture(true, false, false, Vec::new()).await;
+    fixture.runtime.set_pending_background(1);
+    let requests = Arc::new(AtomicU32::new(0));
+    let count = Arc::clone(&requests);
+    let server = Arc::clone(&fixture.server);
+    let responder = tokio::spawn(async move {
+        while let Some(message) = server.recv().await {
+            let peri_acp::transport::types::IncomingMessage::Request { id, method, .. } = message
+            else {
+                continue;
+            };
+            if method == "session/bg-tasks" {
+                count.fetch_add(1, Ordering::SeqCst);
+                let _ = server
+                    .send_response(id, Ok(json!({ "source": "live", "tasks": [] })))
+                    .await;
+            }
+        }
+    });
+
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        fixture
+            .runtime
+            .probe_background(start, Duration::from_secs(2))
+            .await,
+        BackgroundProbe::Confirmed(0)
+    );
+    assert_eq!(fixture.runtime.pending_background(), 0);
+    assert_eq!(
+        fixture
+            .runtime
+            .probe_background(start + Duration::from_secs(1), Duration::from_secs(2))
+            .await,
+        BackgroundProbe::Confirmed(0)
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 1, "租约内复用确认结果");
+
+    assert_eq!(
+        fixture
+            .runtime
+            .probe_background(start + Duration::from_secs(16), Duration::from_secs(2))
+            .await,
+        BackgroundProbe::Confirmed(0)
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 2, "租约到期后重新核对");
+    responder.abort();
+    let _ = responder.await;
+}

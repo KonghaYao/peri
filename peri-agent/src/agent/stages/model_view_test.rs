@@ -576,3 +576,41 @@ fn request_receipt_tracks_a_single_committed_projection() {
     assert!(matches!(&next[1], BaseMessage::Ai { used_inputs, .. } if used_inputs.is_empty()));
     assert!(!transcript.compact_protected_ids().contains(&id));
 }
+
+/// 版本哈希按条目缓存：重复请求/核对不重算，追加不失效，内容替换失效并否决旧回执。
+#[test]
+fn request_receipt_caches_versions_and_invalidates_on_replace() {
+    let mut transcript = MessageTranscript::new();
+    let id = transcript.append(human("original"));
+    let request = transcript.visible_model_messages().unwrap();
+    let receipt = transcript.request_receipt(&request).unwrap();
+    let hashed_once = MessageTranscript::version_hash_count();
+    let _ = transcript.request_receipt(&request).unwrap();
+    let mut answer = BaseMessage::ai("processed");
+    receipt.bind(&mut answer);
+    transcript.append(answer);
+    assert!(!transcript.compact_protected_ids().contains(&id));
+    let _ = transcript.compact_protected_ids();
+    assert_eq!(
+        MessageTranscript::version_hash_count(),
+        hashed_once,
+        "同一消息在请求与核对路径只哈希一次"
+    );
+    transcript.append(human("tail append"));
+    let _ = transcript.compact_protected_ids();
+    assert_eq!(
+        MessageTranscript::version_hash_count(),
+        hashed_once,
+        "尾部追加不清空内容版本缓存"
+    );
+
+    transcript.replace_by_id(human("edited").with_message_id(id));
+    assert!(
+        transcript.compact_protected_ids().contains(&id),
+        "内容替换后旧回执不再匹配"
+    );
+    assert!(
+        MessageTranscript::version_hash_count() > hashed_once,
+        "内容替换必须使缓存失效并重新哈希"
+    );
+}

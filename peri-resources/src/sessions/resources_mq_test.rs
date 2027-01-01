@@ -472,8 +472,7 @@ async fn stop_clears_only_the_admitted_input_and_replay_cannot_restore_it() {
         .await
         .unwrap();
     assert!(store.settle_work_state_after_turn(&id).await.unwrap());
-    let mut conflict = event(b.id, "different result");
-    conflict.source = MessageSource::ShellComplete;
+    let conflict = input(b.id, "different result");
     assert!(store.mq_enqueue(&id, conflict).await.is_err());
     assert_eq!(
         store.load_session_meta(&id).await.unwrap().work_state,

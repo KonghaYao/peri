@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::context_archive;
-use crate::context_archive::ARCHIVE_CHUNK_BYTES;
 pub use crate::history_projection::rewind_projection_updates;
 
 use crate::messages::{BaseMessage, MessageId};
@@ -47,7 +46,7 @@ impl ForkedHistory {
     ///
     /// 复制结果本身保留完整 canonical 历史；只有发布到内存会话状态的那份集合
     /// 取有效视图，否则异步压缩释放的正文会随 fork 回到执行上下文。
-    pub fn active_payloads(&self) -> Result<Vec<PersistedPayload>, HistoryError> {
+    pub fn active_payloads(&self) -> Vec<PersistedPayload> {
         let mut active: Vec<_> = self
             .payloads
             .iter()
@@ -59,8 +58,8 @@ impl ForkedHistory {
             })
             .cloned()
             .collect();
-        restore_compact_order(&mut active, &self.flags, PersistedPayload::id)?;
-        Ok(active)
+        restore_compact_order_read(&mut active, &self.flags, PersistedPayload::id);
+        active
     }
 }
 
@@ -129,17 +128,12 @@ pub fn remap_fork_history(
             )
         })
         .collect::<Result<_, _>>()?;
-    let mut active: Vec<_> = payloads
-        .iter()
-        .map(PersistedPayload::id)
-        .filter(|id| !flags.get(id).is_some_and(|f| f.excluded))
-        .collect();
-    restore_compact_order(&mut active, &flags, |id| *id)?;
     Ok(ForkedHistory { payloads, flags })
 }
 
 /// Reissuing target identities must not make corrupt or unknown source archives valid.
-/// Check original IDs and bytes before allocating IDs or recalculating target digests.
+/// 只做结构校验；成员字节与摘要由加载边界（fork snapshot 加载）唯一验证，避免对已恢复
+/// 归档成员再次重序列化与哈希。
 fn validate_fork_archive_sources(
     payloads: &[PersistedPayload],
     flags: &HashMap<MessageId, MessageFlags>,
@@ -168,19 +162,7 @@ fn validate_fork_archive_sources(
             return Err(invalid());
         }
         for member in &catalog.members {
-            let payload = sources.get(&member.message_id).ok_or_else(invalid)?;
-            let canonical = super::serialize_persisted_payload(payload).map_err(|_| invalid())?;
-            let bytes = canonical.as_bytes();
-            if member.canonical_bytes != bytes.len() as u64
-                || member.content_digest != context_archive::content_digest(bytes)
-                || !member
-                    .chunk_digests
-                    .iter()
-                    .zip(bytes.chunks(ARCHIVE_CHUNK_BYTES))
-                    .all(|(expected, chunk)| *expected == context_archive::content_digest(chunk))
-            {
-                return Err(invalid());
-            }
+            sources.get(&member.message_id).ok_or_else(invalid)?;
         }
     }
     Ok(())
@@ -409,20 +391,42 @@ fn remap_projection_references(
                         id: entry.message_id,
                     })?;
         }
-        if let Some(range) = projection.compact_range.as_mut() {
-            for (source, _) in &mut range.prior_receipts {
-                *source = *id_map
-                    .get(source)
-                    .ok_or(HistoryError::InvalidArchive { id: *source })?;
+        if let Some(range) = projection.compact_range.take() {
+            let mut range = *range;
+            range.prior_receipts = range
+                .prior_receipts
+                .into_iter()
+                .filter_map(|(source, version)| {
+                    id_map.get(&source).map(|mapped| (*mapped, version))
+                })
+                .collect();
+            let mut valid = true;
+            if let Some((first, last)) = range.source.as_mut() {
+                match (id_map.get(first), id_map.get(last)) {
+                    (Some(mapped_first), Some(mapped_last)) => {
+                        *first = *mapped_first;
+                        *last = *mapped_last;
+                    }
+                    _ => valid = false,
+                }
             }
-            let sources = range
-                .source
-                .iter_mut()
-                .flat_map(|(first, last)| [first, last]);
-            for id in sources.chain(range.after.iter_mut()) {
-                *id = *id_map
-                    .get(id)
-                    .ok_or(HistoryError::InvalidArchive { id: *id })?;
+            if valid {
+                if let Some(after) = range.after.as_mut() {
+                    if let Some(mapped) = id_map.get(after) {
+                        *after = *mapped;
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            if valid {
+                projection.compact_range = Some(Box::new(range));
+            } else {
+                // 读取/fork 路径隔离问题摘要：剥离失效前驱元数据，按 canonical 顺序保留正文。
+                tracing::warn!(
+                    summary = ?target_message_id,
+                    "quarantining compact summary with invalid predecessor metadata during fork"
+                );
             }
         }
         if let Some(summary) = projection.superseded_by.as_mut() {
@@ -526,6 +530,18 @@ pub fn restore_compact_order<T>(
     }
     entries.sort_by_key(|entry| ordered[&id(entry)]);
     Ok(())
+}
+
+/// 读取路径容错：元数据异常（前驱缺失、重复或成环）时保留 canonical 顺序并告警，
+/// 不让个别坏摘要令整段历史不可读。写入路径仍使用 [`restore_compact_order`] 强校验。
+pub fn restore_compact_order_read<T>(
+    entries: &mut [T],
+    flags: &HashMap<MessageId, MessageFlags>,
+    id: impl Fn(&T) -> MessageId,
+) {
+    if let Err(error) = restore_compact_order(entries, flags, &id) {
+        tracing::warn!(%error, "invalid compact summary order; keeping canonical order");
+    }
 }
 
 #[cfg(test)]

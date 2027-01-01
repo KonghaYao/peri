@@ -757,3 +757,61 @@ async fn frozen_state_is_a_single_fact_read_for_restore_admission() {
 
 #[path = "session_history_rewind_test.rs"]
 mod rewind_tests;
+
+#[tokio::test]
+async fn load_active_snapshot_degrades_invalid_compact_order_to_canonical() {
+    let (store, data, directory) = super::database().await;
+    let workspace = super::workspace(&store, directory.path()).await;
+    let cwd = workspace.cwd.to_string_lossy().into_owned();
+    data.save_new_session(&super::session(
+        "s-bad-order",
+        &cwd,
+        &workspace,
+        super::frozen("bad-order"),
+    ))
+    .await
+    .unwrap();
+    let history = super::payloads(2);
+    data.append_history(&"s-bad-order".to_owned(), &history)
+        .await
+        .unwrap();
+    let summary = BaseMessage::human("summary with broken anchor");
+    let summary_id = summary.id();
+    data.append_history(
+        &"s-bad-order".to_owned(),
+        &[PersistedPayload::Message(summary)],
+    )
+    .await
+    .unwrap();
+    let projection =
+        serde_json::to_string(&peri_acp_types::projection::MessageProjectionDirective {
+            policy_version: 3,
+            compact_range: Some(Box::new(peri_acp_types::projection::CompactRange {
+                source: None,
+                after: Some(peri_acp_types::messages::MessageId::new()),
+                prior_receipts: Vec::new(),
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    sqlx::query("UPDATE messages SET projection = ?1 WHERE message_id = ?2")
+        .bind(&projection)
+        .bind(summary_id.as_uuid().to_string())
+        .execute(&store.database.pool)
+        .await
+        .unwrap();
+
+    let active = data
+        .load_active_snapshot(&"s-bad-order".to_owned())
+        .await
+        .expect("损坏的 compact 顺序元数据不得阻止加载");
+    assert_eq!(
+        active
+            .payloads
+            .iter()
+            .map(PersistedPayload::id)
+            .collect::<Vec<_>>(),
+        vec![history[0].id(), history[1].id(), summary_id],
+        "读取降级保留 canonical 顺序"
+    );
+}

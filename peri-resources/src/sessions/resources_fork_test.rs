@@ -51,7 +51,7 @@ async fn fork_of_frozen_summary_remaps_only_inherited_receipts() {
         MessageId::new,
     )
     .unwrap();
-    let active = fork.active_payloads().unwrap();
+    let active = fork.active_payloads();
     assert_eq!(active.len(), 2);
     let range = fork.flags[&active[1].id()]
         .projection

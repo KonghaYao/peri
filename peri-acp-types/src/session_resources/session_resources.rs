@@ -175,12 +175,11 @@ pub trait SessionResources: Send + Sync {
         id: &ThreadId,
     ) -> SessionResourceResult<ActiveSessionSnapshot> {
         let mut active: ActiveSessionSnapshot = self.load_session_snapshot(id).await?.into();
-        crate::store::history::restore_compact_order(
+        crate::store::history::restore_compact_order_read(
             &mut active.payloads,
             &active.flags,
             PersistedPayload::id,
-        )
-        .map_err(|error| SessionResourceError::conflict(error.to_string()))?;
+        );
         Ok(active)
     }
 

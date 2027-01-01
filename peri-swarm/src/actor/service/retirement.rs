@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::activity::ActivityKind;
+use super::session_runtime::BackgroundProbe;
 use super::*;
 use crate::observability::{StopOutcome, StopReason};
 
@@ -48,6 +49,14 @@ const ENGINE_RETIRE_GRACE: Duration = Duration::from_secs(5);
 /// 空闲关闭前向宿主核对后台任务的预算；超时保留最后一份快照。
 const BACKGROUND_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// 空闲关闭时的后台探测门槛：未知在重试预算内阻断且不折算成 pending；
+/// 达到失败上限后允许最终升级为停止宿主。
+enum BackgroundGate {
+    Confirmed,
+    Unconfirmed,
+    Exhausted,
+}
+
 /// 退役的全部阻断依据；全零才允许 `Idle` 关闭。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RetirementBlockers {
@@ -71,6 +80,8 @@ pub(crate) struct RetirementBlockers {
     pub(crate) recovering: bool,
     /// 由宿主报告（或最近一次核对）的后台工作数；不是续期凭证。
     pub(crate) pending_background: u32,
+    /// 本次无法确认宿主后台工作且仍在有界重试预算内；未知不等于有工作。
+    pub(crate) background_unconfirmed: bool,
     /// 仍有下一次触发、等待交付或正在处理的定时任务。
     pub(crate) active_cron: bool,
     /// 本次无法证明定时任务已结束，下次空闲检查重新查询。
@@ -96,6 +107,7 @@ impl RetirementBlockers {
             && self.subscriptions == 0
             && !self.recovering
             && self.pending_background == 0
+            && !self.background_unconfirmed
             && !self.active_cron
             && !self.cron_unconfirmed
             && !self.durable_running
@@ -121,6 +133,7 @@ impl RetirementBlockers {
             "subscriptions": self.subscriptions,
             "recovering": self.recovering,
             "pendingBackground": self.pending_background,
+            "backgroundUnconfirmed": self.background_unconfirmed,
             "activeCron": self.active_cron,
             "cronUnconfirmed": self.cron_unconfirmed,
             "durableRunning": self.durable_running,
@@ -511,41 +524,44 @@ impl AcpSwarmService {
     /// Ask the host which background work it still owns before an idle close.
     ///
     /// A previous Turn can finish before a new observer, message or delivery
-    /// retry arrives. No live host may be retired on the strength of that snapshot.
-    async fn refresh_background_holders(&self, logical_id: &LogicalId) -> bool {
+    /// retry arrives. No live host may be retired on the strength of that snapshot;
+    /// the probe result is leased, transient failures back off, and unknown work is
+    /// never folded into a synthetic pending count.
+    async fn refresh_background_holders(&self, logical_id: &LogicalId) -> BackgroundGate {
         let Some(runtime) = self.slot_for(logical_id) else {
-            return true;
+            return BackgroundGate::Confirmed;
         };
         if runtime.pending_background() == 0 && !runtime.child.owns_host().await {
-            return true;
+            return BackgroundGate::Confirmed;
         }
-        match peri_time::timeout(
-            BACKGROUND_PROBE_TIMEOUT,
-            runtime.refresh_pending_background(),
-        )
-        .await
+        match runtime
+            .probe_background(tokio::time::Instant::now(), BACKGROUND_PROBE_TIMEOUT)
+            .await
         {
-            Ok(Ok(pending)) => {
+            BackgroundProbe::Confirmed(pending) => {
                 tracing::debug!(
                     logical_id = logical_id.as_str(),
                     pending,
                     "host-confirmed background work before an idle close"
                 );
-                return true;
+                BackgroundGate::Confirmed
             }
-            Ok(Err(error)) => tracing::warn!(
-                logical_id = logical_id.as_str(),
-                error = %error,
-                "could not read the host's background work; keeping the last snapshot"
-            ),
-            Err(_) => tracing::warn!(
-                logical_id = logical_id.as_str(),
-                timeout_ms =
-                    u64::try_from(BACKGROUND_PROBE_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
-                "the host did not answer the background probe; keeping the last snapshot"
-            ),
+            BackgroundProbe::Unconfirmed { attempts } => {
+                tracing::debug!(
+                    logical_id = logical_id.as_str(),
+                    attempts,
+                    "host background work unconfirmed; keeping the host without treating it as pending"
+                );
+                BackgroundGate::Unconfirmed
+            }
+            BackgroundProbe::Exhausted => {
+                tracing::error!(
+                    logical_id = logical_id.as_str(),
+                    "host background probe exhausted retries; escalating idle retirement"
+                );
+                BackgroundGate::Exhausted
+            }
         }
-        false
     }
 
     /// Idle retirement: no open turn, no background work, no Vault host.
@@ -561,10 +577,20 @@ impl AcpSwarmService {
         // Only the read-only preflight is cancellable. Once a host is taken out
         // of its slot the caller must receive its actual shutdown report.
         let probe = async {
-            let confirmed = self.refresh_background_holders(logical_id).await;
+            let gate = self.refresh_background_holders(logical_id).await;
             let mut blockers = self.retirement_blockers(logical_id, true).await?;
-            if !confirmed {
-                blockers.pending_background = blockers.pending_background.max(1);
+            match gate {
+                BackgroundGate::Confirmed => {}
+                BackgroundGate::Unconfirmed => blockers.background_unconfirmed = true,
+                BackgroundGate::Exhausted => {
+                    // 连续无法确认宿主后台工作：按最终升级处理，旧快照不再作为永久阻断。
+                    tracing::warn!(
+                        logical_id = logical_id.as_str(),
+                        stale_pending = blockers.pending_background,
+                        "escalating idle retirement despite unconfirmed background work"
+                    );
+                    blockers.pending_background = 0;
+                }
             }
             Ok::<_, SwarmError>(blockers)
         };

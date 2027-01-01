@@ -137,7 +137,7 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 
 ## 执行运行时（actor）
 
-- `actor/runtime/tasks.rs` 读取宿主的未结项数量及 `retained` 标志。`actor/service/retirement.rs` 在空闲回收前复查。任务数为零时，仍需保留存在在线收件责任或无法确认可关闭的实例。
+- `actor/runtime/tasks.rs` 读取宿主的未结项数量及 `retained` 标志。`actor/service/retirement.rs` 在空闲回收前复查；成功确认空闲后短期租约复用结果，探测失败不合成 `pendingBackground=1`，在重试预算内独立阻断并指数退避，连续失败达上限后升级关闭/刷新宿主。任务数为零时，仍需保留存在在线收件责任或无法确认可关闭的实例。
 - `actor/reader/frames.rs` 把本轮完成文本交给 `actor/reader/append.rs`。存储暂时不可用时按会话和原序号读回，逐行核对相同输出。确认未写入才按原身份补投一次。读取失败、内容冲突或无法证实成功时保留明确错误。回归用例见 `actor/reader_broadcast_test.rs`。
 
 - `bootstrap/modes.rs` 显式选择 `actor/runtime/capabilities.rs` 中的部署策略。启动和重附着共用 `actor/runtime/host_open.rs`。Cron 活动查询参与 `actor/service/retirement.rs` 的 Mini 空闲退役检查。

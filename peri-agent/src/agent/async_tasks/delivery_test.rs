@@ -85,7 +85,7 @@ async fn retry_after_failed_enqueue_still_lands_the_result_once() {
 }
 
 /// [回归] 入队失败必须撤销 Queued 接纳：同一 delivery ID 以不同放弃原因
-/// 重试时，不能被 fingerprint 校验永久拒绝；已接纳后的真正冲突仍然报错。
+/// 重试时，不能被 fingerprint 校验永久拒绝；已接纳后同源重投按既有忽略，生产来源不一致仍冲突。
 #[tokio::test]
 async fn retry_after_failed_enqueue_accepts_a_changed_body() {
     let session = TestSession::open().await;
@@ -121,12 +121,26 @@ async fn retry_after_failed_enqueue_accepts_a_changed_body() {
     assert_eq!(entries.len(), 1, "结果最终必须落库且只落一条");
     assert_eq!(entries[0].delivery_id, Some(delivery_id));
 
-    // 已成功接纳的同一 ID 仍是真正冲突：内容变化必须继续被拒绝。
+    // 已成功接纳的同一 ID 同源重投按既有忽略正文变化；生产来源不一致仍是身份冲突。
     let third = reminder_with_output("task-retry", "another abandonment reason");
-    let error = writable
+    writable
         .deliver(delivery_id, &third, MessageSource::McpNotification)
         .await
-        .expect_err("已接纳结果的正文变化必须保持冲突");
+        .expect("非严格来源的已接纳结果重投幂等忽略正文变化");
+    assert_eq!(
+        session
+            .queue()
+            .snapshot()
+            .await
+            .expect("the snapshot fixture result is required for this assertion")
+            .len(),
+        1,
+        "不得追加第二条结果"
+    );
+    let error = writable
+        .deliver(delivery_id, &third, MessageSource::ShellComplete)
+        .await
+        .expect_err("production source mismatch must conflict");
     assert!(
         error.contains("conflicting terminal result identity"),
         "{error}"

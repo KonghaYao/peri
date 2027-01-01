@@ -413,7 +413,7 @@ async fn remote_finalize_later_terminal_does_not_overwrite_the_first() {
         .await
         .unwrap();
 
-    let error = fixture
+    let late = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -423,11 +423,8 @@ async fn remote_finalize_later_terminal_does_not_overwrite_the_first() {
             super::terminal_input(MessageId::new(), "child failed"),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error.kind(), SessionResourceErrorKind::Conflict { .. }),
-        "先提交的终态已生效且新结果未落地: {error:?}"
-    );
+        .expect("已终态 child 的迟到结算成功 no-op");
+    assert_eq!(late.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("done".to_owned(), "idle".to_owned()),
@@ -579,7 +576,7 @@ async fn remote_finalize_target_equals_child_keeps_work_state() {
     );
 }
 
-/// 同 ID 结果已落地：冲突需要明确报告，不改写任何事实。
+/// 已终态 child 的重复/变化结果（含 panic 兜底）是成功 no-op，不改写任何事实。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn remote_finalize_is_idempotent_once_landed() {
@@ -614,11 +611,8 @@ async fn remote_finalize_is_idempotent_once_landed() {
             super::terminal_input(id, "panic B"),
         )
         .await
-        .unwrap_err();
-    assert!(matches!(
-        replay.kind(),
-        SessionResourceErrorKind::Conflict { .. }
-    ));
+        .expect("结果 ID 已落地时重复结算必须成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("done".to_owned(), "idle".to_owned()),
@@ -685,7 +679,7 @@ async fn remote_finalize_conflict_does_not_write_terminal_state() {
 
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_finalize_same_target_conflict_after_read_keeps_child_active() {
+async fn remote_finalize_same_target_history_after_read_keeps_child_active() {
     let fixture = super::fixture().await;
     let child = super::thread("other-thread");
     let target = super::thread("mq-thread");
@@ -697,7 +691,7 @@ async fn remote_finalize_same_target_conflict_after_read_keeps_child_active() {
         id.as_uuid(),
         target.as_str()
     ));
-    let error = fixture
+    let outcome = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -707,11 +701,12 @@ async fn remote_finalize_same_target_conflict_after_read_keeps_child_active() {
             super::terminal_input(id, "child done"),
         )
         .await
-        .unwrap_err();
-    assert!(matches!(
-        error.kind(),
-        SessionResourceErrorKind::Conflict { .. }
-    ));
+        .expect("非严格来源的同 ID 复用按已移交忽略");
+    assert_eq!(
+        outcome.disposition,
+        MqEnqueueDisposition::AlreadyHandedOff,
+        "历史已存在同 ID 时不得追加结果"
+    );
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("active".to_owned(), "working".to_owned())

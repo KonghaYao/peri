@@ -491,7 +491,7 @@ async fn automatic_retry_uses_original_delivery_identity_without_duplicate_queue
 }
 
 #[test]
-fn frozen_queue_route_rejects_conflicting_payload_or_source_without_waking() {
+fn frozen_queue_route_ignores_changed_payload_and_rejects_conflicting_source_without_waking() {
     let queue = MessageQueue::new();
     let mut wake = queue.subscribe_wake();
     let route =
@@ -512,14 +512,13 @@ fn frozen_queue_route_rejects_conflicting_payload_or_source_without_waking() {
     changed.output = "changed payload".into();
     let changed_reminder =
         crate::session::async_router::background_result_reminder(&changed, BgTaskKind::Agent);
-    assert!(route
+    route
         .accept(
             delivery_id,
             &changed_reminder,
-            MessageSource::SubAgentComplete
+            MessageSource::SubAgentComplete,
         )
-        .unwrap_err()
-        .contains("conflicting"));
+        .expect("非严格来源复用旧 ID 变化正文按既有忽略，不重复唤醒");
     assert!(route
         .accept(delivery_id, &reminder, MessageSource::ShellComplete)
         .unwrap_err()

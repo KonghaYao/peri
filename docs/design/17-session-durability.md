@@ -59,7 +59,7 @@
 
 冷恢复的 child 正常结束一次 Loop 后，若还有应收的后台结果或已获准的输入，宿主保留 `working`、已核验的收件人和原任务登记，释放当前执行。后续结果通过 MQ 启动新一轮。最后一轮结束且交付条件满足时，才向父级回报一次。取消、失败或达到上限时按实际结束原因收尾。父级在两次 Loop 之间取消委派时，宿主复核原登记后直接结算，无须等后台结果或调用模型。另一宿主暂持派发锁时，释放本地锁并延迟复查。[派发收尾](../../peri-acp/src/host/prompt_dispatch.rs) · [嵌套恢复测试](../../peri-acp/src/host/recovery_parent_binding_test.rs)
 
-后端在同一事务中提交 child 终态、工作意图、目标 MQ 的结果和适用的接收方意图。只有第一次接纳结果才结束当前执行。即便同一 child 已重新运行，重投旧结果也只核对原有身份和正文。没有结果的终态使用单独的原子端口。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs)
+后端在同一事务中提交 child 终态、工作意图、目标 MQ 的结果和适用的接收方意图。只有第一次接纳结果才结束当前执行。即便同一 child 已重新运行，重投旧结果也不能再次结束它。已终态 child 的重复或变化结算（含 panic 兜底）按既有成功 no-op 返回，不覆盖终态也不追加结果；结果 ID 属于别的 thread 时仍报告冲突。没有结果的终态使用单独的原子端口。[资源端口](../../peri-acp-types/src/session_resources/session_resources.rs)
 
 提交应答丢失时，在本次写入屏障内以原身份复核，无法确认时保留未决状态。短暂故障重试后仍未确认且父任务已登记时，由会话的投递队列保留原结果，按同一身份重试原子提交。身份冲突时不另写 MQ。未持久化的补投内容只在当前进程有效。[结果投递](../../peri-agent/src/session/subagent/terminal_settlement.rs)
 

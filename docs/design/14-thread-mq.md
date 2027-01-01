@@ -38,7 +38,7 @@
 
 草稿先进入待发区。Prompt 申请运行，普通 Steer 只在另有推理机会时随同选取。Force Steer 复用所选消息 ID，可以令尚未纳入它的旧请求失效。工具回执仍按整批提交，Stop 也不清空收件箱。
 
-首次接纳符合资格的输入时，存储在同一事务内更新活动线程的工作意图。新结果 B 即使在旧 Loop 的 Stop 之后到达也可以启动下一轮。重投 A 须核对 MQ 或历史里的同一事实，正文或输入所带的插件选择不一致时报告冲突。相同投递不再授予资格。入队时间仅参与排序。
+首次接纳符合资格的输入时，存储在同一事务内更新活动线程的工作意图。新结果 B 即使在旧 Loop 的 Stop 之后到达也可以启动下一轮。重投按来源区分严格性：只有 prompt+user_input 的稳定身份（ACP v2 幂等键）要求同 ID 正文与插件选择一致，不一致报告冲突；系统提醒、后台结果等来源复用旧 ID 时沿用已移交/既有忽略，不丢投递。相同投递不再授予资格。入队时间仅参与排序。
 
 ### 5.2 任务完成
 
@@ -52,7 +52,7 @@
 
 Receive 在读取前固定已选用户输入 ID。SQLite 和 PostgreSQL 先按这些 ID 排除未选草稿正文，保留其他来源。查询返回后再核对发送资格，防止并发撤销的旧选择被领取。Receive 在同一候选快照上分页。后续页还有本轮有效的 `HookStopIntent` 或待核对的 `mcp_dispatch_guard` 时，按顺序继续移交，先处理停止或核对派发结果，再决定是否进入 Reason。取消、预算保留与子 Agent 结算仍在每页生效。[Receive](../../peri-agent/src/agent/stages/receive.rs)
 
-Stop 可打断移交前的查询和空闲复查。已经进入原子移交的操作按存储结果结清，提交成功的输入只确认一次。存储按 thread、ID 和入队时间复核所选行。新记录写历史和删 MQ 同时生效；相同历史已存在只清 MQ。过期控制消息仅移出 MQ，身份冲突独立报告，不能当成成功消费。关闭停驻 child 时，非模型结算保留终态和未处理输入的处置记录。后端缺少原子端口时返回 `Unsupported`。[SQLite 实现](../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs) · [PostgreSQL 实现](../../peri-resources/src/sessions/remote/session_mq.rs)
+Stop 可打断移交前的查询和空闲复查。已经进入原子移交的操作按存储结果结清，提交成功的输入只确认一次。存储按 thread、ID 和入队时间复核所选行。新记录写历史和删 MQ 同时生效；相同历史已存在只清 MQ，严格来源（prompt+user_input）正文/选择不一致才是身份冲突并删待发行不写历史，其它来源按已移交忽略。过期控制消息仅移出 MQ，身份冲突独立报告，不能当成成功消费。关闭停驻 child 时，非模型结算保留终态和未处理输入的处置记录。后端缺少原子端口时返回 `Unsupported`。[SQLite 实现](../../peri-resources/src/sessions/sqlite_store/session_data/mq.rs) · [PostgreSQL 实现](../../peri-resources/src/sessions/remote/session_mq.rs)
 
 ## 6. 展示和唤醒
 
