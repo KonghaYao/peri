@@ -462,7 +462,7 @@ async fn stop_during_yield_never_restarts_the_request_or_cancels_the_job() {
 }
 
 #[tokio::test]
-async fn protected_overflow_never_starts_a_worker_or_a_primary_request() {
+async fn protected_overflow_admits_the_primary_request_without_starting_a_worker() {
     let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
     ctx.session
         .transcript
@@ -474,11 +474,12 @@ async fn protected_overflow_never_starts_a_worker_or_a_primary_request() {
         .write()
         .append(BaseMessage::human("large constraint ".repeat(2000)));
     let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
-    assert!(
-        matches!(result, LoopResult::Error(AgentError::CompactBlocked { .. })),
-        "{result:?}"
-    );
-    assert!(main.requests.lock().is_empty());
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]
+        .iter()
+        .any(|message| message.content().contains("large constraint")));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
     assert!(ctx.session.transcript.read().get(id).is_some());
 }
@@ -499,11 +500,23 @@ async fn failure_does_not_restart_the_same_generation() {
         ),
         "{result:?}"
     );
-    assert!(matches!(
-        step(&ctx).await,
-        Err(AgentError::CompactBlocked { .. })
-    ));
+    assert!(step(&ctx).await.is_ok_and(|compacted| !compacted));
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     assert!(main.requests.lock().is_empty());
+    ctx.session
+        .queue
+        .push_async(QueuedMessage::prompt(
+            MessageSource::UserInput,
+            BaseMessage::human("continue after failed summary"),
+        ))
+        .await;
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]
+        .iter()
+        .any(|message| message.content().contains("large background")));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     assert!(ctx.session.transcript.read().get(id).is_some());
 }
@@ -928,7 +941,8 @@ async fn adjacent_ranges_shrink_in_order_without_pinning_the_first_as_an_anchor(
 }
 
 #[tokio::test]
-async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_failed_retry() {
+async fn repeated_final_projection_overflow_reuses_the_same_job_and_admits_without_restarting_failed_retry(
+) {
     let (_bound, ctx, main, worker, _) = make_scenario(usize::MAX, false).await;
     ctx.session
         .transcript
@@ -937,7 +951,7 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_fail
     worker.paused.store(true, Ordering::SeqCst);
     for _ in 0..2 {
         assert!(matches!(
-            super::guard_final_request(&ctx, 4_100),
+            super::admit_final_request(&ctx, 4_100),
             Err(AgentError::CompactPending)
         ));
     }
@@ -948,10 +962,7 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_fail
     worker.paused.store(false, Ordering::SeqCst);
     complete(&ctx, &worker).await;
     assert!(!step(&ctx).await.unwrap());
-    assert!(matches!(
-        super::guard_final_request(&ctx, 4_100),
-        Err(AgentError::CompactBlocked { .. })
-    ));
+    assert!(super::admit_final_request(&ctx, 4_100).is_ok());
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
         2,

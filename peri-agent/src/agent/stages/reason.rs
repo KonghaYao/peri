@@ -103,7 +103,7 @@ pub(super) async fn run_reason_with_admission(
         0
     };
     ctx.compact.token_tracker.write().bind_prompt_suffix(suffix);
-    super::compact::guard_final_request(ctx, request_estimate)?;
+    super::compact::admit_final_request(ctx, request_estimate)?;
     ctx.compact
         .token_tracker
         .write()

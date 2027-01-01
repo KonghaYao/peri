@@ -778,7 +778,7 @@ fn _legacy_hint_is_recognized(legacy: &str) -> bool {
 }
 
 #[tokio::test]
-async fn legacy_recovery_annotation_cannot_push_the_final_request_past_the_window() {
+async fn legacy_recovery_annotation_past_the_window_is_admitted_to_the_provider() {
     let mut history = MessageTranscript::new();
     let body = format!(
         "{}\nlegacy task",
@@ -797,11 +797,16 @@ async fn legacy_recovery_annotation_cannot_push_the_final_request_past_the_windo
         has_tool_calls: false,
     })
     .await;
-    assert!(matches!(result,
-        Err(crate::error::AgentError::CompactBlocked { input_tokens, available, .. })
-            if input_tokens > available && available == initial + 1
-    ));
-    assert_eq!(fixture.llm.calls.load(Ordering::SeqCst), 0);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(fixture.llm.calls.load(Ordering::SeqCst), 1);
+    let request = last_request(&fixture);
+    let text = request_text(&request);
+    assert!(text.contains("legacy task"));
+    assert!(text.contains(crate::agent::compact_v2::STALE_RECOVERY_HINT_CORRECTION));
+    assert!(
+        crate::agent::token::estimate_request_tokens(&request.messages, &[]) > initial + 1,
+        "annotation must push the request past the configured window"
+    );
     assert!(fixture
         .ctx
         .session

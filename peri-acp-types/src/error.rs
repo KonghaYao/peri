@@ -158,13 +158,6 @@ pub enum AgentError {
     #[error("request yielded for asynchronous compaction")]
     CompactPending,
 
-    #[error("Context requires {input_tokens} input tokens, but only {available} are available. {reason} Original history was retained. Reduce the input or choose a larger context window.")]
-    CompactBlocked {
-        input_tokens: u64,
-        available: u64,
-        reason: &'static str,
-    },
-
     #[error("Async Compact requires LLM instance")]
     CompactNoLlm,
 
@@ -585,7 +578,6 @@ impl AgentError {
             Self::SerializationError(_) => "serialization",
             Self::Interrupted => "interrupted",
             Self::CompactPending => "compact_pending",
-            Self::CompactBlocked { .. } => "compact_blocked",
             Self::CompactNoLlm => "compact_no_llm",
             Self::CompactSummaryBudgetInvalid { .. } => "compact_summary_budget_invalid",
             Self::CompactIncompleteResponse { .. } => "compact_incomplete_response",

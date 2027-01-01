@@ -66,19 +66,11 @@ fn target_tokens(ctx: &StageContext, config: &CompactConfig) -> Option<u64> {
     Some((window as f64 * ratio).floor() as u64)
 }
 
-fn blocked(ctx: &StageContext, reason: &'static str) -> AgentError {
-    let (input_tokens, available) = pressure(ctx);
-    AgentError::CompactBlocked {
-        input_tokens,
-        available,
-        reason,
-    }
-}
-
 /// Recovery annotations are rebuilt after tool permissions are pinned. They
-/// can make the final projection larger than the cached history. Never let
-/// that request cross provider admission before the same compact gate runs.
-pub(crate) fn guard_final_request(ctx: &StageContext, estimate: u64) -> AgentResult<()> {
+/// can make the final projection larger than the cached history. When that
+/// request exceeds the input budget, schedule an asynchronous reduction and
+/// yield to it; otherwise admit the request so the provider reports the error.
+pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentResult<()> {
     let (_, available) = pressure(ctx);
     if available == u64::MAX {
         return Ok(());
@@ -113,11 +105,12 @@ pub(crate) fn guard_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
             return Err(AgentError::CompactPending);
         }
     }
-    Err(AgentError::CompactBlocked {
+    tracing::warn!(
         input_tokens,
         available,
-        reason: "The final request, including recovery instructions, exceeds the input budget. No safe reduction is available.",
-    })
+        "final request exceeds the input budget without a safe reduction; forwarding to the provider"
+    );
+    Ok(())
 }
 
 pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<CompactOutput> {
@@ -137,7 +130,11 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
         .filter(|c| c.auto_compact_enabled)
     else {
         if over {
-            return Err(blocked(ctx, "Automatic compaction is unavailable."));
+            tracing::warn!(
+                tokens,
+                available,
+                "request exceeds the input budget with automatic compaction disabled; forwarding to the provider"
+            );
         }
         return Ok(CompactOutput { compacted: false });
     };
@@ -210,10 +207,11 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
             if scheduled {
                 return Err(AgentError::CompactPending);
             }
-            return Err(blocked(
-                ctx,
-                "No safe, smaller history segment is available. Pending inputs and protected evidence cannot be removed.",
-            ));
+            tracing::warn!(
+                tokens,
+                available,
+                "request exceeds the input budget without a safe, smaller history segment; forwarding to the provider"
+            );
         }
     }
     Ok(CompactOutput { compacted: false })
@@ -235,10 +233,11 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
         .filter(|c| c.auto_compact_enabled)
     else {
         if over {
-            return Err(blocked(
-                ctx,
-                "The request still exceeds the budget and no further safe reduction is available.",
-            ));
+            tracing::warn!(
+                tokens,
+                available,
+                "request still exceeds the input budget with automatic compaction disabled; forwarding to the provider"
+            );
         }
         return Ok(());
     };
@@ -272,10 +271,11 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
         }
     }
     if over {
-        return Err(blocked(
-            ctx,
-            "The request still exceeds the budget and no further safe reduction is available.",
-        ));
+        tracing::warn!(
+            tokens,
+            available,
+            "request still exceeds the input budget without a further safe reduction; forwarding to the provider"
+        );
     }
     Ok(())
 }

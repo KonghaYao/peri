@@ -1,4 +1,5 @@
-//! Over-budget requests yield to one worker, or fail without losing evidence.
+//! Over-budget requests yield while a safe segment can reduce them, and
+//! otherwise admit the request for the provider.
 mod compact_support;
 
 use compact_support::{step, Scenario};
@@ -34,7 +35,7 @@ async fn hard_limit_reuses_the_in_flight_worker_then_admits_the_smaller_view() {
 }
 
 #[tokio::test]
-async fn protected_overflow_cannot_be_rescued_by_erasing_the_only_safe_segment() {
+async fn protected_overflow_is_admitted_without_starting_a_worker_or_erasing_the_safe_segment() {
     let scenario = Scenario::default();
     let ctx = scenario.attempt(2_000);
     let history = scenario.session.transcript();
@@ -44,11 +45,7 @@ async fn protected_overflow_cannot_be_rescued_by_erasing_the_only_safe_segment()
     ];
     history.write().append_batch(original.clone());
     for _ in 0..2 {
-        let error = step(&ctx).await.unwrap_err();
-        assert!(
-            matches!(error, AgentError::CompactBlocked { input_tokens, available, .. }
-            if input_tokens > available && available > 0)
-        );
+        assert!(!step(&ctx).await.unwrap());
     }
     assert_eq!(scenario.calls(), 0);
     assert_eq!(

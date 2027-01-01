@@ -1,4 +1,4 @@
-//! The async scheduler cannot bypass a hard input limit when no worker can run.
+//! Over-budget requests without a safe segment are admitted for the provider.
 
 use peri_agent::agent::stages::{compact::run_compact, CompactInput, StageContext};
 use peri_agent::agent::{CompactConfig, ContextBudget};
@@ -30,7 +30,7 @@ fn step(context: &StageContext) -> CompactInput {
 }
 
 #[tokio::test]
-async fn overflow_cannot_erase_a_protected_input_or_fall_back_to_a_sync_summary() {
+async fn overflow_keeps_a_protected_input_and_falls_back_to_no_sync_summary() {
     for enabled in [false, true] {
         let ctx = stage(enabled);
         let message = BaseMessage::human("preserve my instructions".repeat(1024));
@@ -42,10 +42,7 @@ async fn overflow_cannot_erase_a_protected_input_or_fall_back_to_a_sync_summary(
             .visible_model_messages()
             .unwrap();
         for _ in 0..2 {
-            let error = run_compact(step(&ctx)).await.unwrap_err();
-            assert!(matches!(error, AgentError::CompactBlocked {
-                input_tokens, available, reason
-            } if input_tokens > available && !reason.is_empty()));
+            assert!(!run_compact(step(&ctx)).await.unwrap().compacted);
             let transcript = ctx.session.transcript.read();
             assert_eq!(
                 transcript.compact_protected_ids(),

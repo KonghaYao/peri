@@ -6,7 +6,7 @@ pub(crate) mod pending;
 pub(super) mod runtime;
 
 pub use compact_stage::run_compact;
-pub(crate) use compact_stage::{guard_final_request, run_compact_core};
+pub(crate) use compact_stage::{admit_final_request, run_compact_core};
 pub use pending::PendingCompact;
 
 #[path = "context_pressure.rs"]
