@@ -73,7 +73,14 @@ impl TransportEventSink {
                 instance_id: instance_id.clone(),
                 subagent_failure: subagent_failure.clone(),
             }),
+            ExecutorEvent::CompactScheduled { strategy, .. } => Some(AcpEvent::CompactScheduled {
+                strategy: to_serde_str(strategy),
+            }),
             ExecutorEvent::CompactStarted { .. } => Some(AcpEvent::CompactStarted),
+            ExecutorEvent::CompactEnded { strategy, outcome } => Some(AcpEvent::CompactEnded {
+                strategy: to_serde_str(strategy),
+                outcome: to_serde_str(outcome),
+            }),
             ExecutorEvent::CompactCompleted {
                 summary,
                 messages,

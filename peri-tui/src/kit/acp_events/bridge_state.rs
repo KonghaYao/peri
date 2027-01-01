@@ -347,6 +347,16 @@ impl BridgeState {
     /// 禁止直接 push committed。
     pub fn inject_system_note(&mut self, text: String, level: TuiNoteLevel) {
         let content_hash = crate::kit::tui_render_unit::tui_hash_str(&text);
+        self.inject_system_note_with_hash(text, level, content_hash);
+    }
+
+    /// 注入带显式内容哈希的 SystemNote；供有稳定展示身份的瞬态状态行使用。
+    pub(crate) fn inject_system_note_with_hash(
+        &mut self,
+        text: String,
+        level: TuiNoteLevel,
+        content_hash: u64,
+    ) {
         self.current_turn
             .push_system_note(text, level, content_hash);
         self.publish_barrier();
@@ -509,7 +519,11 @@ pub(crate) fn dispatch_for_bridge(
 
         // ── §4.8 Agent Event Extensions ──
         StepCommitted { steps, .. } => turn::handle_step_committed(state, *steps),
+        CompactScheduled { strategy } => compact::handle_compact_scheduled(state, strategy),
         CompactStarted => compact::handle_compact_started(state),
+        CompactEnded { strategy, outcome } => {
+            compact::handle_compact_ended(state, strategy, outcome)
+        }
         CompactCompleted {
             summary,
             trigger,

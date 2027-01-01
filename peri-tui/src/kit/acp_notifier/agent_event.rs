@@ -53,7 +53,13 @@ pub(super) fn decode_agent_event(event: AcpEvent) -> Option<AcpEventData> {
         AcpEvent::StepCommitted { messages, steps } => {
             Some(AcpEventData::StepCommitted { messages, steps })
         }
+        AcpEvent::CompactScheduled { strategy } => {
+            Some(AcpEventData::CompactScheduled { strategy })
+        }
         AcpEvent::CompactStarted => Some(AcpEventData::CompactStarted),
+        AcpEvent::CompactEnded { strategy, outcome } => {
+            Some(AcpEventData::CompactEnded { strategy, outcome })
+        }
         AcpEvent::CompactCompleted {
             summary,
             messages,
@@ -271,6 +277,26 @@ mod tests {
         assert!(matches!(
             AcpEventData::decode(&["turn", "suspended"].join("-"), serde_json::Value::Null),
             AcpEventData::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn compact_lifecycle_events_decode_to_kit_events() {
+        let scheduled = decode_agent_event(AcpEvent::CompactScheduled {
+            strategy: "async".into(),
+        });
+        assert!(matches!(
+            scheduled,
+            Some(AcpEventData::CompactScheduled { strategy }) if strategy == "async"
+        ));
+        let ended = decode_agent_event(AcpEvent::CompactEnded {
+            strategy: "async".into(),
+            outcome: "interrupted".into(),
+        });
+        assert!(matches!(
+            ended,
+            Some(AcpEventData::CompactEnded { strategy, outcome })
+                if strategy == "async" && outcome == "interrupted"
         ));
     }
 

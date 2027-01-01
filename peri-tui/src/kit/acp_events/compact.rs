@@ -1,15 +1,126 @@
-//! Compact event handlers — CompactStarted, CompactCompleted.
+//! Compact event handlers — CompactScheduled, CompactStarted, CompactEnded,
+//! CompactCompleted.
+//!
+//! The background summary lifecycle is represented in the message stream by a
+//! transient system note ("Compressing context…"). It is keyed by a stable
+//! marker hash rather than the localized text so replacement/removal also works
+//! after locale switches or once the note has been archived into `committed`
+//! across a turn boundary.
 
 use super::{BridgeState, SessionPhase};
 
 use crate::i18n;
-use crate::kit::tui_render_unit::TuiNoteLevel;
+use crate::kit::tui_render_unit::{TuiNoteLevel, TuiRenderUnit};
 use fluent_bundle::FluentValue;
+use std::sync::OnceLock;
+
+/// Stable identity of the transient compacting note (not its display text).
+fn compacting_note_hash() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| crate::kit::tui_render_unit::tui_hash_str("\0peri/compact/compressing"))
+}
+
+fn compacting_note_text() -> String {
+    i18n::tr("app-compact-compressing")
+}
+
+fn has_compacting_note(state: &BridgeState) -> bool {
+    let hash = compacting_note_hash();
+    state.current_turn.has_system_note_by_hash(hash)
+        || state.committed.iter().any(
+            |unit| matches!(unit, TuiRenderUnit::TuiSystemNote(note) if note.content_hash == hash),
+        )
+}
+
+/// Ensure the compacting row is present in the current turn. Returns whether
+/// a new note was inserted.
+pub(super) fn push_compacting_note(state: &mut BridgeState) -> bool {
+    if has_compacting_note(state) {
+        return false;
+    }
+    state.current_turn.push_system_note(
+        compacting_note_text(),
+        TuiNoteLevel::Info,
+        compacting_note_hash(),
+    );
+    true
+}
+
+pub(super) fn handle_compact_scheduled(state: &mut BridgeState, strategy: &str) {
+    tracing::info!(%strategy, "bridge: CompactScheduled");
+    if push_compacting_note(state) {
+        state.publish_barrier();
+        super::render::push_acp_state(state);
+    }
+}
 
 pub(super) fn handle_compact_started(state: &mut BridgeState) {
     tracing::info!("bridge: CompactStarted");
     state.phase = SessionPhase::PromptRunning;
     super::render::push_acp_state(state);
+}
+
+pub(super) fn handle_compact_ended(state: &mut BridgeState, strategy: &str, outcome: &str) {
+    tracing::info!(%strategy, %outcome, "bridge: CompactEnded");
+    if clear_compacting_note(state) {
+        state.publish_barrier();
+        super::render::push_acp_state(state);
+    }
+}
+
+/// Remove the transient compacting row from the live turn or committed history.
+pub(super) fn clear_compacting_note(state: &mut BridgeState) -> bool {
+    let hash = compacting_note_hash();
+    let mut removed = state.current_turn.remove_system_note_by_hash(hash);
+
+    let slots: Vec<usize> = state
+        .committed
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, unit)| match unit {
+            TuiRenderUnit::TuiSystemNote(note) if note.content_hash == hash => Some(slot),
+            _ => None,
+        })
+        .collect();
+    if slots.is_empty() {
+        return removed;
+    }
+    // 关闭窗口时 legacy 分页区间占用的槽位属于页面条目，不能单独移除。
+    let legacy_ranges = (!state.window.is_enabled())
+        .then(crate::kit::history_paging::legacy_slot_ranges)
+        .unwrap_or_default();
+    let in_legacy_span = |slot: usize| {
+        legacy_ranges
+            .iter()
+            .any(|(start, len)| slot >= *start && slot < start.saturating_add(*len))
+    };
+    let mut committed_changed = false;
+    for slot in slots.into_iter().rev() {
+        if in_legacy_span(slot) || !state.window.remove_unmapped_display_slot(slot) {
+            continue;
+        }
+        state.committed.remove(slot);
+        committed_changed = true;
+        if !state.window.is_enabled() {
+            crate::kit::history_paging::shift_spans_after_slot_removal(slot);
+        }
+        removed = true;
+    }
+    if committed_changed {
+        state.folded_history.invalidate();
+        super::render::invalidate_structural_caches();
+        if state.window.is_enabled() {
+            crate::kit::history_paging::sync_spans_from_window(&state.window);
+        }
+        crate::kit::atoms::FOCUSED_ENTRY.set(None);
+        let epoch = crate::kit::atoms::STRUCTURAL_EPOCH.get().saturating_add(1);
+        crate::kit::atoms::STRUCTURAL_EPOCH.set(epoch);
+    }
+    removed
+}
+
+pub(super) fn is_compacting_note_only(turn: &crate::kit::acp_types::CurrentTurn) -> bool {
+    turn.is_empty_or_only_system_note(compacting_note_hash())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +147,9 @@ pub(super) fn handle_compact_completed(
     if trigger == "manual" {
         state.compact_just_completed = true;
     }
+
+    // 完成事件替换压缩中行；若旧端未发 CompactScheduled，清理是 no-op。
+    clear_compacting_note(state);
 
     let (type_key, detail_key) = match strategy {
         "async" => ("app-note-compact-type-async", "app-note-compact-detail"),

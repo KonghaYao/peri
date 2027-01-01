@@ -439,6 +439,8 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     if state.current_turn.has_unprojected_changes() {
         acp_events::push_view_models(state);
     }
+    // 复位后的状态必须同步回 ACP_STATE，避免旧会话的 loading/计数残留。
+    acp_events::render::push_acp_state(state);
     old
 }
 

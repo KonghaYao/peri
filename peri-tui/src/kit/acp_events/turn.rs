@@ -220,8 +220,9 @@ pub(super) fn handle_turn_interrupted(
     // 撤销本次用户气泡 + 恢复文本到输入框。
     // 仅当有 last_submitted_text 时才执行（正常情况下 LocalUserBubble 已到达；
     // [Slice 3] loading 提交只入队不发气泡，不设置 last_submitted_text——
-    // 回滚不会误恢复排队中的输入）。
-    if state.current_turn.is_empty() && state.last_submitted_text.is_some() {
+    // 回滚不会误恢复排队中的输入）。后台压缩的瞬态提示不算 AI 产出。
+    let keep_compacting = super::compact::is_compacting_note_only(&state.current_turn);
+    if (state.current_turn.is_empty() || keep_compacting) && state.last_submitted_text.is_some() {
         let restore_text = state
             .last_submitted_text
             .take()
@@ -244,6 +245,9 @@ pub(super) fn handle_turn_interrupted(
         // 行为对齐；stale 判定靠代际/request_id，不依赖本分支）。
         super::render::drain_input_buffer();
         state.current_turn = CurrentTurn::new();
+        if keep_compacting {
+            super::compact::push_compacting_note(state);
+        }
         state.last_pushed_text_len = 0;
         state.last_pushed_reasoning_len = 0;
         state.variant = 0;

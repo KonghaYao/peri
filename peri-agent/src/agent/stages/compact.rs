@@ -15,3 +15,7 @@ pub(super) mod context_pressure;
 #[cfg(test)]
 #[path = "compact_retry_test.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "compact_scheduled_test.rs"]
+mod compact_scheduled_tests;

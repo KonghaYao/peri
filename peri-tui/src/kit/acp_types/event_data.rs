@@ -342,8 +342,22 @@ pub enum AcpEventData {
         steps: usize,
     },
 
-    /// `"compact-started"` — 上下文压缩开始。
+    /// `"compact-scheduled"` — 后台异步摘要已调度成功并开始生成。
+    CompactScheduled {
+        /// 实际采用的压缩策略（wire string）。
+        strategy: String,
+    },
+
+    /// `"compact-started"` — 上下文压缩开始（进入提交发布阶段）。
     CompactStarted,
+
+    /// `"compact-ended"` — 压缩未提交结束（失败/取消/延后），清除压缩中状态。
+    CompactEnded {
+        /// 实际采用的压缩策略（wire string）。
+        strategy: String,
+        /// 结束语义（wire string）。
+        outcome: String,
+    },
 
     /// `"compact-completed"` — 上下文压缩完成（状态重建信号 + 展示信息）。
     CompactCompleted {

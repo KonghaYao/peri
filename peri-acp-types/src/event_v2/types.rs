@@ -339,7 +339,20 @@ pub enum ObserveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    /// Compact 阶段开始
+    /// 后台异步摘要任务已调度成功并开始生成。
+    ///
+    /// 与发布阶段的 [`Self::CompactStarted`] 区分：一次异步压缩先在调度成功时
+    /// 发本事件，随后在真正提交发布时发 `CompactStarted`，最终以
+    /// `MessagesCompacted` 或 `CompactEnded` 收尾。复用已有在途任务、取消或
+    /// 无法选出安全区间时不发本事件。
+    CompactScheduled {
+        attempt_id: AttemptId,
+        agent_id: AgentId,
+        step: usize,
+        /// 当前策略为 Async，历史事件可携带旧策略。
+        strategy: crate::event::CompactStrategy,
+    },
+    /// Compact 阶段开始（进入提交发布阶段）
     CompactStarted {
         attempt_id: AttemptId,
         agent_id: AgentId,
@@ -347,11 +360,12 @@ pub enum ObserveEvent {
         /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
     },
-    /// Compact 阶段结束（无变更发生的结束路径专用，与 `CompactStarted` 成对）。
+    /// Compact 阶段结束（无变更发生的结束路径专用）。
     ///
     /// S1.4：cancel 且未提交变更时不能 emit `MessagesCompacted`（那会误导遥测
     /// 以为压缩发生了），需要独立的结束观测闭合 span。仅"确有压缩变更"的路径
-    /// emit `MessagesCompacted`。
+    /// emit `MessagesCompacted`。也可作为后台摘要调度后未提交的终态（失败/取消），
+    /// 与 `CompactScheduled` 配对关闭客户端的压缩中状态。
     CompactEnded {
         attempt_id: AttemptId,
         agent_id: AgentId,
@@ -498,6 +512,7 @@ impl ObserveEvent {
         match self {
             Self::LlmCallStart { attempt_id, .. }
             | Self::LlmCallEnd { attempt_id, .. }
+            | Self::CompactScheduled { attempt_id, .. }
             | Self::CompactStarted { attempt_id, .. }
             | Self::CompactEnded { attempt_id, .. }
             | Self::MessagesCompacted { attempt_id, .. }
@@ -517,6 +532,7 @@ impl ObserveEvent {
         match self {
             Self::LlmCallStart { agent_id, .. }
             | Self::LlmCallEnd { agent_id, .. }
+            | Self::CompactScheduled { agent_id, .. }
             | Self::CompactStarted { agent_id, .. }
             | Self::CompactEnded { agent_id, .. }
             | Self::MessagesCompacted { agent_id, .. }

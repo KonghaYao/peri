@@ -168,6 +168,8 @@ impl UnifiedLangfuseEvent {
             | ExecutorEvent::StateSnapshotMeta { .. }
             | ExecutorEvent::SubagentStarted { .. }
             | ExecutorEvent::SubagentStopped { .. }
+            | ExecutorEvent::CompactScheduled { .. }
+            | ExecutorEvent::CompactEnded { .. }
             | ExecutorEvent::BackgroundTaskCompleted(_)
             | ExecutorEvent::MessageAdded(_)
             | ExecutorEvent::StateSnapshot(_)
