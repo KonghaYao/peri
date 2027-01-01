@@ -6,18 +6,54 @@ const BASE_URL = (process.env.LANGFUSE_HOST || process.env.LANGFUSE_BASE_URL || 
 const PUBLIC_KEY = process.env.LANGFUSE_PUBLIC_KEY || "";
 const SECRET_KEY = process.env.LANGFUSE_SECRET_KEY || "";
 
+const MAX_OBSERVATION_LIMIT = 1000;
+const DEFAULT_MAX_OBSERVATION_PAGES = 20;
+const MAX_RATE_LIMIT_RETRIES = 3;
+
+/** Observations API v2 字段组：分析所需字段，不含 input/output 正文。 */
+export const OBSERVATION_FIELDS = "core,basic,time,metadata,model,usage,prompt,metrics,trace_context";
+/** 需要读取 generation input 的脚本（trace-messages / prompt-breakdown）显式追加 io。 */
+export const OBSERVATION_FIELDS_WITH_IO = `${OBSERVATION_FIELDS},io`;
+const TRACE_DISCOVERY_FIELDS = "core,basic,trace_context";
+
+export function parseRetryAfter(value: string | null, now = Date.now()): number {
+  if (!value) return 5000;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1000, 120_000);
+  const timestamp = Date.parse(value);
+  if (Number.isFinite(timestamp)) return Math.min(Math.max(0, timestamp - now), 120_000);
+  return 5000;
+}
+
+function sleep(waitMs: number) {
+  return new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+}
+
 export async function api(path: string) {
   if (!BASE_URL || !PUBLIC_KEY || !SECRET_KEY) {
     throw new Error("Missing LANGFUSE_HOST/PUBLIC_KEY/SECRET_KEY env vars");
   }
   const authHeader = `Basic ${btoa(`${PUBLIC_KEY}:${SECRET_KEY}`)}`;
-  const res = await fetch(`${BASE_URL}${path}`, {
-    headers: { Authorization: authHeader, "Content-Type": "application/json" },
-  });
-  if (!res.ok) throw new Error(`API ${path}: HTTP ${res.status}`);
-  const contentType = res.headers.get("content-type") || "";
-  if (!contentType.toLowerCase().includes("application/json")) throw new Error(`API ${path}: expected JSON response`);
-  return res.json();
+  const endpoint = path.split("?")[0];
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`${BASE_URL}${path}`, {
+      headers: { Authorization: authHeader, "Content-Type": "application/json" },
+    });
+    if (res.status === 429 && attempt < MAX_RATE_LIMIT_RETRIES) {
+      const retryAfter = res.headers.get("retry-after");
+      const waitMs = parseRetryAfter(retryAfter);
+      console.error(`Langfuse rate limited (HTTP 429) on ${endpoint}; waiting ${Math.ceil(waitMs / 1000)}s${retryAfter ? ` (retry-after: ${retryAfter})` : ""}...`);
+      await sleep(waitMs);
+      continue;
+    }
+    if (!res.ok) {
+      const retryAfter = res.headers.get("retry-after");
+      throw new Error(`API ${path}: HTTP ${res.status}${res.status === 429 && retryAfter ? ` (retry-after: ${retryAfter})` : ""}`);
+    }
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.toLowerCase().includes("application/json")) throw new Error(`API ${path}: expected JSON response`);
+    return res.json();
+  }
 }
 
 const MAX_TRACE_LIMIT = 100;
@@ -26,9 +62,101 @@ export function clampTraceLimit(value: number, fallback = 50) {
   return Number.isInteger(value) && value > 0 ? Math.min(value, MAX_TRACE_LIMIT) : fallback;
 }
 
-export async function fetchTraces(limit: number) {
-  const data = await api(`/api/public/traces?limit=${clampTraceLimit(limit)}`);
-  return (data.data || []) as any[];
+export function clampObservationLimit(value: number, fallback = MAX_OBSERVATION_LIMIT) {
+  return Number.isInteger(value) && value > 0 ? Math.min(value, MAX_OBSERVATION_LIMIT) : fallback;
+}
+
+export interface ObservationQuery {
+  traceId?: string;
+  sessionId?: string;
+  userId?: string;
+  fromStartTime?: string;
+  toStartTime?: string;
+  type?: string;
+  level?: string;
+  name?: string;
+  cursor?: string;
+  limit?: number;
+  fields?: string;
+  filter?: unknown[];
+  isRootObservation?: boolean;
+}
+
+export function buildObservationParams(query: ObservationQuery): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("limit", String(clampObservationLimit(query.limit ?? MAX_OBSERVATION_LIMIT)));
+  if (query.fields) params.set("fields", query.fields);
+  if (query.cursor) params.set("cursor", query.cursor);
+  if (query.traceId) params.set("traceId", query.traceId);
+  if (query.sessionId) params.set("sessionId", query.sessionId);
+  if (query.userId) params.set("userId", query.userId);
+  if (query.fromStartTime) params.set("fromStartTime", query.fromStartTime);
+  if (query.toStartTime) params.set("toStartTime", query.toStartTime);
+  if (query.type) params.set("type", query.type);
+  if (query.level) params.set("level", query.level);
+  if (query.name) params.set("name", query.name);
+  if (query.isRootObservation !== undefined) params.set("isRootObservation", String(query.isRootObservation));
+  if (query.filter?.length) params.set("filter", JSON.stringify(query.filter));
+  return params;
+}
+
+async function fetchObservationPages(query: ObservationQuery, maxPages: number) {
+  const observations: any[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  let truncated = false;
+  for (;;) {
+    if (pages >= maxPages) {
+      truncated = true;
+      break;
+    }
+    const data = await api(`/api/public/v2/observations?${buildObservationParams({ ...query, cursor }).toString()}`);
+    pages++;
+    observations.push(...((data.data || []) as any[]));
+    // 空页仍可能带 cursor（官方游标契约），只按 meta.cursor 是否缺席判定结束。
+    cursor = typeof data.meta?.cursor === "string" && data.meta.cursor ? data.meta.cursor : undefined;
+    if (!cursor) break;
+  }
+  return { observations, pages, truncated };
+}
+
+export function sortObservationsChronologically(observations: any[]) {
+  return observations
+    .map((observation, index) => ({ observation, index }))
+    .sort((left, right) => {
+      const leftTime = Date.parse(left.observation?.startTime || "");
+      const rightTime = Date.parse(right.observation?.startTime || "");
+      const leftValue = Number.isFinite(leftTime) ? leftTime : Number.MAX_SAFE_INTEGER;
+      const rightValue = Number.isFinite(rightTime) ? rightTime : Number.MAX_SAFE_INTEGER;
+      return leftValue - rightValue || left.index - right.index;
+    })
+    .map((entry) => entry.observation);
+}
+
+export async function fetchObservations(traceId: string, fields = OBSERVATION_FIELDS, maxPages = 100) {
+  const { observations, truncated } = await fetchObservationPages({ traceId, fields }, maxPages);
+  if (truncated) {
+    throw new Error(`Observation fetch for trace ${traceId} was truncated after ${maxPages} pages; use \`bunx langfuse-cli api observations list --trace-id ${traceId} --all --fields ${fields} --json\` for the full set.`);
+  }
+  // v2 始终按 startTime 倒序返回；分析脚本按轮次/上下文增长解释顺序，这里恢复为时间正序。
+  return sortObservationsChronologically(observations);
+}
+
+export async function fetchObservationRows(query: ObservationQuery, maxPages = DEFAULT_MAX_OBSERVATION_PAGES) {
+  const { observations, truncated } = await fetchObservationPages(query, maxPages);
+  if (truncated) {
+    throw new Error(`Observation query was truncated after ${maxPages} pages; narrow the query with --from/--to or use \`bunx langfuse-cli api observations list --all --max-items N --json\` for the full set.`);
+  }
+  return sortObservationsChronologically(observations);
+}
+
+export async function fetchObservationById(observationId: string, fields = OBSERVATION_FIELDS_WITH_IO) {
+  const { observations } = await fetchObservationPages({
+    limit: 1,
+    fields,
+    filter: [{ type: "string", column: "id", operator: "=", value: observationId }],
+  }, 1);
+  return observations[0] as any;
 }
 
 export interface TraceFilter {
@@ -41,53 +169,196 @@ export interface TraceFilter {
   sessionId?: string;
   name?: string;
   orderBy?: string;
+  maxObservationPages?: number;
+}
+
+export interface TraceSummary {
+  id: string;
+  timestamp: string;
+  name: string;
+  userId: string;
+  sessionId: string;
+  tags: string[];
+}
+
+const SUPPORTED_TRACE_ORDERS = new Set(["timestamp.desc", "timestamp.asc"]);
+
+export function buildTraceFilterConditions(filter: Pick<TraceFilter, "tags">): unknown[] {
+  const conditions: unknown[] = [];
+  if (filter.tags?.length) {
+    conditions.push({ type: "arrayOptions", column: "tags", operator: "any of", value: filter.tags });
+  }
+  return conditions;
+}
+
+export function buildTraceDiscoveryParams(filter: TraceFilter, cursor?: string): URLSearchParams {
+  const orderBy = filter.orderBy || "timestamp.desc";
+  if (!SUPPORTED_TRACE_ORDERS.has(orderBy)) {
+    throw new Error(`Unsupported --order "${orderBy}" for Observations API v2 (results are ordered by observation startTime only). Use timestamp.desc (default) or timestamp.asc; for metric ordering, export with \`bun .claude/skills/langfuse/scripts/trace-search.ts --json\` and sort locally, or query observations via \`bunx langfuse-cli api observations list --fields core,basic,metrics,usage --limit 1000 --json\`.`);
+  }
+  return buildObservationParams({
+    limit: MAX_OBSERVATION_LIMIT,
+    fields: TRACE_DISCOVERY_FIELDS,
+    isRootObservation: true,
+    fromStartTime: filter.fromTimestamp,
+    toStartTime: filter.toTimestamp,
+    userId: filter.userId,
+    sessionId: filter.sessionId,
+    filter: buildTraceFilterConditions(filter),
+    cursor,
+  });
+}
+
+/** 从观测行重建旧 trace 形状（timestamp 取最早 observation startTime，name 优先 traceName，缺省回退 root name）。 */
+export function traceFromObservations(observations: any[], traceId: string): TraceSummary {
+  let timestamp = "";
+  let traceName = "";
+  let rootName = "";
+  let userId = "";
+  let sessionId = "";
+  const tags = new Set<string>();
+  for (const observation of observations) {
+    if (typeof observation?.traceId === "string" && observation.traceId && observation.traceId !== traceId) continue;
+    const startTime = typeof observation?.startTime === "string" ? observation.startTime : "";
+    if (startTime && (!timestamp || startTime < timestamp)) timestamp = startTime;
+    if (!traceName && typeof observation?.traceName === "string" && observation.traceName) traceName = observation.traceName;
+    if (!rootName && typeof observation?.name === "string" && observation.name) {
+      const parentId = typeof observation?.parentObservationId === "string" ? observation.parentObservationId : "";
+      if (!parentId || parentId === traceId || observation?.isRootObservation === true) rootName = observation.name;
+    }
+    if (!userId && typeof observation?.userId === "string" && observation.userId) userId = observation.userId;
+    if (!sessionId && typeof observation?.sessionId === "string" && observation.sessionId) sessionId = observation.sessionId;
+    for (const tag of Array.isArray(observation?.tags) ? observation.tags : []) {
+      if (typeof tag === "string" && tag) tags.add(tag);
+    }
+  }
+  return { id: traceId, timestamp, name: traceName || rootName, userId, sessionId, tags: [...tags].sort() };
+}
+
+export function traceSummariesFromObservations(observations: any[], nameFilter?: string): TraceSummary[] {
+  const groups = new Map<string, any[]>();
+  for (const observation of observations) {
+    const traceId = typeof observation?.traceId === "string" ? observation.traceId : "";
+    if (!traceId) continue;
+    if (!groups.has(traceId)) groups.set(traceId, []);
+    groups.get(traceId)!.push(observation);
+  }
+  const summaries = [...groups.entries()].map(([traceId, rows]) => traceFromObservations(rows, traceId));
+  // 旧 trace.name 在 traceName 为空时回退 root observation name；v2 无法 OR 两列，因此按重建后的 name 精确过滤。
+  return nameFilter ? summaries.filter((trace) => trace.name === nameFilter) : summaries;
+}
+
+function sortTraces(traces: TraceSummary[], orderBy: string): TraceSummary[] {
+  const ascending = orderBy === "timestamp.asc";
+  return [...traces].sort((left, right) => {
+    const timeCompare = left.timestamp.localeCompare(right.timestamp);
+    if (timeCompare) return ascending ? timeCompare : -timeCompare;
+    return left.id.localeCompare(right.id);
+  });
+}
+
+interface TraceDiscoveryOptions {
+  page: number;
+  limit: number;
+  maxObservationPages: number;
+}
+
+async function discoverTraces(filter: TraceFilter, options: TraceDiscoveryOptions): Promise<{ traces: TraceSummary[]; meta: any }> {
+  const orderBy = filter.orderBy || "timestamp.desc";
+  buildTraceDiscoveryParams(filter);
+  const needed = orderBy === "timestamp.asc" ? Number.POSITIVE_INFINITY : options.page * options.limit;
+  const groups = new Map<string, any[]>();
+  let cursor: string | undefined;
+  let pages = 0;
+  let truncated = false;
+  let exhausted = false;
+
+  for (;;) {
+    if (pages >= options.maxObservationPages) {
+      truncated = true;
+      break;
+    }
+    const data = await api(`/api/public/v2/observations?${buildTraceDiscoveryParams(filter, cursor).toString()}`);
+    pages++;
+    for (const observation of (data.data || []) as any[]) {
+      const traceId = typeof observation?.traceId === "string" ? observation.traceId : "";
+      if (!traceId) continue;
+      if (!groups.has(traceId)) groups.set(traceId, []);
+      groups.get(traceId)!.push(observation);
+    }
+    const nextCursor = typeof data.meta?.cursor === "string" && data.meta.cursor ? data.meta.cursor : undefined;
+    if (!nextCursor) {
+      exhausted = true;
+      break;
+    }
+    if (orderBy !== "timestamp.asc") {
+      const matchingCount = traceSummariesFromObservations([...groups.values()].flat(), filter.name).length;
+      if (matchingCount >= needed) break;
+    }
+    cursor = nextCursor;
+  }
+
+  if (truncated) {
+    console.error(`Warning: trace discovery truncated after ${options.maxObservationPages} pages of root observations; narrow --from/--to or query \`bunx langfuse-cli api observations list --is-root-observation=true --fields ${TRACE_DISCOVERY_FIELDS} --limit 1000 --all --json\`.`);
+  }
+
+  const sorted = sortTraces(traceSummariesFromObservations([...groups.values()].flat(), filter.name), orderBy);
+  const start = (options.page - 1) * options.limit;
+  const traces = sorted.slice(start, start + options.limit);
+  const meta: Record<string, unknown> = {
+    source: "observations-v2",
+    page: options.page,
+    limit: options.limit,
+    returned: traces.length,
+    truncated,
+  };
+  if (exhausted) {
+    meta.totalItems = sorted.length;
+    meta.totalPages = Math.max(1, Math.ceil(sorted.length / options.limit));
+  }
+  return { traces, meta };
+}
+
+export async function fetchTraces(limit: number) {
+  const { traces } = await fetchTracesFiltered({ limit });
+  return traces as any[];
 }
 
 export async function fetchTracesFiltered(filter: TraceFilter): Promise<{ traces: any[]; meta: any }> {
-  const params = new URLSearchParams();
-  if (filter.limit) params.set("limit", String(clampTraceLimit(filter.limit)));
-  if (filter.page) params.set("page", String(filter.page));
-  if (filter.fromTimestamp) params.set("fromTimestamp", filter.fromTimestamp);
-  if (filter.toTimestamp) params.set("toTimestamp", filter.toTimestamp);
-  if (filter.tags?.length) params.set("tags", filter.tags.join(","));
-  if (filter.userId) params.set("userId", filter.userId);
-  if (filter.sessionId) params.set("sessionId", filter.sessionId);
-  if (filter.name) params.set("name", filter.name);
-  if (filter.orderBy) params.set("orderBy", filter.orderBy);
-  const data = await api(`/api/public/traces?${params.toString()}`);
-  return { traces: (data.data || []) as any[], meta: data.meta || {} };
+  const limit = clampTraceLimit(filter.limit ?? 50);
+  const page = Number.isInteger(filter.page) && (filter.page as number) > 0 ? (filter.page as number) : 1;
+  return discoverTraces(filter, {
+    page,
+    limit,
+    maxObservationPages: filter.maxObservationPages ?? DEFAULT_MAX_OBSERVATION_PAGES,
+  });
 }
 
 export async function fetchAllTracesFiltered(filter: Omit<TraceFilter, "page"> & { maxPages?: number }): Promise<any[]> {
-  const all: any[] = [];
-  const maxPages = filter.maxPages ?? 20;
-  for (let page = 1; page <= maxPages; page++) {
-    const { traces, meta } = await fetchTracesFiltered({ ...filter, page, limit: clampTraceLimit(filter.limit || 50) });
-    all.push(...traces);
-    if (page >= (meta.totalPages || 1) || traces.length === 0) break;
-  }
-  return all;
-}
-
-export async function fetchObservations(traceId: string) {
-  const all: any[] = [];
-  for (let page = 1; ; page++) {
-    const data = await api(`/api/public/observations?traceId=${traceId}&limit=100&page=${page}`);
-    const items = (data.data || []) as any[];
-    all.push(...items);
-    if (page >= (data.meta?.totalPages || 1)) break;
-  }
-  return all;
+  const limit = clampTraceLimit(filter.limit ?? 50);
+  const { traces } = await discoverTraces(filter, {
+    page: 1,
+    limit,
+    maxObservationPages: filter.maxObservationPages ?? filter.maxPages ?? DEFAULT_MAX_OBSERVATION_PAGES,
+  });
+  return traces;
 }
 
 export interface ObservationTreeAudit {
   duplicateIds: string[];
   missingParents: { id: string; parentObservationId: string }[];
+  pendingParents: { id: string; parentObservationId: string }[];
+  hardMissingParents: { id: string; parentObservationId: string }[];
   cycles: string[][];
+  likelyInProgress: boolean;
 }
 
 /** 只检查 observation 身份与父链，不投影 input/output 正文。 */
-export function auditObservationTree(observations: any[], traceId: string): ObservationTreeAudit {
+export function auditObservationTree(
+  observations: any[],
+  traceId: string,
+  options: { now?: number; pendingWindowMs?: number } = {},
+): ObservationTreeAudit {
   const counts = new Map<string, number>();
   const parentById = new Map<string, string | undefined>();
   for (const observation of observations) {
@@ -127,16 +398,35 @@ export function auditObservationTree(observations: any[], traceId: string): Obse
     for (const id of path) completed.add(id);
   }
 
-  return { duplicateIds, missingParents, cycles };
+  const hasRoot = observations.some((observation) => {
+    if (typeof observation?.id !== "string" || !observation.id) return false;
+    const parentId = typeof observation?.parentObservationId === "string" ? observation.parentObservationId : "";
+    return !parentId || parentId === traceId || observation?.isRootObservation === true;
+  });
+  const latestActivity = observations.reduce((latest, observation) => {
+    const value = Date.parse(observation?.endTime || observation?.startTime || "");
+    return Number.isFinite(value) ? Math.max(latest, value) : latest;
+  }, Number.NEGATIVE_INFINITY);
+  const now = options.now ?? Date.now();
+  const pendingWindowMs = options.pendingWindowMs ?? 30 * 60 * 1000;
+  // 进行中的 trace 可能子 span 已上报而父 span 尚未结束；近期仍有活动或缺少 root 时把缺失 parent 视为提示而非失败。
+  const likelyInProgress = !hasRoot || (Number.isFinite(latestActivity) && now - latestActivity <= pendingWindowMs);
+  const pendingParents = likelyInProgress ? missingParents : [];
+  const hardMissingParents = likelyInProgress ? [] : missingParents;
+
+  return { duplicateIds, missingParents, pendingParents, hardMissingParents, cycles, likelyInProgress };
 }
 
 export async function fetchScores(traceId: string) {
   const all: any[] = [];
-  for (let page = 1; ; page++) {
-    const data = await api(`/api/public/scores?traceId=${traceId}&limit=100&page=${page}`);
-    const items = (data.data || []) as any[];
-    all.push(...items);
-    if (page >= (data.meta?.totalPages || 1)) break;
+  let cursor: string | undefined;
+  for (let page = 0; page < 100; page++) {
+    const params = new URLSearchParams({ traceId, limit: "100", fields: "details,subject" });
+    if (cursor) params.set("cursor", cursor);
+    const data = await api(`/api/public/v3/scores?${params.toString()}`);
+    all.push(...((data.data || []) as any[]));
+    cursor = typeof data.meta?.cursor === "string" && data.meta.cursor ? data.meta.cursor : undefined;
+    if (!cursor) break;
   }
   return all;
 }
