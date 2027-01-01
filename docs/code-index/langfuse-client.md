@@ -46,6 +46,7 @@
 | 交付结果与恢复 | `src/batcher/result.rs`：`DeliveryCounts`、`FlushReport`、`ShutdownReport`；`src/batcher/recovery/recovery.rs`：`RetryQueue`、`RetryEntry`、`HandOff(Plan)`、`scan`、`register_discard` | Pending/PersistedPending/DeliveryIncomplete 按 owner 与待交付事实区分；恢复与 live 事件共用唯一 worker，TTL 不因重试重置；移交只对持久文件正文，内存 payload 仍留在本地 pending |
 | 物化回归（测试专用） | `src/types/conversion/event_view.rs`：`ingestion_events_to_otel`（`#[cfg(test)]`，只由 `conversion_test` 与 `encoding::stream_test` 调用） | 驱动同一 emitter 再解析回 OTLP 结构供既有断言对比，不是生产 dispatch，也不构成第二条业务分支；生产编码走 `encoding::{write_otlp,write_otlp_counted}`。Create 产生 span；Update 与 Score 使整批失败；Session/SDK record 不是 span，不导出 |
 | 身份与时间 | `src/types/conversion/validation.rs`：`build_span` | trace=32hex、span/parent=16hex 非零；标准 ID 正常化保留，领域 ID 确定性 SHA-256 映射；父引用共用 span 映射；校验时间顺序 |
+| 跨批次属性 | `src/snapshot/trace_attributes.rs`、`src/batcher/batcher.rs` | `Batcher::enable_trace_attributes` 显式启用。每轮只保留一份筛选属性，入队时按 trace ID 绑定，最后一个引用释放后归还预算 |
 | 字段映射 | `src/types/conversion/{trace,observation,generation,metadata}.rs` | 各族字段独立；JSON input/output 不截断；metadata 保留 blob 并补充可过滤的具名属性 |
 | 错误 | `src/error/langfuse_error.rs`：`LangfuseError` | PayloadTooLarge、PartialSuccess、QueueFull、ChannelClosed、IngestionApi、WorkerJoinFailed 等边界结果；新增 Config、Spool、MemoryBudgetExceeded、SingleSpanTooLarge、BudgetMismatch、Pending/PersistedPending/DeliveryIncomplete、SnapshotPreparationFailed；交付结果错误不能被 `is_ok` 当成完成 |
 

@@ -16,6 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use std::sync::Arc;
+
+use langfuse_client::snapshot::TraceAttributeRegistry;
+use langfuse_client::types::TraceBody;
 use parking_lot::Mutex;
 
 /// 活跃 turn 的归属信息：指标事件挂到哪个 trace、哪个父观测下。
@@ -33,9 +37,26 @@ pub struct ActiveTurnTrace {
 #[derive(Default, Debug)]
 pub struct TurnTraceRegistry {
     active: Mutex<HashMap<String, ActiveTurnTrace>>,
+    attributes: Option<Arc<TraceAttributeRegistry>>,
 }
 
 impl TurnTraceRegistry {
+    pub(crate) fn with_attributes(attributes: Arc<TraceAttributeRegistry>) -> Self {
+        Self {
+            attributes: Some(attributes),
+            ..Self::default()
+        }
+    }
+
+    /// 在第一条子观测之前登记，不依赖根 span 的入队或送达时机。
+    pub(crate) fn register_attributes(&self, trace: &TraceBody) {
+        if let Some(attributes) = &self.attributes {
+            if attributes.register(trace).is_err() {
+                tracing::warn!("langfuse: trace attributes unavailable for child observations");
+            }
+        }
+    }
+
     /// turn 开始时登记 sid 的活跃 trace；同 sid 重复登记以最后一次为准。
     ///
     /// `parent_observation_id` 是该 turn 根 span 的 id：采样的 turn 有根 span，
@@ -99,6 +120,9 @@ impl TurnTraceRegistry {
 
     /// 最后一个事件桥释放后，回收缺少 Stop 的后台登记，保留同 sid 的后续执行。
     pub(crate) fn retire_trace(&self, trace_id: &str) {
+        if let Some(attributes) = &self.attributes {
+            attributes.retire(trace_id);
+        }
         self.active
             .lock()
             .retain(|_, entry| entry.trace_id != trace_id);

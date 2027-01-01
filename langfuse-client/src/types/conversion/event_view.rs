@@ -18,6 +18,7 @@ use crate::types::otlp::OtelTraceExportRequest;
 /// 一条事件的映射输入：事件原文加上已冻结的 input/output 来源。
 pub(crate) struct EventView<'event> {
     pub(crate) event: &'event IngestionEvent,
+    pub(super) trace: Option<&'event crate::snapshot::TraceAttributes>,
     pub(crate) input: Option<&'event InputSource>,
     pub(crate) output: Option<&'event InputSource>,
 }
@@ -27,9 +28,40 @@ impl<'event> EventView<'event> {
     pub(crate) fn from_telemetry(event: &'event TelemetryEvent) -> Self {
         Self {
             event: &event.event,
+            trace: event.trace.as_deref(),
             input: event.input.as_ref(),
             output: event.output.as_ref(),
         }
+    }
+
+    /// Langfuse 在每个批次独立解析 trace。根登记优先，未登记时沿用观测自带的 session。
+    pub(super) fn append_trace_attrs(
+        &self,
+        sink: &mut OtlpSink<'_>,
+        session_id: Option<&str>,
+    ) -> Result<(), LangfuseError> {
+        let session = self
+            .trace
+            .and_then(|trace| trace.session_id.as_deref())
+            .or(session_id);
+        if let Some(session) = session {
+            sink.attr_str("langfuse.session.id", session)?;
+        }
+        if let Some(trace) = self.trace {
+            if let Some(user) = trace.user_id.as_deref() {
+                sink.attr_str("langfuse.user.id", user)?;
+            }
+            if let Some(name) = trace.name.as_deref() {
+                sink.attr_str("langfuse.trace.name", name)?;
+            }
+            if let Some(tags) = trace.tags.as_ref() {
+                sink.attr_strings("langfuse.trace.tags", tags)?;
+            }
+            if let Some(value) = trace.metadata.as_ref() {
+                metadata::append_metadata_attrs(sink, "langfuse.trace.metadata", value)?;
+            }
+        }
+        Ok(())
     }
 
     /// 只有事件原文、没有替代来源的视图（结构化回归物化使用，见 [`ingestion_events_to_otel`]）。
@@ -37,6 +69,7 @@ impl<'event> EventView<'event> {
     pub(crate) fn bare(event: &'event IngestionEvent) -> Self {
         Self {
             event,
+            trace: None,
             input: None,
             output: None,
         }

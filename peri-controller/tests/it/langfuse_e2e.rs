@@ -307,6 +307,7 @@ mod tests {
     async fn test_e2e_bg_subagent_defers_until_late_stop() {
         let session = FakeLangfuseSession::new("sess_e2e_bg");
         let (bridge, tracer, attempt_id, main_id, child_id) = make_bridge(session.clone());
+        tracer.lock().on_turn_start("hello");
 
         bridge.process_observe_event(&ObserveEvent::StageStarted {
             attempt_id: attempt_id.clone(),

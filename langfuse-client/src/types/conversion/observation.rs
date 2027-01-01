@@ -35,13 +35,11 @@ pub(super) fn span_create(
             environment: body.environment.as_ref(),
         },
     )?;
-    if let Some(session_id) = body.session_id.as_deref() {
-        sink.attr_str("langfuse.session.id", session_id)?;
-    }
+    view.append_trace_attrs(sink, body.session_id.as_deref())?;
     super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }
 
-/// event-create → OTLP span；没有 end time 与会话属性（与基线一致）。
+/// event-create → OTLP span；没有 end time，会话属性来自 trace 登记。
 pub(super) fn event_create(
     body: &EventBody,
     timestamp: &str,
@@ -61,17 +59,34 @@ pub(super) fn event_create(
         body.name.as_deref().unwrap_or("event"),
     )?;
     sink.attr_str("langfuse.observation.type", "event")?;
+    // 某些接收端按 span 起始时刻逐字段归并。终态事件只写 trace 正文，
+    // 不重复创建根 span，也不会把原文传播给其他子观测。
+    let result = view.trace.is_some()
+        && body.name.as_deref() == Some(EventBody::TRACE_RESULT)
+        && view.input.is_none()
+        && view.output.is_none();
+    if result {
+        for (key, value) in [
+            ("langfuse.trace.input", body.input.as_ref()),
+            ("langfuse.trace.output", body.output.as_ref()),
+        ] {
+            if let Some(value) = value {
+                sink.attr_frozen(key, super::FrozenInput::Value(value))?;
+            }
+        }
+    }
     super::append_common_obs_attrs(
         sink,
         view,
         CommonAttrs {
-            input: body.input.as_ref(),
-            output: body.output.as_ref(),
+            input: if result { None } else { body.input.as_ref() },
+            output: if result { None } else { body.output.as_ref() },
             metadata: body.metadata.as_ref(),
             version: body.version.as_ref(),
             environment: body.environment.as_ref(),
         },
     )?;
+    view.append_trace_attrs(sink, None)?;
     super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }
 
@@ -114,8 +129,6 @@ pub(super) fn observation_create(
         None,
     )?;
     super::generation::append_completion_start(sink, body.completion_start_time.as_deref())?;
-    if let Some(session_id) = body.session_id.as_deref() {
-        sink.attr_str("langfuse.session.id", session_id)?;
-    }
+    view.append_trace_attrs(sink, body.session_id.as_deref())?;
     super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }

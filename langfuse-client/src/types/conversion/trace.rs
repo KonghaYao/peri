@@ -12,12 +12,14 @@ pub(super) fn trace_create(
     view: &EventView<'_>,
     sink: &mut OtlpSink<'_>,
 ) -> Result<(), LangfuseError> {
+    // 显式登记的轮次在结束时入队，信封时间为结束时间。独立 TraceCreate 保持时点语义。
+    let turn = view.trace.is_some();
     let span = super::build_span(
         body.id.as_deref(),
         body.id.as_deref(),
         None,
         body.timestamp.as_deref(),
-        None,
+        turn.then_some(timestamp),
         timestamp,
     )?;
     sink.begin_span(
@@ -47,6 +49,15 @@ pub(super) fn trace_create(
     }
     if let Some(output) = super::frozen_input(body.output.as_ref(), view.output) {
         sink.attr_frozen("langfuse.trace.output", output)?;
+    }
+    if turn {
+        // v4 从根 observation 读取 I/O；同时保留已有 trace 字段供兼容接收端读取。
+        if let Some(input) = super::frozen_input(body.input.as_ref(), view.input) {
+            sink.attr_frozen("langfuse.observation.input", input)?;
+        }
+        if let Some(output) = super::frozen_input(body.output.as_ref(), view.output) {
+            sink.attr_frozen("langfuse.observation.output", output)?;
+        }
     }
     if let Some(name) = body.name.as_deref() {
         sink.attr_str("langfuse.trace.name", name)?;

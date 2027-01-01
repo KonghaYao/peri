@@ -1,5 +1,7 @@
 //! Langfuse bridge.
 
+use peri_acp_types::identity::AgentId;
+
 use super::{
     fmt, lifecycle, tracing, Arc, Debug, Formatter, HashMap, LangfuseTracer, Mutex, ObserveEvent,
     RenderEvent, StageHandle, UnifiedLangfuseEvent, MAIN_AGENT_KEY,
@@ -16,6 +18,8 @@ use super::{
 pub struct LangfuseBridge {
     pub(super) tracer: Arc<Mutex<LangfuseTracer>>,
     pub(super) provider_display_name: String,
+    /// 只有主事件桥可以写入轮次正文，子任务桥共享 tracer 但没有此身份。
+    turn_agent: Option<AgentId>,
     /// 各 agent 活跃的 Stage Span 句柄（StageStarted→StageEnded 间持有）。
     /// 按 agent_id 隔离：并行 subagent 的 stage 事件交错到达时互不覆盖，
     /// StageEnded 精确配对到发起 agent 的 handle。
@@ -50,6 +54,7 @@ impl LangfuseBridge {
         Self {
             tracer,
             provider_display_name,
+            turn_agent: main_agent_id.and_then(|id| AgentId::try_from(id).ok()),
             active_stage: Arc::new(Mutex::new(HashMap::new())),
             llm_start_steps: Arc::new(Mutex::new(HashMap::new())),
             subagent_telemetry: Arc::new(Mutex::new(lifecycle::SubagentTelemetry::default())),
@@ -321,6 +326,22 @@ impl LangfuseBridge {
 
 impl peri_agent::agent::LangfuseBridgeLike for LangfuseBridge {
     fn process_render_event(&self, ev: &RenderEvent) {
+        if self.turn_agent == Some(ev.agent_id()) {
+            let mut tracer = self.tracer.lock();
+            if &tracer.attempt_id == ev.attempt_id() {
+                tracer.turn_content.observe(ev);
+            }
+        }
+        // 交付内容与流式片段可能很大；只借用它们，不经通用转换复制正文。
+        if matches!(
+            ev,
+            RenderEvent::UserInputDelivered { .. }
+                | RenderEvent::StepCommitted { .. }
+                | RenderEvent::TextChunk { .. }
+                | RenderEvent::ThinkingChunk { .. }
+        ) {
+            return;
+        }
         if let Some(u) = UnifiedLangfuseEvent::from_render_event(ev.clone()) {
             let mut guard = self.active_stage.lock();
             self.process_event(&u, &mut guard);

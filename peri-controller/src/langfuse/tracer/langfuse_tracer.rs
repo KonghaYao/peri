@@ -1,5 +1,6 @@
 //! Langfuse tracer.
 
+use super::turn_content::TurnContent;
 use super::{
     fmt, new_uuid, now_rfc3339, try_add_or_warn_via_session, AttemptErrorReason, Debug, EventBody,
     Formatter, IngestionEvent, LangfuseConfig, LangfuseSessionLike, ObservationLevel, StageHandle,
@@ -39,8 +40,8 @@ pub struct LangfuseTracer {
     pub(crate) compact_stages: std::collections::HashSet<String>,
     /// agent-run observation 的开始时间（推迟到 on_turn_end 创建时设置）
     pub(crate) agent_start_time: Option<String>,
-    /// agent-run observation 的 input（on_turn_start 时暂存，on_turn_end 创建时写入）
-    pub(crate) agent_input: Option<String>,
+    /// 仅主 agent 的本轮可见输入和最终答复，收尾时释放。
+    pub(crate) turn_content: TurnContent,
     /// 最近一次 AttemptError 的稳定分类；原始错误正文绝不写入 Langfuse。
     pub(crate) last_error_class: Option<AttemptErrorReason>,
 }
@@ -88,7 +89,7 @@ impl LangfuseTracer {
             replayed_stage_handles: std::collections::HashMap::new(),
             compact_stages: Default::default(),
             agent_start_time: None,
-            agent_input: None,
+            turn_content: TurnContent::default(),
             last_error_class: None,
         }
     }
@@ -209,7 +210,7 @@ impl Debug for LangfuseTracer {
             .field("user_id_present", &self.user_id.is_some())
             .field("active_compactions", &self.compactions.len())
             .field("agent_start_time_present", &self.agent_start_time.is_some())
-            .field("agent_input_present", &self.agent_input.is_some())
+            .field("agent_input_present", &self.turn_content.has_input())
             .field("last_error_class_present", &self.last_error_class.is_some())
             .finish_non_exhaustive()
     }

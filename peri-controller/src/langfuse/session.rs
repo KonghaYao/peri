@@ -170,7 +170,7 @@ impl LangfuseSession {
             backpressure: BackpressurePolicy::DropNew,
             telemetry,
         };
-        let batcher = match Batcher::try_new((*client).clone(), batcher_config, spool) {
+        let mut batcher = match Batcher::try_new((*client).clone(), batcher_config, spool) {
             Ok(batcher) => batcher,
             Err(error) => {
                 tracing::warn!(%error, "Langfuse batcher configuration rejected");
@@ -178,13 +178,14 @@ impl LangfuseSession {
             }
         };
 
+        let turn_traces = TurnTraceRegistry::with_attributes(batcher.enable_trace_attributes());
         Some(Self {
             client,
             batcher: Arc::new(batcher),
             drop_registry: LangfuseDropRegistry::default(),
             session_id,
             config,
-            turn_traces: TurnTraceRegistry::default(),
+            turn_traces,
         })
     }
 }

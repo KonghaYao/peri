@@ -821,3 +821,98 @@ async fn subagent_sid_follows_turn_trace_and_is_cleared() {
     );
     assert!(session.turn_traces().resolve("sess_smoke").is_none());
 }
+
+#[tokio::test]
+async fn escaping_can_exceed_the_event_limit_without_orphaning_children() {
+    let (mut tracer, session) = make_tracer(1.0);
+    tracer.config.batch_max_event_bytes = 1500;
+    tracer.on_turn_start(&"\u{001b}".repeat(900));
+    assert!(
+        session.events_snapshot().is_empty(),
+        "no provisional OTLP root"
+    );
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Completed)
+        .await
+        .unwrap();
+    drop(tracer);
+    let events = session.events_snapshot();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|event| !event.exceeds_raw_limit(1500)));
+    let IngestionEvent::TraceCreate {
+        body: root,
+        timestamp,
+        ..
+    } = &events[0]
+    else {
+        panic!("missing root")
+    };
+    let IngestionEvent::ObservationCreate { body: agent, .. } = &events[1] else {
+        panic!("missing agent")
+    };
+    assert!(root.input.is_none() && agent.input.is_none());
+    let IngestionEvent::EventCreate { body: result, .. } = &events[2] else {
+        panic!("missing terminal result")
+    };
+    assert_eq!(result.input, Some(serde_json::Value::Null));
+    assert_eq!(result.output, Some(serde_json::Value::Null));
+    assert_eq!(root.id, agent.parent_observation_id);
+    assert_eq!(root.timestamp, agent.start_time);
+    assert_eq!(Some(timestamp), agent.end_time.as_ref());
+}
+
+#[test]
+fn abandoned_sampled_turn_still_exports_a_single_root_and_warning() {
+    let (mut tracer, session) = make_tracer(1.0);
+    tracer.on_turn_start("hello");
+    let attempt = tracer.attempt_id.clone();
+    drop(tracer);
+    let events = session.events_snapshot();
+    assert_eq!(events.len(), 2);
+    let IngestionEvent::TraceCreate { body: root, .. } = &events[0] else {
+        panic!("missing root")
+    };
+    let IngestionEvent::ObservationCreate { body: agent, .. } = &events[1] else {
+        panic!("missing agent")
+    };
+    assert_eq!(root.input, Some(serde_json::json!("hello")));
+    assert_eq!(root.input, agent.input);
+    assert_eq!(root.output, None);
+    assert_eq!(agent.level, Some(ObservationLevel::Warning));
+    assert_eq!(
+        agent.status_message.as_deref(),
+        Some("lifecycle_incomplete")
+    );
+    assert_eq!(
+        agent.metadata.as_ref().unwrap()["attempt_id"],
+        attempt.as_str()
+    );
+    assert_eq!(session.flush_count(), 0);
+}
+
+#[tokio::test]
+async fn failed_turn_parents_use_the_canonical_diagnostic_once() {
+    let (mut tracer, session) = make_tracer(1.0);
+    tracer.on_turn_start("hello");
+    tracer
+        .on_turn_end(AttemptTelemetryOutcome::Failed {
+            failure: Box::new(ExecutionFailure::internal("fixture failure")),
+        })
+        .await
+        .unwrap();
+    drop(tracer);
+    let events = session.events_snapshot();
+    let [IngestionEvent::TraceCreate { body: root, .. }, IngestionEvent::ObservationCreate { body: agent, .. }, IngestionEvent::EventCreate { body: result, .. }, IngestionEvent::EventCreate { body: error, .. }] =
+        events.as_slice()
+    else {
+        panic!("expected both parents, a result and one ErrorTurn")
+    };
+    assert_eq!(result.name.as_deref(), Some("turn-result"));
+    assert_eq!(result.start_time, agent.end_time);
+    assert_eq!(result.output, agent.output);
+    assert_eq!(root.output, agent.output);
+    assert_eq!(agent.output, error.output);
+    assert_eq!(error.output.as_ref().unwrap()["error_class"], "internal");
+    assert_eq!(agent.level, Some(ObservationLevel::Error));
+    assert_eq!(error.parent_observation_id, agent.id);
+}

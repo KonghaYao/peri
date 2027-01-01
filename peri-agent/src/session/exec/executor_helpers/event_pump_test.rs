@@ -212,6 +212,32 @@ async fn finish(
         .expect("pump done signal");
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn langfuse_turn_registered_before_pump_returns() {
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_reason_rx) = oneshot::channel();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&starts);
+    let handle = crate::session::exec::executor_helpers::spawn_event_pump(SpawnPumpRequest {
+        subscription: Box::new(PendingSubscriber),
+        event_rx,
+        stop_reason_rx,
+        sink: Arc::new(RecordingSink::default()),
+        session_id: "s".into(),
+        effective_context_window: 0,
+        langfuse_on_turn_start: Some(Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        })),
+        langfuse_on_turn_end: None,
+        request_id: None,
+        delivery_journal: None,
+    });
+    // 首次 await 前泵任务尚未轮询，但 forwarder 此时就可以开始消费渲染事件。
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+    finish(event_tx, stop_tx, handle).await;
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn delivery_journal_is_emitted_before_assistant_output_in_delivery_order() {
     let mailbox = mailbox_with_two_deliveries();

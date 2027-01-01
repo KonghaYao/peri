@@ -42,6 +42,7 @@ impl LangfuseTracer {
                 environment: None,
                 timestamp: Some(crate::langfuse::tracer::event_builder::now_rfc3339()),
             };
+            self.session.turn_traces().register_attributes(&trace_body);
             let trace_event = IngestionEvent::TraceCreate {
                 id: crate::langfuse::tracer::event_builder::new_uuid(),
                 timestamp: crate::langfuse::tracer::event_builder::now_rfc3339(),
