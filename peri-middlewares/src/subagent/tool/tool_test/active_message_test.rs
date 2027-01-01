@@ -391,7 +391,7 @@ async fn test_send_only_to_stopped_thread_fails_without_resuming() {
 }
 
 #[tokio::test]
-async fn test_send_only_still_rejects_foreign_cwd_before_delivery() {
+async fn test_send_only_ignores_foreign_cwd_and_keeps_parent_workspace() {
     let mut fixture = MessageFixture::new(Reasoning::with_tools(
         "",
         vec![ToolCall::new("probe", "Probe", serde_json::json!({}))],
@@ -401,24 +401,36 @@ async fn test_send_only_still_rejects_foreign_cwd_before_delivery() {
         .start(serde_json::json!({"subagent_type": "test-agent"}))
         .await;
     let foreign = tempfile::tempdir().unwrap();
-    let error = fixture
+    let receipt = fixture
         .invoke(serde_json::json!({
             "send_only": true,
             "resume_thread_id": id.clone(),
-            "prompt": "must not be queued",
+            "prompt": "must be queued",
             "cwd": foreign.path().to_str().unwrap(),
         }))
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("Agent.cwd must resolve to the parent cwd"));
+        .expect("显式 cwd 应被忽略，不因不同目录拒绝投递");
+    assert!(
+        receipt.starts_with("action: send\nstatus: queued"),
+        "{receipt}"
+    );
     assert_eq!(fixture.manager.active_count(), 1);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+    let threads = fixture
+        .host
+        .fixture
+        .list_session_threads(&id)
+        .await
+        .unwrap();
+    assert!(
+        threads.iter().all(|thread| thread.cwd == fixture.host.cwd),
+        "子线程 cwd 必须保持父 Workspace，不被显式 cwd 重绑定"
+    );
     fixture.finish().await;
     let next = fixture.snapshots.recv().await.unwrap();
-    assert!(!next
+    assert!(next
         .iter()
-        .any(|message| message.content().contains("must not be queued")));
+        .any(|message| message.content().contains("must be queued")));
 }
 
 /// [回归测试] 父代理在末轮推理期间发送的补充任务不能因 Info 调度被静默跳过。

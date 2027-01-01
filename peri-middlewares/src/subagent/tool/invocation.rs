@@ -8,7 +8,6 @@ pub(super) struct InvocationArgs {
     pub(super) prompt: Option<String>,
     pub(super) subagent_type: Option<String>,
     pub(super) model: Option<String>,
-    pub(super) cwd: Option<String>,
     pub(super) is_fork: bool,
     /// 旧版 `run_in_background` 参数：仅布尔值被识别并记录，绝不参与路由。
     ///
@@ -107,10 +106,6 @@ impl InvocationArgs {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
-        let cwd = input
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
         let is_fork = input.get("fork").and_then(|v| v.as_bool()).unwrap_or(false)
             || subagent_type.as_deref() == Some("fork");
         // 兼容层（Issue #450）：旧客户端仍可能发送该字段。只有布尔值被识别，
@@ -132,7 +127,6 @@ impl InvocationArgs {
             prompt,
             subagent_type,
             model,
-            cwd,
             is_fork,
             legacy_run_in_background,
         })
@@ -154,36 +148,6 @@ fn invalid_resume_thread_id(raw: &str) -> EffectiveToolError {
 }
 
 impl super::SubAgentTool {
-    pub(super) async fn validate_cwd(
-        &self,
-        explicit_cwd: Option<&str>,
-    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        if let Some(cwd) = explicit_cwd {
-            let requested = tokio::fs::canonicalize(cwd).await.map_err(|error| {
-                EffectiveToolError::new(
-                    EffectiveToolErrorCode::InvalidInput,
-                    format!("cannot resolve explicit Agent.cwd: {error}"),
-                )
-            })?;
-            let parent = tokio::fs::canonicalize(&self.parent_cwd)
-                .await
-                .map_err(|error| {
-                    EffectiveToolError::new(
-                        EffectiveToolErrorCode::InvalidInput,
-                        format!("cannot resolve parent cwd for Agent.cwd validation: {error}"),
-                    )
-                })?;
-            if requested != parent {
-                return Err(EffectiveToolError::new(
-                    EffectiveToolErrorCode::InvalidInput,
-                    "Agent.cwd must resolve to the parent cwd; per-child Workspace rebinding is not supported",
-                ).into());
-            }
-        }
-        // 工具仍绑定父 Workspace；等价路径也统一使用父目录的表示。
-        Ok(self.parent_cwd.clone())
-    }
-
     /// Fork 只使用调用时的父视图，不继承当前尚未配对的意图。
     pub(super) fn current_messages(&self, live_messages: &[BaseMessage]) -> Vec<BaseMessage> {
         #[cfg(test)]

@@ -9,7 +9,6 @@
 
 use std::path::Path;
 
-use super::LoaderError;
 use super::PathBuf;
 use crate::plugin::types::{InstallScope, InstalledPlugin, InstalledPlugins, PluginOrigin};
 use crate::plugin::PluginSourceAdmission;
@@ -76,7 +75,7 @@ fn install_plugin_with_every_face(
 }
 
 /// 非法插件 MCP 声明（typed 校验失败：`system_mcp_tools` 缺 `system_mcp`）：
-/// 严格路径（MCP 启动）必须失败，关闭位下连解析都不应发生。
+/// 按插件独立校验只跳过该插件并记录诊断，关闭位下连解析都不应发生。
 fn invalid_mcp_servers() -> serde_json::Value {
     serde_json::json!({"broken": {"system_mcp_tools": ["Read"]}})
 }
@@ -184,21 +183,27 @@ fn closed_admission_never_reads_the_plugin_directory() {
     let plugin_dir_root = tempfile::tempdir().unwrap();
     install_plugin_with_every_face(plugin_dir_root.path(), invalid_mcp_servers());
 
-    // 开启：宽容聚合仍返回内容（既有产品行为），但严格 MCP 路径必须失败。
-    let error = PluginSourceAdmission::Open
+    // 开启：坏插件的清单/MCP 声明只跳过该插件（按插件独立校验），不连坐其他插件。
+    let plugins = PluginSourceAdmission::Open
         .load_for_mcp(plugin_dir_root.path(), None)
-        .expect_err("严格 MCP 路径不得降级为合法配置");
-    // 失败发生在清单/MCP 解析层（`system_mcp_tools` 缺 `system_mcp` 是 typed
-    // 解析期拒绝），关键事实是「严格路径失败」，不把它降级成空配置。
-    assert!(
-        matches!(
-            error,
-            LoaderError::McpConfigInvalid { .. } | LoaderError::ManifestLoadFailed(_)
-        ),
-        "unexpected loader error: {error}"
-    );
+        .expect("非法插件 MCP 声明不得让整个加载失败");
+    assert!(plugins.is_empty(), "非法清单插件被跳过，不进入 MCP 来源");
+    let data = PluginSourceAdmission::Open
+        .load_aggregated_readonly(plugin_dir_root.path(), None)
+        .unwrap()
+        .expect("open admission returns the partial aggregate");
+    assert!(data.plugins.is_empty());
 
-    // 关闭：不读目录 ⇒ 既不返回聚合，也不触发严格路径的解析失败。
+    // 把全局启用配置写坏：开启路径读取它会失败（信任门禁 fail-closed）；
+    // 关闭路径不读插件目录，因此既不失败也不返回内容。
+    std::fs::write(
+        plugin_dir_root.path().join("plugin-settings.json"),
+        "{ not json",
+    )
+    .unwrap();
+    assert!(PluginSourceAdmission::Open
+        .load_for_mcp(plugin_dir_root.path(), None)
+        .is_err());
     assert!(PluginSourceAdmission::Closed
         .load_aggregated_readonly(plugin_dir_root.path(), None)
         .unwrap()

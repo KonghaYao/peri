@@ -425,8 +425,9 @@ pub(crate) fn load_bare_config_with_mode(
 /// 内部实现：允许注入全局路径（测试 seam）。加载顺序与校验顺序一致——被选择加载的
 /// global / plugin / project 输入先验证，再覆盖与去重；缺文件视为空配置，
 /// 非法插件来源跳过并告警，非法非插件配置仍报错。
-/// 插件来源走 MCP 专用严格入口（`load_enabled_plugins_for_mcp`），校验失败时
-/// 仅跳过插件 MCP 来源并记录诊断；非插件来源的加载/校验错误仍上抛。
+/// 插件来源经 MCP 入口按插件独立校验（`load_enabled_plugins_for_mcp`），非法
+/// 声明只跳过该插件的 MCP 来源并记录诊断，其他插件的合法 server 保留；
+/// 非插件来源的加载/校验错误仍上抛。
 ///
 /// `policy` 是 builtin 默认层的**显式**注入策略（A1 / IF-D3）：本函数不读 env，
 /// 调用方（`load_merged_config_full` 或测试）负责给出策略。

@@ -191,6 +191,8 @@ pub struct PermissionMiddleware {
     pub(super) auto_classifier: Option<Arc<dyn AutoClassifier>>,
     /// broker.request 超时，默认 300s；测试可设为短值
     pub(super) broker_timeout: std::time::Duration,
+    /// `with_scope_only`：只对外部 MCP 审批范围生效，未命中范围的调用保持基线放行。
+    pub(super) scope_only: bool,
 }
 
 impl Debug for PermissionMiddleware {
@@ -243,6 +245,7 @@ impl PermissionMiddleware {
             mode: None,
             auto_classifier: None,
             broker_timeout: BROKER_TIMEOUT,
+            scope_only: false,
         }
     }
 
@@ -255,6 +258,7 @@ impl PermissionMiddleware {
             mode: None,
             auto_classifier: None,
             broker_timeout: BROKER_TIMEOUT,
+            scope_only: false,
         }
     }
 
@@ -318,14 +322,15 @@ impl PermissionMiddleware {
             mode: Some(mode),
             auto_classifier,
             broker_timeout: BROKER_TIMEOUT,
+            scope_only: false,
         }
     }
 
     /// 只有范围、没有交互通道的 fail-closed 中间件。
     ///
     /// 用于「父会话声明了外部 MCP 审批范围，但子链没有继承到 broker」：
-    /// `Bypass` 下命中范围的调用会得到 `PolicyDenied`，而不是静默放行。
-    /// 未声明范围时本中间件对所有调用放行，与基线一致。
+    /// 命中范围的调用在任何模式下都会得到 `PolicyDenied`，而不是静默放行。
+    /// 未命中范围的调用保持无该中间件的基线放行（不按模式拒绝本地工具）。
     #[must_use]
     pub fn with_scope_only(mode: Arc<SharedPermissionMode>) -> Self {
         Self {
@@ -334,6 +339,7 @@ impl PermissionMiddleware {
             mode: Some(mode),
             auto_classifier: None,
             broker_timeout: BROKER_TIMEOUT,
+            scope_only: true,
         }
     }
 
@@ -486,7 +492,7 @@ impl PermissionMiddleware {
                     //（本端审批通道存在，只是没回答）⇒ 本端机制拒绝（裁决 R9）。
                     return Err(AgentError::ToolRejected {
                         tool: tool_call.name.clone(),
-                        reason: format!("审批超时 ({} 秒)", BROKER_TIMEOUT.as_secs()),
+                        reason: format!("审批超时 ({} 秒)", self.broker_timeout.as_secs()),
                         cause: ToolRejectionCause::PolicyDenied,
                     });
                 }
@@ -519,23 +525,25 @@ impl PermissionMiddleware {
         owner: Option<&TrustedInteractionOwner>,
         model_context: Option<peri_model::ModelCallContext>,
     ) -> AgentResult<ToolCall> {
+        // 会话声明的外部 MCP 审批范围先于权限模式：命中范围时任何模式都必须
+        // 走审批（无通道则 fail-closed），不得被 AcceptEdit 等分支自动放行。
+        if scoped_mcp_approval(mode, tool_call, origin) {
+            return match &self.broker {
+                Some(broker) => self.broker_approve(owner, broker, tool_call, origin).await,
+                None => Err(AgentError::ToolRejected {
+                    tool: tool_call.name.clone(),
+                    reason: "外部 MCP 审批范围已声明，但本端没有审批通道".to_string(),
+                    cause: ToolRejectionCause::PolicyDenied,
+                }),
+            };
+        }
+        // scope-only 实例只承担范围审批，未命中范围的调用保持子链基线放行。
+        if self.scope_only {
+            return Ok(tool_call.clone());
+        }
         match mode.load() {
-            // `Bypass` 保持全局放行；只有会话显式声明了外部 MCP 审批范围且
-            // 本次调用命中绑定来源时才升级为审批。无审批通道时不静默放行
-            // （fail-closed），因为声明已经表达了“这次调用需要人决定”。
-            PermissionMode::Bypass => {
-                if scoped_mcp_approval(mode, tool_call, origin) {
-                    return match &self.broker {
-                        Some(broker) => self.broker_approve(owner, broker, tool_call, origin).await,
-                        None => Err(AgentError::ToolRejected {
-                            tool: tool_call.name.clone(),
-                            reason: "外部 MCP 审批范围已声明，但本端没有审批通道".to_string(),
-                            cause: ToolRejectionCause::PolicyDenied,
-                        }),
-                    };
-                }
-                Ok(tool_call.clone())
-            }
+            // `Bypass` 保持全局放行（范围审批已在上面处理）。
+            PermissionMode::Bypass => Ok(tool_call.clone()),
             PermissionMode::AcceptEdit => {
                 if !is_external_mcp(origin) && is_edit_tool(&tool_call.name) {
                     Ok(tool_call.clone())
@@ -659,16 +667,21 @@ impl PermissionMiddleware {
                 Ok(resp) => resp,
                 Err(_elapsed) => {
                     // 批量结果必须与输入等长：`MiddlewareChain::run_before_tools_batch`
-                    // 会对长度不符 fail closed，因此超时按每条调用各返一条拒绝，
-                    // 不额外插入汇总条目。
-                    results.extend(calls.iter().skip(start_idx).map(|c| {
-                        Err(AgentError::ToolRejected {
-                            tool: c.name.clone(),
-                            reason: format!("审批超时 ({} 秒)", BROKER_TIMEOUT.as_secs()),
-                            // 审批未在期限内给出决定：没有任何人的决定（裁决 R9）。
-                            cause: ToolRejectionCause::PolicyDenied,
-                        })
-                    }));
+                    // 会对长度不符 fail closed，因此按输入顺序逐条重建结果；
+                    // 只有需审批未决项被拒绝，免审调用照常放行。
+                    let indexed_calls = calls.iter().enumerate().skip(start_idx);
+                    for (i, call) in indexed_calls {
+                        if self.requires_approval_for(call, origins[i].as_ref()) {
+                            results.push(Err(AgentError::ToolRejected {
+                                tool: call.name.clone(),
+                                reason: format!("审批超时 ({} 秒)", self.broker_timeout.as_secs()),
+                                // 审批未在期限内给出决定：没有任何人的决定（裁决 R9）。
+                                cause: ToolRejectionCause::PolicyDenied,
+                            }));
+                        } else {
+                            results.push(Ok(call.clone()));
+                        }
+                    }
                     return results;
                 }
             };

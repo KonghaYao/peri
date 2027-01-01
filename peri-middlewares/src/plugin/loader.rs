@@ -490,51 +490,39 @@ pub(crate) fn extract_mcp_servers(
     Ok(load_mcp_json_file(&mcp_json)?.unwrap_or_default())
 }
 
-/// 插件装配时对 MCP 配置错误采用的处理策略。
-///
-/// 严格化**只限 MCP 启动路径**：既有宽容 API（`load_enabled_plugins_aggregated`
-/// 等展示/聚合入口）保持「坏插件不阻止宿主启动」的产品行为。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpConfigPolicy {
-    /// 宽容（展示 / 面板 / skills / hooks 聚合）：记录安全诊断，该插件的 MCP 声明按空处理。
-    Lenient,
-    /// 严格（MCP 启动路径）：非法 MCP 配置直接失败，不降级为空配置。
-    Strict,
-}
-
 /// 插件清单缺失时的处置策略。
 ///
 /// 既有聚合路径允许从 marketplace 清单**生成合成 `plugin.json`**（写插件缓存目录）；
-/// 会话准备路径（lease 之前只读）不得产生任何写副作用——缺失即失败并定位插件，
+/// 会话准备路径（lease 之前只读）不得产生任何写副作用——缺失即跳过并记录诊断，
 /// 修复只发生在授权后的插件管理命令/交互路径。
+///
+/// 单个插件的清单/配置错误只跳过该插件（warn + skip），不影响其他插件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManifestPolicy {
     /// 既有行为：清单缺失时尝试生成合成清单（写插件缓存）。
     Repair,
-    /// 严格只读：清单缺失直接失败，不写、不跳过、不缓存。
+    /// 严格只读：清单缺失直接跳过（不写、不生成合成清单）。
     Readonly,
 }
 
 pub fn load_plugins(installed: &InstalledPlugins) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(installed, McpConfigPolicy::Lenient, ManifestPolicy::Repair)
+    load_plugins_with_policy(installed, ManifestPolicy::Repair)
 }
 
-/// 严格只读装配：清单缺失/非法一律以可定位的具体错误失败，不生成合成清单。
+/// 只读装配：清单缺失/非法时跳过该插件并记录诊断，不生成合成清单、不写缓存；
+/// 其他合法插件继续加载（partial）。
 pub(crate) fn load_plugins_readonly(
     installed: &InstalledPlugins,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(
-        installed,
-        McpConfigPolicy::Lenient,
-        ManifestPolicy::Readonly,
-    )
+    load_plugins_with_policy(installed, ManifestPolicy::Readonly)
 }
 
-/// 装配已安装插件；`mcp_policy` 决定非法 MCP 配置是失败还是降级，
-/// `manifest_policy` 决定缺失清单是否允许合成修复（写插件缓存）。
-fn load_plugins_with_policies(
+/// 装配已安装插件；`manifest_policy` 决定缺失清单是否允许合成修复（写插件缓存）。
+///
+/// 单插件清单非法、MCP 配置非法均按插件 warn + skip（MCP 只清空该插件的声明），
+/// 不连坐其他插件；全局启用配置读取失败仍以错误上抛（信任门禁 fail-closed）。
+fn load_plugins_with_policy(
     installed: &InstalledPlugins,
-    mcp_policy: McpConfigPolicy,
     manifest_policy: ManifestPolicy,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
     let mut result = Vec::new();
@@ -545,13 +533,8 @@ fn load_plugins_with_policies(
             Err(error) => {
                 let manifest_path = plugin_manifest_path(&plugin.install_path);
                 // 已存在但非法的清单不允许被合成清单覆盖修复，也不当作未安装：
-                // 严格路径（MCP 启动 / 只读准备）直接报错，宽容路径记录诊断后跳过该插件。
+                // 始终跳过该插件并记录诊断。
                 if manifest_path.exists() {
-                    if mcp_policy == McpConfigPolicy::Strict
-                        || manifest_policy == ManifestPolicy::Readonly
-                    {
-                        return Err(error);
-                    }
                     warn!(
                         plugin = %plugin.name,
                         error = %error,
@@ -559,15 +542,16 @@ fn load_plugins_with_policies(
                     );
                     continue;
                 }
-                // 清单文件缺失：只读准备路径以可定位的具体错误失败（不写缓存、不静默
-                // 跳过）；既有路径允许从 marketplace manifest 生成合成清单
+                // 清单文件缺失：只读准备路径不写缓存、不静默合成，跳过并告警；
+                // 既有路径允许从 marketplace manifest 生成合成清单
                 // （兼容修复前安装的插件），生成结果同样按严格语义解析。
                 if manifest_policy == ManifestPolicy::Readonly {
-                    return Err(LoaderError::ManifestLoadFailed(format!(
-                        "{}: plugin manifest missing at {}",
-                        plugin.name,
-                        manifest_path.display()
-                    )));
+                    warn!(
+                        plugin = %plugin.name,
+                        path = %manifest_path.display(),
+                        "插件清单缺失（只读发现不合成），跳过该插件"
+                    );
+                    continue;
                 }
                 if !try_generate_synthetic_manifest_fallback(
                     &plugin.install_path,
@@ -583,9 +567,6 @@ fn load_plugins_with_policies(
                 match load_manifest(&plugin.install_path) {
                     Ok(m) => m,
                     Err(error) => {
-                        if mcp_policy == McpConfigPolicy::Strict {
-                            return Err(error);
-                        }
                         warn!(
                             plugin = %plugin.name,
                             error = %error,
@@ -603,17 +584,14 @@ fn load_plugins_with_policies(
         let agents_dirs = config::extract_agents_paths(&manifest, &plugin.install_path);
         let mcp_servers = match extract_mcp_servers(&manifest, &plugin.install_path) {
             Ok(servers) => servers,
-            Err(error) => match mcp_policy {
-                McpConfigPolicy::Strict => return Err(error),
-                McpConfigPolicy::Lenient => {
-                    warn!(
-                        plugin = %plugin.name,
-                        error = %error,
-                        "插件 MCP 配置无效，跳过该插件的 MCP 声明"
-                    );
-                    HashMap::new()
-                }
-            },
+            Err(error) => {
+                warn!(
+                    plugin = %plugin.name,
+                    error = %error,
+                    "插件 MCP 配置无效，跳过该插件的 MCP 声明"
+                );
+                HashMap::new()
+            }
         };
         let data_path = plugin.install_path.join(".peri-plugin").join("data");
 
@@ -727,24 +705,23 @@ pub fn load_enabled_plugins(
     load_plugins(&select_enabled_plugins(plugin_dir_root, cwd)?)
 }
 
-/// MCP 执行专用严格入口：复用启用选择与装配逻辑，但非法 MCP 配置直接失败
-/// ——不降级为空配置、不当作未安装继续。
+/// MCP 执行入口：按插件独立校验清单与 MCP 声明；非法声明只跳过该插件的
+/// MCP 来源并记录诊断，其他插件的合法 server 继续加载（不因单个坏插件清空全部）。
 ///
 /// 只有 MCP 合并（`mcp::config`）使用本入口；`load_enabled_plugins_aggregated`
-/// 等宽容展示 API 的类型与行为保持不变。
+/// 等聚合 API 的类型与行为保持不变。
 pub(crate) fn load_enabled_plugins_for_mcp(
     plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(
+    load_plugins_with_policy(
         &select_enabled_plugins(plugin_dir_root, cwd)?,
-        McpConfigPolicy::Strict,
         ManifestPolicy::Repair,
     )
 }
 
-/// 会话准备专用严格只读入口：启用选择与装配复用同一套规则，但清单缺失/非法
-/// 一律失败并定位插件——不生成合成清单、不写插件缓存、不静默跳过。
+/// 会话准备专用只读入口：启用选择与装配复用同一套规则，但清单缺失/非法时
+/// 跳过该插件并记录诊断——不生成合成清单、不写插件缓存；其他合法插件继续加载。
 pub(crate) fn load_enabled_plugins_readonly(
     plugin_dir_root: &Path,
     cwd: Option<&Path>,
@@ -828,10 +805,11 @@ pub fn load_enabled_plugins_aggregated(
     aggregate_plugin_data(plugins)
 }
 
-/// 会话准备专用只读聚合入口：形状与宽容聚合一致，但失败直接上抛
-/// （清单缺失/非法定位到具体插件），不以空结果伪装成功。
+/// 会话准备专用只读聚合入口：形状与宽容聚合一致；单个插件的清单缺失/非法
+/// 只跳过该插件并记录诊断（其他插件保留），不生成合成清单、不写插件缓存。
 ///
-/// 准备阶段（lease 之前）只允许读——本入口不生成合成清单、不写插件缓存。
+/// 准备阶段（lease 之前）只允许读——只有全局启用配置读取失败才以错误上抛
+/// （信任门禁 fail-closed）。
 pub fn load_enabled_plugins_aggregated_readonly(
     plugin_dir_root: &Path,
     cwd: Option<&Path>,
