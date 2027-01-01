@@ -92,7 +92,7 @@ pub(super) struct TurnConfig<'turn> {
     pub(super) auxiliary_model: Option<Arc<dyn peri_model::Model>>,
 }
 
-/// Shared agent execution pipeline with auto-compact support.
+/// Shared agent execution pipeline with Async Compact support.
 ///
 /// # 调用方职责（L5 依赖反转）
 ///
@@ -192,7 +192,7 @@ pub async fn run_session_loop(ctx: SessionContext, turn: TurnInput) -> PromptRes
     }
 
     // The host has already applied environment overrides to this turn's config.
-    let disable_compact = !ctx.compact_config.auto_compact_enabled;
+    let disable_compact = !ctx.compact_config.async_compact_enabled;
 
     // 解析会话级共享的 v2 MessageQueue（经 SessionAccessPort）。
     // 缺失时（无 session_access / session 不存在）退化为独立 MessageQueue，

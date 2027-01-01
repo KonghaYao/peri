@@ -457,14 +457,21 @@ use std::collections::HashMap;
 
 use crate::tools::ContextRetention;
 
+/// Async Compact 自动触发阈值的默认窗口比例。
+pub const DEFAULT_ASYNC_COMPACT_THRESHOLD: f64 = 0.90;
+/// Async Compact 自动触发阈值的硬顶窗口比例；更宽松的配置按此执行。
+pub const MAX_ASYNC_COMPACT_THRESHOLD: f64 = 0.95;
+/// 整份压缩后按 token 预算保留的最近真实用户消息默认上限。
+pub const DEFAULT_COMPACT_USER_MESSAGE_MAX_TOKENS: u32 = 20_000;
+
 fn default_true() -> bool {
     true
 }
-fn default_threshold_095() -> f64 {
-    0.95
+fn default_async_compact_threshold() -> f64 {
+    DEFAULT_ASYNC_COMPACT_THRESHOLD
 }
-fn default_auto_compact_target() -> f64 {
-    0.60
+fn default_compact_user_message_max_tokens() -> u32 {
+    DEFAULT_COMPACT_USER_MESSAGE_MAX_TOKENS
 }
 /// 显式配置只可增加保护；语义策略来自工具目录，不再按名字永久豁免。
 fn default_excluded_tools() -> Vec<String> {
@@ -481,62 +488,50 @@ fn default_summary_max_requests() -> u32 {
 fn default_max_resident_history_bytes() -> u64 {
     128 * 1024 * 1024
 }
-/// serde 反序列化时校验 compact 比例在 [0.0, 1.0] 范围内，
-/// 超出则 clamp 并发出警告，防止配置错误导致触发或目标水位
-/// 被静默绕过（如 auto_compact_threshold 误设为 1.2 时 budget_pct 永不满足条件）。
-fn deserialize_compact_ratio<'de, D>(deserializer: D, field: &'static str) -> Result<f64, D::Error>
+/// serde 反序列化时校验触发阈值：非法（非有限或负数）回落到文档默认值，
+/// 超过硬顶按硬顶 clamp；绝不把笔误 clamp 成 0.0 造成每轮必触发。
+fn deserialize_threshold_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let val = f64::deserialize(deserializer)?;
     if !val.is_finite() || val < 0.0 {
-        tracing::warn!("compact_v2 配置: {field}={val} 无效（非正数或非有限），已 clamp 到 0.0");
-        return Ok(0.0);
+        tracing::warn!(
+            "compact_v2 配置: async_compact_threshold={val} 非法（负数或非有限），回落默认 {DEFAULT_ASYNC_COMPACT_THRESHOLD}"
+        );
+        return Ok(DEFAULT_ASYNC_COMPACT_THRESHOLD);
     }
-    if val > 1.0 {
-        tracing::warn!("compact_v2 配置: {field}={val} 超出合法范围 (0.0..=1.0)，已 clamp 到 1.0");
-        return Ok(1.0);
+    if val > MAX_ASYNC_COMPACT_THRESHOLD {
+        tracing::warn!(
+            "compact_v2 配置: async_compact_threshold={val} 超过硬顶 {MAX_ASYNC_COMPACT_THRESHOLD}，已 clamp 到硬顶"
+        );
+        return Ok(MAX_ASYNC_COMPACT_THRESHOLD);
     }
     Ok(val)
-}
-
-fn deserialize_threshold_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_compact_ratio(deserializer, "auto_compact_threshold")
-}
-
-fn deserialize_target_range<'de, D>(deserializer: D) -> Result<f64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_compact_ratio(deserializer, "auto_compact_target")
 }
 
 /// Compact 系统配置（纯数据契约；配置来源为外部配置文件）。
 ///
 /// 反序列化时自动 clamp 阈值到 [0.0, 1.0] 并 warn，防止配置错误导致
-/// budget 检查被静默绕过。摘要仅异步生成。
+/// budget 检查被静默绕过。摘要仅异步生成。旧键 `auto_compact_enabled`、
+/// `auto_compact_threshold` 作为 alias 继续可读；已废弃的 `auto_compact_target`
+/// 不再有对应字段，serde 会忽略它且不参与任何行为。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactConfig {
-    #[serde(default = "default_true")]
-    pub auto_compact_enabled: bool,
-    /// Async Compact 自动触发阈值（百分比，0.0–1.0）。
+    #[serde(default = "default_true", alias = "auto_compact_enabled")]
+    pub async_compact_enabled: bool,
+    /// Async Compact 自动触发阈值（窗口比例，0.0–0.95），默认 0.90，硬顶 0.95。
     #[serde(
-        default = "default_threshold_095",
+        default = "default_async_compact_threshold",
+        alias = "auto_compact_threshold",
         deserialize_with = "deserialize_threshold_range"
     )]
-    pub auto_compact_threshold: f64,
-    /// Async Compact 目标水位（窗口比例，0.0–1.0）。
+    pub async_compact_threshold: f64,
+    /// 整份压缩后按 token 预算保留尾部的上限；默认 20000，实际还受窗口五分之一限制。
     ///
-    /// 一次由自动阈值、超窗或驻留预算触发的压缩工作会迭代多个安全选段，
-    /// 直到估测上下文利用率不高于该水位，或没有满足最小进展的安全选段。
-    #[serde(
-        default = "default_auto_compact_target",
-        deserialize_with = "deserialize_target_range"
-    )]
-    pub auto_compact_target: f64,
+    /// 尾部从最新消息向前累积到预算边界，边界按工具调用/结果配对对齐。
+    #[serde(default = "default_compact_user_message_max_tokens")]
+    pub compact_user_message_max_tokens: u32,
     /// 显式附加保护工具名；默认空，工具目录中的语义保护仍优先。
     #[serde(default = "default_excluded_tools", alias = "micro_excluded_tools")]
     pub excluded_tools: Vec<String>,
@@ -572,9 +567,9 @@ pub struct CompactConfig {
 impl Default for CompactConfig {
     fn default() -> Self {
         Self {
-            auto_compact_enabled: default_true(),
-            auto_compact_threshold: default_threshold_095(),
-            auto_compact_target: default_auto_compact_target(),
+            async_compact_enabled: default_true(),
+            async_compact_threshold: default_async_compact_threshold(),
+            compact_user_message_max_tokens: default_compact_user_message_max_tokens(),
             excluded_tools: default_excluded_tools(),
             summary_max_tokens: default_summary_max_tokens(),
             summary_max_requests: default_summary_max_requests(),
@@ -595,15 +590,15 @@ impl CompactConfig {
     /// 在已有配置基础上应用环境变量覆盖
     pub fn apply_env_overrides(&mut self) {
         if std::env::var("DISABLE_COMPACT").is_ok() {
-            self.auto_compact_enabled = false;
+            self.async_compact_enabled = false;
         }
         if std::env::var("DISABLE_AUTO_COMPACT").is_ok() {
-            self.auto_compact_enabled = false;
+            self.async_compact_enabled = false;
         }
         if let Ok(val) = std::env::var("COMPACT_THRESHOLD") {
             if let Ok(threshold) = val.parse::<f64>() {
                 if (0.0..=1.0).contains(&threshold) {
-                    self.auto_compact_threshold = threshold;
+                    self.async_compact_threshold = threshold.min(MAX_ASYNC_COMPACT_THRESHOLD);
                 }
             }
         }

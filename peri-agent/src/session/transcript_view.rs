@@ -126,6 +126,21 @@ impl MessageTranscript {
         self.flags_ref(id)?.projection.as_ref()
     }
 
+    /// 当前活跃 own 条目（不含继承区与已排除原文）的 reserved 字节下界。
+    ///
+    /// 驻留预算只应统计可回收的活跃自有正文，避免继承区或易失已排除原文
+    /// 让预算永久超限并反复空转触发。
+    #[must_use]
+    pub fn active_own_reserved_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .skip(self.ancestor_len)
+            .filter(|(_, entry)| !self.is_excluded(entry.id()))
+            .map(|(_, entry)| crate::session::memory_probe::transcript_entry_bytes(entry).reserved)
+            .sum()
+    }
+
     /// 按 id 获取消息标记，消息不存在时返回 None
     ///
     /// 与 `flags()` 不同：此方法先确认 id 存在于索引表中，

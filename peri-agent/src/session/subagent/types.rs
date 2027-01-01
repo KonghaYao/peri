@@ -375,7 +375,7 @@ pub struct SubagentSpawnConfig {
     /// deferred 工具解析器（None = DirectToolInvocationResolver；middlewares 传
     /// ExecuteExtraToolResolver 保持包装层语义）
     pub tool_invocation_resolver: Option<Arc<dyn ToolInvocationResolver>>,
-    /// auto-compact 阈值配置（None = 不启用）
+    /// Async Compact 阈值配置（None = 不启用）
     pub compact_config: Option<CompactConfig>,
     /// 上下文预算（None = 不追踪 token 使用率）
     pub context_budget: Option<ContextBudget>,
@@ -612,7 +612,7 @@ pub struct SubagentResumeConfig {
     /// deferred 工具解析器（None = DirectToolInvocationResolver；middlewares 传
     /// ExecuteExtraToolResolver 保持包装层语义）
     pub tool_invocation_resolver: Option<Arc<dyn ToolInvocationResolver>>,
-    /// auto-compact 阈值配置（None = 不启用）
+    /// Async Compact 阈值配置（None = 不启用）
     pub compact_config: Option<CompactConfig>,
     /// 上下文预算（None = 不追踪 token 使用率）
     pub context_budget: Option<ContextBudget>,

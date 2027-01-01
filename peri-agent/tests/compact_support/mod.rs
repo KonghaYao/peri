@@ -76,7 +76,7 @@ impl Scenario {
         )
         .with_context_budget(ContextBudget::new(window))
         .with_compact_config(CompactConfig {
-            auto_compact_threshold: 0.1,
+            async_compact_threshold: 0.1,
             ..Default::default()
         })
         .with_compact_llm(self.worker.clone())

@@ -528,6 +528,16 @@ async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_
         .unwrap();
     assert_eq!(archived.as_message().unwrap().content(), OLD.repeat(2048));
     assert!(snapshot.flags[&archived.id()].excluded);
+    let instruction_payload = snapshot
+        .payloads
+        .iter()
+        .find(|payload| {
+            payload
+                .as_message()
+                .is_some_and(|message| message.content() == instruction)
+        })
+        .expect("the instruction remains in canonical history");
+    assert!(snapshot.flags[&instruction_payload.id()].excluded);
     assert!(snapshot.payloads.iter().any(|payload| payload
         .as_message()
         .is_some_and(|message| message.content().contains(SUMMARY))));
@@ -544,7 +554,7 @@ async fn a06_full_commit_then_flush_failure_preserves_archive_and_restores_only_
         .map(|message| message.content())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains(instruction));
+    assert!(!text.contains(instruction));
     assert!(text.contains(SUMMARY));
     assert!(!text.contains(OLD));
     crate::host::executor_flow_tests::compact_history_tests::assert_next_turn_sees_summary(

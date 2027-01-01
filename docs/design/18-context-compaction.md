@@ -9,47 +9,37 @@
 | 情形 | 行为 |
 | --- | --- |
 | 已有任务 | 复用同一会话的在途工作。完成后优先验证结果。 |
-| 低于自动阈值且驻留字节未超限 | 沿用当前视图。没有窗口时关闭比例触发。 |
-| 达到自动阈值或驻留字节超限 | 尝试选取一段历史并启动后台摘要。只要请求能装入窗口，Reason 继续使用原视图。发布后同一压缩工作可继续迭代其他安全选段，直到估测用量不高于目标水位或没有满足进展门槛的选段。 |
-| 已超窗且有安全选段 | Loop 让出。Runtime 仅在任务完成且原请求仍有效时复核预算并恢复。 |
-| 无可用选段、受保护内容过大或重算后没有进展 | 保留原文并照常发送请求，由模型供应商返回超窗错误。生成失败后，后续请求跳过原版本的失败区间，仍可选择其他安全区间。失败区间的长度不计入可节省的预算。 |
+| 低于 Async Compact 阈值且驻留字节未超限 | 沿用当前视图。没有窗口时关闭比例触发。 |
+| 达到 Async Compact 阈值、已超窗或驻留字节超限 | 对活跃自有历史做一次前缀替换：按协议安全边界选出保留尾部，前缀 `0..boundary` 替换为一条 compact 信息（摘要 user 消息），尾部保持原样。只要请求能装入窗口，Reason 继续使用原视图。 |
+| 已超窗 | Loop 让出。Runtime 仅在任务完成且原请求仍有效时复核预算并恢复；发布后仍超窗且估测严格下降时可再触发一次前缀压缩。 |
+| 无可用压缩内容、摘要失败或重算后没有进展 | 保留原历史并照常发送请求，由 provider 返回超窗错误；摘要恢复预算耗尽的生成失败仍以 `CompactRecoveryExhausted` 显式结束本轮。失败快照可由后续显式触发重试。 |
 
-配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。自动阈值 `auto_compact_threshold` 默认为窗口的 95%，目标水位 `auto_compact_target` 默认为窗口的 60%。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值统计 transcript 自有与继承区的 reserved bytes，不能推断进程 RSS。关闭自动触发仍恢复已提交的摘要和旧投影。
+配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。开关 `async_compact_enabled` 默认开启，旧键 `auto_compact_enabled` 作为反序列化别名继续可读；Async Compact 触发阈值 `async_compact_threshold` 默认为窗口的 90%（200k 窗口为 180,000 tokens），硬顶 95%（超出按 95% clamp），旧键 `auto_compact_threshold` 同样作为别名可读。已废弃的目标水位 `auto_compact_target` 不再有对应字段，旧键被 serde 忽略且不参与任何行为。非法阈值（负数或非有限数）回落默认 0.90，不再 clamp 成 0.0 的必触发值。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值只统计**活跃自有区**（不含 inherited 与已排除原文）的 reserved bytes，不能推断进程 RSS；超限触发后记录水位，需超过上次触发水位才会再次触发（滞后），避免继承区或易失原文造成空转。关闭 Async Compact 仍恢复已提交的摘要和旧投影。
 
-一次由自动阈值、超窗或驻留预算触发的压缩工作按序发布多个安全选段，每段仍独立生成、校验与发布摘要。只要请求能装入窗口，主动阈值触发的首段不打断当前请求；后续选段在发布边界继续推进，使估测用量不高于窗口的 `min(auto_compact_target, auto_compact_threshold)`（默认 60%）。发布后估计值必须严格下降才能继续选段；若没有满足进展门槛的安全选段，请求已装入窗口时保留现状并允许继续推理，仍超窗且无可继续选段时照常发送请求，由模型供应商返回超窗错误。已发布的摘要自身受保护并固定其前驱，仍只选择其他安全区间。
+`compact_user_message_max_tokens`（默认 20,000）控制压缩后保留尾部的 token 预算；实际预算同时不超过窗口的五分之一。尾部只保留最近的活跃自有条目，前缀中旧 assistant/tool 工作、旧摘要、提醒、受保护证据和用户消息一并进入摘要输入，不再按保留策略或保护边界筛选。Codex 的 65% 后台预压缩与 post-turn 阈值（默认 0）以及 OpenAI 原生 compaction item / `compaction_trigger` 能力分支尚未启用，作为后续扩展点。
 
-尚未超窗且由自动 token 阈值触发的主动摘要要求**整份可安全回收历史**在扣除最小摘要行后至少达到完整窗口的十分之一；不再要求单个连续区间独自达到该值，避免保护边界把可回收历史切碎后无法启动工作。已超窗，或仅由驻留字节预算触发的压缩不受该门槛约束：前者仍需能关闭超窗缺口或取得可继续迭代的进展，后者只需存在能净缩小视图的安全选段。目标水位推进期间，后续选段须在扣除最小摘要行后净回收至少 `min(距目标缺口, 完整窗口的二十分之一)`，以有界段数逼近目标并避免为极碎历史反复调用摘要模型。
+纯前缀替换不设保护规则、工具 retention/回执保护、旧摘要保护、最小收益门槛、排除区间或碎片多段迭代。边界只保证协议有效：若尾部起点会拆开 `tool_call` / `tool_use` 与 `tool_result` 配对，边界向前扩展到对应调用消息，尾部其余消息逐字节保持原样。继承的 ancestor 区只读，不参与自有区压缩。一次压缩后上下文只剩 compact 信息与保留尾部；摘要消息本身在后续压缩中不被特殊保护，可再次进入前缀被新摘要替换。同一压力样本只调度一次，压缩发布后需要新的正增长或压力证据才会再次触发主动阈值压缩。
 
-## 选区、首次处理与工具配对
-
-[选段器](../../peri-agent/src/agent/compact_v2/selection.rs) 读取当前会话已提交且有效的自有历史。继承区只读。仍生效的要求、用户原话、提醒、未确认输入、错误、不可替代的证据和跨消息依赖形成边界。含未知工具、无执行证据或未终态的副作用结果、重复调用身份、不完整调用或原生回放状态的交换留在原处。可复算工具的一批调用必须和所有成功结果一并入选；成功的副作用收据在携带 typed 终态（`Completed`、`Failed`、`Cancelled`、`TimedOut`）时也可入选，运行中、状态未知或缺少执行证据的结果不得入选。显式排除工具或更严的保留策略优先。
-
-`folder_operations` 支持创建目录。审批可以改写参数，仅凭历史中的原始请求无法证明执行时只读，因此完整保留该工具的回执。内置 `monitor_read` 成功读取后会推进恢复游标，事件可能过期，已读页面按任务状态保留。
-
-一次只选择一个连续区间。开头的约束可跳过，段内遇到保护边界即分开计算。例如只读要求后有两批可复算交换，第二批还没被主模型处理，随后有新补充。此时只能替换第一批。摘要期间收到的后续输入按原顺序留在第二批和补充之后。
-
-相邻的两批交换都可替换、但摘要模型一次只能容纳一批时，先处理能节省空间的前一批。否则后一批的摘要会把前一批的末条回执固定为位置依据，后续无法再压缩这批交换。不同保护边界之间仍分别比较可节省的空间；净收益相同的候选优先更靠后的区间，使选段之前的历史保持原字节，尽量保留 provider 前缀缓存。
-
-[请求回执](../../peri-agent/src/session/transcript/coverage.rs) 由最终请求的来源 ID 和实际内容版本产生，随有效模型响应一起提交。替换一条回复时，原先已经确认的段外输入回执随摘要保存。摘要本身不签发新的确认。回退和恢复重新核对版本。
+压缩前的活跃前缀条目全部标记 `excluded` 与 `superseded_by = 摘要 ID`；摘要携带 `compact_range`（`source` 指向前缀首尾，`after = None` 使摘要位于自有区最前，`prior_receipts` 保留仍存活跃来源的已提交回执），因此已发布摘要替换整个前缀而不只是某个连续工具交换。
 
 ## 生成、发布与让出
 
-1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、版本、相邻边界和有效前缀。执行器仅收到选段副本与生成配置，不持有历史写入权。跳过和生成期间都不会在 transcript 预写占位行；TUI 的压缩中提示只是本地展示层状态，不进入历史。
-2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
-3. 发布前重查归属、配置、区间、边界、保护和工具配对。允许无关的尾部追加。内容改变、任务失效、回退、空摘要或加入续接提示后没有净节省，均保留原内容。已发出的请求继续持有原快照。
+1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、有效前缀和内容版本。执行器仅收到被压缩前缀的模型可见消息副本与生成配置，不持有历史写入权。跳过和生成期间都不会在 transcript 预写占位行；TUI 的压缩中提示只是本地展示层状态，不进入历史。
+2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。摘要请求超过模型上下文窗口时从最旧的历史消息开始裁剪并重试同一逻辑请求；裁完仍超窗时把 provider 的超窗错误原样返回。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
+3. 发布前重查归属、配置、前缀/历史版本与工具配对。无关的尾部追加允许保留并出现在压缩后尾部之后；摘要未净缩小、内容校验失败、版本不匹配或生成失败只丢弃本次摘要并保留原内容，不升级为致命 `LlmError`：请求仍可装入窗口时良性跳过继续，仍超窗时照常发送请求，由 provider 返回超窗错误；摘要恢复预算耗尽仍以 `CompactRecoveryExhausted` 显式结束本轮。失败不永久拉黑同一快照，后续显式触发可重试（单次任务仍受 3 次逻辑请求与 180s 整项超时约束）。已发出的请求继续持有原快照。
 4. [Transcript](../../peri-agent/src/session/transcript/message_transcript.rs) 等待已有写入后提交摘要消息和替换关系。确认提交后才更新热态、释放已归档的自有正文并重建索引。结果不确定时必须重载。易失会话仍保留被排除的原文。
-5. [Runtime](../../peri-agent/src/agent/stages/compact/runtime.rs) 保留让出请求的执行身份、Loop 入口已获准的输入 ID 和已耗迭代预算。停止当前请求撤销续跑，回退和关闭使任务失效。若重算后的实际估计值严格下降，无论仍超窗还是仍高于目标水位，都可继续选择另一段历史，已经发布的摘要不会被再次选取。普通摘要结果只在可发布的执行边界处理，不单独启动推理。会话结束当前轮时尚未完成的工作可在下一次进入同一会话时发布；收尾发布后若仍高于目标水位，已启动的后续后台工作同样留待下一次进入时继续。
+5. [Runtime](../../peri-agent/src/agent/stages/compact/runtime.rs) 保留受阻请求的执行身份、Loop 入口已获准的输入 ID 和已耗迭代预算。停止当前请求撤销续跑，回退和关闭使任务失效。若重算后的实际估计值严格下降且仍超窗，可再启动一次前缀压缩；请求装入窗口后不再为达到某个目标水位继续迭代。普通摘要结果只在可发布的执行边界处理，不单独启动推理。会话结束当前轮时尚未完成的工作可在下一次进入同一会话时发布；收尾发布后若仍超窗，已启动的后续后台工作同样留待下一次进入时继续。
 
 ## 压缩中状态与可观察事件
 
-- `PendingCompact` 成功调度新的后台摘要任务时发出 `CompactScheduled`（`peri/agent_event` 为 `compact_scheduled`）；复用已有在途任务、调度失败、取消或没有安全选段时不重发。它与提交发布阶段才发出的 `CompactStarted` 区分：Langfuse compact span 仍以发布阶段为起点，`CompactScheduled` 只驱动客户端的压缩中状态。
+- `PendingCompact` 成功调度新的后台摘要任务时发出 `CompactScheduled`（`peri/agent_event` 为 `compact_scheduled`）；复用已有在途任务、调度失败、取消或没有可用压缩内容时不重发。它与提交发布阶段才发出的 `CompactStarted` 区分：Langfuse compact span 仍以发布阶段为起点，`CompactScheduled` 只驱动客户端的压缩中状态。
 - 提交成功发 `MessagesCompacted`（客户端 `compact_completed`）；未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
 - TUI 在消息流/当前回合的 SystemNote 区域显示一条本地压缩中行（`app-compact-compressing`，按稳定内容标记识别，不进入 transcript）。`compact_completed` 清除该行并显示完成提示，`compact_ended`、回退、执行失败或会话重置清除该行。仅收到发布阶段 `CompactStarted`（旧端或调度事件缺失）时不注入该行，安全降级为只显示既有完成提示。
 - 后台任务跨 turn 存活，其压缩中行随 turn 结束归档到已提交展示区并保持可见，直到上述终态事件到达。事件出口按 turn 订阅，不跨 turn 保留发送权：若任务在 turn 结束后失败/超时，其终态在下一次进入同一会话的 Compact 边界发布时以 `CompactEnded` 收敛；期间回退、`/clear` 或会话重置会直接清除该行。
 
 ## 存储、fork 与 rewind
 
-SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/src/store/history.rs)。原文按原始顺序留在完整历史中，替换关系 `superseded_by` 指向同一事务追加的摘要。摘要持久化 `compact_range`，记录原区间首尾、有效前驱和此前已提交的回执。有效快照在过滤已排除行后按前驱把摘要放回选段原处。前驱缺失、相互成环或重复占用同一位置时拒绝恢复。
+SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/src/store/history.rs)。原文按原始顺序留在完整历史中，替换关系 `superseded_by` 指向同一事务追加的摘要。摘要持久化 `compact_range`，记录原前缀首尾、有效前驱和此前已提交的回执。有效快照在过滤已排除行后按前驱把摘要放回原位置。前驱缺失、相互成环或重复占用同一位置时拒绝恢复。
 
 独立 fork 重映射来源、前驱和回执中的消息身份。冻结继承区只携带已授权内容，不能通过摘要获取父会话其他正文。rewind 撤销摘要时，事务同时解除失去替代依据的排除标记。热态从提交后的有效集合恢复，释放过的原文可以重新出现。
 
@@ -73,6 +63,6 @@ SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/
 
 ## 验证
 
-[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖生成期追加、事务成功后的热态与冷恢复、显式回退、失败、超窗重入和停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
+[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、90% 阈值与 95% 硬顶、超窗前缀压缩、摘要请求超窗裁剪与阻塞、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

@@ -25,7 +25,8 @@ fn summary_instruction_lists_recovery_resources_before_current_state() {
     assert!(prompt.contains(
         "Work which depends on a running background task or subagent waits for its result"
     ));
-    assert!(prompt.contains("only this completed history segment"));
+    assert!(prompt.contains("Summarize the supplied conversation history into a handoff summary"));
+    assert!(prompt.contains("retained tail stays unchanged"));
     assert!(prompt.contains("Preserve task dependencies"));
     assert!(prompt.contains("Never invent a missing id"));
     assert!(prompt.contains("Contract: X. Recent actual: Y (deviation)."));

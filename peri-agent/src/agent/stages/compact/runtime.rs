@@ -47,7 +47,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                                 if !matches!(error, AgentError::CompactPending) {
                                     tracing::warn!(
                                         %error,
-                                        "chained compaction could not continue after settlement"
+                                        "compaction could not continue after settlement"
                                     );
                                 }
                             }
@@ -69,8 +69,9 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
             }
             return outcome;
         }
-        // More than one safe interval can be needed. Stay outside the Loop
-        // until the same request fits or reduction stops making progress.
+        // A request that still cannot fit may need more than one safe
+        // interval. Stay outside the Loop until it fits or reduction stops
+        // making progress.
         loop {
             context.model_view.release();
             let Some(mut ready) = context.compact.pending_compact.completion() else {

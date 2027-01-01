@@ -247,14 +247,38 @@ fn exchange(ctx: &StageContext) -> crate::messages::MessageId {
 }
 
 #[tokio::test]
-async fn running_job_is_reused_and_published_between_constraints_and_protected_tail() {
+async fn running_job_is_reused_and_prefix_compaction_preserves_tail_and_rewind() {
     let (bound, mut ctx, main, worker, mut events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
     ctx.compact
         .compact_config
         .as_mut()
         .unwrap()
-        .auto_compact_threshold = 0.1;
-    let archived = exchange(&ctx);
+        .compact_user_message_max_tokens = 200;
+    let old_user = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old instruction"));
+    let archived = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("x".repeat(8_000)));
+    let tail_user = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("keep this tail"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 2_700,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
@@ -267,29 +291,31 @@ async fn running_job_is_reused_and_published_between_constraints_and_protected_t
         .write()
         .append(BaseMessage::human("arrived during summary"));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
-    assert!(ctx.session.transcript.read().get(archived).is_some());
     let request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
-    assert!(request.contains("historical data"));
-    assert!(!request.contains("read-only"));
-    assert!(!request.contains("must be read first"));
+    assert!(request.contains("old instruction"));
+    assert!(!request.contains("keep this tail"));
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
     assert!(main.requests.lock().is_empty());
-    let hot = {
+    let summary_id = {
         let history = ctx.session.transcript.read();
         let messages = history.visible_messages();
-        assert_eq!(messages.len(), 6);
-        assert_eq!(messages[0].content(), "read-only");
-        assert!(messages[1].content().contains("RECOVERED"));
-        assert_eq!(messages[2].tool_calls()[0].id, "new");
-        assert_eq!(messages[3].content(), "must be read first");
-        assert_eq!(messages[4].content(), "new instruction");
-        assert_eq!(messages[5].id(), appended);
-        let protected = history.compact_protected_ids();
-        assert!(protected.contains(&messages[3].id()));
-        assert!(protected.contains(&appended));
-        assert!(!protected.contains(&messages[0].id()));
-        messages.iter().map(|m| m.id()).collect::<Vec<_>>()
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(messages[0]
+            .content()
+            .contains(crate::agent::compact_v2::CONTINUATION_HINT));
+        assert!(messages[0].content().contains("RECOVERED"));
+        assert_eq!(messages[1].id(), tail_user);
+        assert_eq!(messages[2].id(), appended);
+        messages[0].id()
+    };
+    let visible_ids = {
+        let history = ctx.session.transcript.read();
+        history
+            .visible_messages()
+            .iter()
+            .map(|message| message.id())
+            .collect::<Vec<_>>()
     };
     let cold = bound
         .resources
@@ -298,39 +324,26 @@ async fn running_job_is_reused_and_published_between_constraints_and_protected_t
         .unwrap();
     assert_eq!(
         cold.payloads.iter().map(|m| m.id()).collect::<Vec<_>>(),
-        hot
+        visible_ids
     );
     let all = bound
         .resources
         .load_session_snapshot(&bound.thread_id)
         .await
         .unwrap();
-    assert!(all.payloads.iter().any(|m| m.id() == archived));
-    assert_eq!(all.flags[&archived].superseded_by(), Some(hot[1]));
+    assert_eq!(all.flags[&archived].superseded_by(), Some(summary_id));
+    assert_eq!(all.flags[&old_user].superseded_by(), Some(summary_id));
+    assert!(all.payloads.iter().any(|payload| payload.id() == archived));
     let mut history = std::mem::take(&mut *ctx.session.transcript.write());
-    // A rewind through the last originally appended input removes the
-    // physically later publication, restoring bodies no longer held in RAM.
-    history.rewind_to(appended).await.unwrap();
+    history.rewind_to(tail_user).await.unwrap();
     assert!(history.get(archived).is_some());
     assert!(!history.is_excluded(archived));
-    assert!(history.get(hot[1]).is_none());
-    let reloaded = bound
-        .resources
-        .load_active_snapshot(&bound.thread_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        history
-            .active_payloads()
-            .iter()
-            .map(|m| m.id())
-            .collect::<Vec<_>>(),
-        reloaded.payloads.iter().map(|m| m.id()).collect::<Vec<_>>()
-    );
+    assert!(!history.is_excluded(old_user));
+    assert!(history.get(summary_id).is_none());
     *ctx.session.transcript.write() = history;
     assert_eq!(
         std::iter::from_fn(|| events.try_observe())
-            .filter(|e| matches!(e, ObserveEvent::MessagesCompacted { .. }))
+            .filter(|event| matches!(event, ObserveEvent::MessagesCompacted { .. }))
             .count(),
         1
     );
@@ -344,7 +357,7 @@ async fn same_id_content_change_or_explicit_rewind_discards_a_job() {
             .compact_config
             .as_mut()
             .unwrap()
-            .auto_compact_threshold = 0.;
+            .async_compact_threshold = 0.;
         let old = exchange(&ctx);
         worker.paused.store(true, Ordering::SeqCst);
         assert!(!step(&ctx).await.unwrap());
@@ -462,30 +475,45 @@ async fn stop_during_yield_never_restarts_the_request_or_cancels_the_job() {
 }
 
 #[tokio::test]
-async fn protected_overflow_admits_the_primary_request_without_starting_a_worker() {
-    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
-    ctx.session
-        .transcript
-        .write()
-        .append(BaseMessage::ai("eligible ".repeat(200)));
-    let id = ctx
+async fn protected_history_still_compacts_without_protection_rules() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    let big_user = ctx
         .session
         .transcript
         .write()
-        .append(BaseMessage::human("large constraint ".repeat(2000)));
-    let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
-    assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    let requests = main.requests.lock();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0]
-        .iter()
-        .any(|message| message.content().contains("large constraint")));
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
-    assert!(ctx.session.transcript.read().get(id).is_some());
+        .append(BaseMessage::human("large constraint ".repeat(2_000)));
+    let tail_ai = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("eligible ".repeat(200)));
+    ctx.compact.context_budget = Some(ContextBudget::new(4_000));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 3_700,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 2, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+    assert_eq!(visible[1].id(), tail_ai);
+    assert!(!visible.iter().any(|message| message.id() == big_user));
 }
 
 #[tokio::test]
-async fn failure_does_not_restart_the_same_generation() {
+async fn summary_failure_surfaces_recovery_error_without_killing_turn_and_can_retry() {
     let (_bound, ctx, main, worker, _) = make_scenario(usize::MAX, false).await;
     let id = ctx
         .session
@@ -498,27 +526,14 @@ async fn failure_does_not_restart_the_same_generation() {
             result,
             LoopResult::Error(AgentError::CompactRecoveryExhausted { .. })
         ),
-        "{result:?}"
+        "summary failure must surface CompactRecoveryExhausted, not fatal LlmError: {result:?}"
     );
-    assert!(step(&ctx).await.is_ok_and(|compacted| !compacted));
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     assert!(main.requests.lock().is_empty());
-    ctx.session
-        .queue
-        .push_async(QueuedMessage::prompt(
-            MessageSource::UserInput,
-            BaseMessage::human("continue after failed summary"),
-        ))
-        .await;
-    let result = crate::agent::stages::run_react_loop(ctx.clone(), 8).await;
-    assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    let requests = main.requests.lock();
-    assert_eq!(requests.len(), 2);
-    assert!(requests[0]
-        .iter()
-        .any(|message| message.content().contains("large background")));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     assert!(ctx.session.transcript.read().get(id).is_some());
+    // The failed snapshot is not permanently rejected: an explicit retry may schedule again.
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    ctx.compact.pending_compact.cancel();
 }
 
 #[test]
@@ -877,72 +892,88 @@ async fn an_append_at_the_commit_ack_boundary_survives_publication() {
 }
 
 #[tokio::test]
-async fn over_window_can_make_progress_on_distinct_ranges_without_spending_another_step() {
-    let (_bound, ctx, main, worker, _) = make_scenario(0, false).await;
+async fn over_window_prefix_compaction_fits_without_another_step() {
+    let (_bound, ctx, main, worker, _events) = make_scenario(0, false).await;
     {
         let mut history = ctx.session.transcript.write();
         history.append(BaseMessage::ai("x".repeat(20_000)));
         history.append(BaseMessage::human("do not cross"));
         history.append(BaseMessage::ai("y".repeat(20_000)));
     }
-    // Exactly two primary calls fit the iteration budget, with no spare
-    // iteration for a synthetic prompt or for either summary generation.
     let result = crate::agent::stages::run_react_loop(ctx, 2).await;
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     let requests = main.requests.lock();
     assert_eq!(requests.len(), 2);
-    let first = &requests[0];
-    assert!(first[0].content().contains("RECOVERED"));
-    assert_eq!(first[1].content(), "do not cross");
-    assert!(first[2].content().contains("RECOVERED"));
-    let inputs = worker.requests.lock();
-    assert_eq!(inputs.len(), 2);
-    let a = serde_json::to_string(&inputs[0]).unwrap();
-    let b = serde_json::to_string(&inputs[1]).unwrap();
-    let (x, y) = (
-        |s: &str| s.contains("xxxxxxxxx") && !s.contains("yyyyyyyyy"),
-        |s: &str| s.contains("yyyyyyyyy") && !s.contains("xxxxxxxxx"),
-    );
-    assert!((x(&a) && y(&b)) || (y(&a) && x(&b)));
+    assert!(requests[0]
+        .iter()
+        .any(|message| message.content().contains("RECOVERED")));
 }
 
 #[tokio::test]
-async fn adjacent_ranges_shrink_in_order_without_pinning_the_first_as_an_anchor() {
-    let (_bound, mut ctx, main, _, _events) = make_scenario(0, false).await;
-    let worker = Arc::new(SummaryModel {
-        window: Some(8_000),
-        ..Default::default()
-    });
-    ctx.compact.compact_llm = Some(worker.clone());
-    // Either interval alone fits the worker. The primary needs both savings
-    // to keep the user constraint and still fit its 3,840-token input budget.
-    {
-        let mut history = ctx.session.transcript.write();
-        history.append(BaseMessage::human("keep".repeat(1_200)));
-        history.append(BaseMessage::ai("x".repeat(11_600)));
-        history.append(BaseMessage::ai("y".repeat(12_000)));
-    }
-    let result = crate::agent::stages::run_react_loop(ctx, 2).await;
-    assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    let inputs = worker.requests.lock();
-    assert_eq!(inputs.len(), 2);
-    assert!(serde_json::to_string(&inputs[0])
+async fn prefix_boundary_keeps_tool_call_and_result_paired() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(100_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
         .unwrap()
-        .contains("xxxxxxxxx"));
-    assert!(serde_json::to_string(&inputs[1])
-        .unwrap()
-        .contains("yyyyyyyyy"));
-    let requests = main.requests.lock();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0][0].content(), "keep".repeat(1_200));
-    assert!(requests[0][1].content().contains("RECOVERED"));
-    assert!(requests[0][2].content().contains("RECOVERED"));
-    assert!(requests[0].iter().any(|m| m.content() == "original task"));
+        .compact_user_message_max_tokens = 50;
+    let old_user = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old prefix"));
+    let call = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "c1",
+                "Work",
+                serde_json::json!({"arg": "a".repeat(400)}),
+            )],
+        ));
+    let result = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::tool_result("c1", "ok"));
+    let done = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("done"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 95_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 4, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+    assert_eq!(visible[1].id(), call);
+    assert_eq!(visible[2].id(), result);
+    assert_eq!(visible[3].id(), done);
+    assert!(!visible.iter().any(|message| message.id() == old_user));
 }
 
 #[tokio::test]
-async fn repeated_final_projection_overflow_reuses_the_same_job_and_admits_without_restarting_failed_retry(
-) {
+async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_failed_retry() {
     let (_bound, ctx, main, worker, _) = make_scenario(usize::MAX, false).await;
     ctx.session
         .transcript
@@ -962,44 +993,35 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_admits_witho
     worker.paused.store(false, Ordering::SeqCst);
     complete(&ctx, &worker).await;
     assert!(!step(&ctx).await.unwrap());
-    assert!(super::admit_final_request(&ctx, 4_100).is_ok());
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
         2,
         "one initial generation and one bounded regeneration"
     );
+    // Failure does not permanently reject the snapshot: a later overflow may retry once.
+    assert!(matches!(
+        super::admit_final_request(&ctx, 4_100),
+        Err(AgentError::CompactPending)
+    ));
+    ctx.compact.pending_compact.cancel();
     assert!(main.requests.lock().is_empty());
 }
 
 #[tokio::test]
-async fn failed_largest_range_does_not_block_a_different_safe_reduction() {
-    let (_bound, ctx, main, worker, _) = make_scenario(2, false).await;
-    {
-        let mut history = ctx.session.transcript.write();
-        history.append(BaseMessage::ai("x".repeat(10_000)));
-        history.append(BaseMessage::human("do not cross"));
-        history.append(BaseMessage::ai("y".repeat(9_000)));
-    }
-    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    complete(&ctx, &worker).await;
-    assert!(matches!(
-        step(&ctx).await,
-        Err(AgentError::CompactRecoveryExhausted { .. })
-    ));
-
-    // A later prompt still fits after summarizing only the second interval.
-    let result = crate::agent::stages::run_react_loop(ctx, 2).await;
-    assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    let requests = main.requests.lock();
-    assert_eq!(requests.len(), 2);
-    let first = &requests[0];
-    assert_eq!(first[0].content(), "x".repeat(10_000));
-    assert_eq!(first[1].content(), "do not cross");
-    assert!(first[2].content().contains("RECOVERED"));
-    let jobs = worker.requests.lock();
-    assert_eq!(jobs.len(), 3);
-    let last = serde_json::to_string(&jobs[2]).unwrap();
-    assert!(last.contains("yyyyyyyyy") && !last.contains("xxxxxxxxx"));
+async fn over_window_without_compactable_history_is_admitted_to_provider() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(512));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -1050,138 +1072,47 @@ fn proactive_gain_gate_counts_total_reclaimable_across_safe_runs() {
 }
 
 #[tokio::test]
-async fn compaction_work_reaches_target_watermark_and_widens_trigger_interval() {
-    const WINDOW: u32 = 20_000;
-    const THRESHOLD: u64 = 19_000;
-    const TARGET: u64 = 12_000;
+async fn whole_prefix_replacement_drops_large_context_below_sixty_percent() {
+    const WINDOW: u32 = 200_000;
     let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
     ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
-    {
-        let mut history = ctx.session.transcript.write();
-        for i in 0..4 {
-            if i > 0 {
-                history.append(BaseMessage::human(format!("barrier {i}")));
-            }
-            history.append(BaseMessage::ai(format!("{i}").repeat(19_100)));
-        }
-    }
-    worker.paused.store(true, Ordering::SeqCst);
-    assert!(!step(&ctx).await.unwrap());
-    let initial = ctx
-        .compact
-        .token_tracker
-        .read()
-        .estimated_context_tokens()
-        .unwrap();
-    assert!((THRESHOLD..=19_200).contains(&initial), "initial={initial}");
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
-    complete(&ctx, &worker).await;
-
-    // Publishing the first segment meets the target gap only partially, so
-    // the same compaction work chains another distinct safe segment.
-    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
-    complete(&ctx, &worker).await;
-    assert!(step(&ctx).await.unwrap());
-    let after_target = ctx
-        .compact
-        .token_tracker
-        .read()
-        .estimated_context_tokens()
-        .unwrap();
-    assert!(
-        after_target <= TARGET,
-        "after_target={after_target} target={TARGET}"
-    );
-
-    // No immediate re-trigger without new pressure.
-    assert!(!step(&ctx).await.unwrap());
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
-
-    // Ordinary per-turn growth below the threshold does not start another work.
-    for _ in 0..3 {
-        let before = ctx
-            .compact
-            .token_tracker
-            .read()
-            .estimated_context_tokens()
-            .unwrap();
-        ctx.session
-            .transcript
-            .write()
-            .append(BaseMessage::ai("g".repeat(2_400)));
-        assert!(!step(&ctx).await.unwrap());
-        let after_growth = ctx
-            .compact
-            .token_tracker
-            .read()
-            .estimated_context_tokens()
-            .unwrap();
-        assert!(after_growth > before);
-        assert!(after_growth < THRESHOLD);
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
-    }
-
-    // Crossing the threshold again starts a new work only after that growth.
-    let current = ctx
-        .compact
-        .token_tracker
-        .read()
-        .estimated_context_tokens()
-        .unwrap();
-    let need = THRESHOLD.saturating_sub(current) + 50;
-    ctx.session
+    let old_user = ctx
+        .session
         .transcript
         .write()
-        .append(BaseMessage::ai("h".repeat(need as usize * 4)));
-    assert!(!step(&ctx).await.unwrap());
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
-    complete(&ctx, &worker).await;
-}
-
-#[tokio::test]
-async fn configured_target_watermark_controls_chained_segment_count() {
-    const WINDOW: u32 = 20_000;
-    const TARGET: u64 = 8_000;
-    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
-    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
-    ctx.compact
-        .compact_config
-        .as_mut()
-        .unwrap()
-        .auto_compact_target = 0.40;
-    {
-        let mut history = ctx.session.transcript.write();
-        for i in 0..4 {
-            if i > 0 {
-                history.append(BaseMessage::human(format!("barrier {i}")));
-            }
-            history.append(BaseMessage::ai(format!("{i}").repeat(19_100)));
-        }
+        .append(BaseMessage::human("old task"));
+    let mut old_ai = Vec::new();
+    for _ in 0..3 {
+        old_ai.push(
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::ai("p".repeat(80_000))),
+        );
     }
+    let tail = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("t".repeat(80_000)));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 190_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
         .await
         .unwrap();
+    let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
+    assert!(summary_request.contains("pppppppp"));
+    assert!(!summary_request.contains("tttttttt"));
     complete(&ctx, &worker).await;
-    for expected in 2..=3 {
-        assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-        tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-            .await
-            .unwrap();
-        assert_eq!(worker.calls.load(Ordering::SeqCst), expected);
-        complete(&ctx, &worker).await;
-    }
     assert!(step(&ctx).await.unwrap());
     let after = ctx
         .compact
@@ -1189,43 +1120,189 @@ async fn configured_target_watermark_controls_chained_segment_count() {
         .read()
         .estimated_context_tokens()
         .unwrap();
-    assert!(after <= TARGET, "after={after} target={TARGET}");
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    assert!(after <= 120_000, "after={after}");
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[1].id(), tail);
+        assert!(!visible
+            .iter()
+            .any(|message| message.id() == old_user || old_ai.contains(&message.id())));
+    }
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
-async fn threshold_trigger_accepts_fragmented_history_below_single_run_floor() {
+async fn legacy_compact_keys_are_readable_and_prefix_compaction_replaces_history() {
+    const WINDOW: u32 = 20_000;
+    let config: CompactConfig = serde_json::from_str(
+        r#"{"auto_compact_threshold":0.95,"auto_compact_target":0.40,"compact_user_message_max_tokens":100}"#,
+    )
+    .expect("legacy compact keys must stay readable");
+    assert!((config.async_compact_threshold - 0.95).abs() < 0.001);
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    ctx.compact.compact_config = Some(config);
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("x".repeat(19_100)));
+    let tail = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("tail"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 19_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[1].id(), tail);
+        assert!(!visible.iter().any(|message| message.id() == old));
+    }
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(after < 1_000, "after={after}");
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn tiny_history_compacts_without_minimum_gain_gate() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(4_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .async_compact_threshold = 0.0;
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("work"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+    assert!(history.get(old).is_none());
+}
+
+#[tokio::test]
+async fn async_compact_threshold_triggers_at_ninety_percent_and_caps_at_ninety_five() {
+    const WINDOW: u32 = 200_000;
+    for (input_tokens, configured_threshold, expect_job) in [
+        (179_999u32, None, false),
+        (180_000u32, None, true),
+        (189_999u32, Some(1.0f64), false),
+        (190_000u32, Some(1.0f64), true),
+    ] {
+        let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+        ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+        if let Some(threshold) = configured_threshold {
+            ctx.compact
+                .compact_config
+                .as_mut()
+                .unwrap()
+                .async_compact_threshold = threshold;
+        }
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai("x".repeat(600_000)));
+        ctx.compact
+            .token_tracker
+            .write()
+            .accumulate(&peri_model::TokenUsage {
+                input_tokens,
+                output_tokens: 0,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            });
+        worker.paused.store(true, Ordering::SeqCst);
+        assert!(!step(&ctx).await.unwrap());
+        if expect_job {
+            tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+                .await
+                .expect("threshold crossing must schedule Async Compact");
+            assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+            ctx.compact.pending_compact.cancel();
+        } else {
+            assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+            assert!(!ctx.compact.pending_compact.is_running());
+        }
+    }
+}
+
+#[tokio::test]
+async fn fragmented_history_prefix_compaction_drops_context_without_cascade() {
     const WINDOW: u32 = 20_000;
     let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
     ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
-    {
-        let config = ctx.compact.compact_config.as_mut().unwrap();
-        config.auto_compact_threshold = 0.5;
-        config.auto_compact_target = 0.4;
-    }
     {
         let mut history = ctx.session.transcript.write();
         for i in 0..7 {
             if i > 0 {
                 history.append(BaseMessage::human(format!("barrier {i}")));
             }
-            history.append(BaseMessage::ai("x".repeat(6_000)));
+            history.append(BaseMessage::ai("x".repeat(9_000)));
         }
     }
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 19_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
     worker.paused.store(true, Ordering::SeqCst);
-    // Each run saves ~1,500 tokens (< 10% of the window), but their total
-    // reclaimable history exceeds the 2,000-token proactive floor.
     assert!(!step(&ctx).await.unwrap());
     tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
         .await
-        .expect("fragmented reclaimable history must still start a work");
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
-    complete(&ctx, &worker).await;
-    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
         .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
     let after = ctx
@@ -1234,5 +1311,475 @@ async fn threshold_trigger_accepts_fragmented_history_below_single_run_floor() {
         .read()
         .estimated_context_tokens()
         .unwrap();
-    assert!(after <= 8_000, "after={after}");
+    assert!(after < 12_000, "after={after}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    for _ in 0..3 {
+        assert!(!step(&ctx).await.unwrap());
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn resident_budget_replaces_prefix_without_chaining() {
+    const WINDOW: u32 = 30_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    {
+        let config = ctx.compact.compact_config.as_mut().unwrap();
+        config.async_compact_threshold = 1.0;
+        config.max_resident_history_bytes = 1;
+    }
+    let mut history_ids = Vec::new();
+    {
+        let mut history = ctx.session.transcript.write();
+        for i in 0..5 {
+            if i > 0 {
+                history.append(BaseMessage::human(format!("barrier {i}")));
+            }
+            history_ids.push(history.append(BaseMessage::ai(format!("{i}").repeat(19_100))));
+        }
+    }
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 3, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[2].id(), history_ids[4]);
+        assert!(!visible.iter().any(|message| message.id() == history_ids[0]));
+    }
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(after < 9_000, "after={after}");
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn previous_summary_is_included_and_replaced_by_later_compaction() {
+    let (bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(2_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .compact_user_message_max_tokens = 50;
+    let old_summary = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human(format!(
+            "{}\n\n<summary>old handoff</summary>",
+            crate::agent::compact_v2::CONTINUATION_HINT,
+        )));
+    let work = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("work ".repeat(500)));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 1_900,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let first_summary_id = {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert!(history.get(old_summary).is_none());
+        assert!(history.get(work).is_none());
+        visible[0].id()
+    };
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("next work ".repeat(500)));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 1_850,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    let second_request = serde_json::to_string(&worker.requests.lock()[1]).unwrap();
+    assert!(second_request.contains("RECOVERED"));
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_ne!(visible[0].id(), first_summary_id);
+        assert!(history.get(first_summary_id).is_none());
+    }
+    let all = bound
+        .resources
+        .load_session_snapshot(&bound.thread_id)
+        .await
+        .unwrap();
+    let second_summary_id = all.flags.iter().find_map(|(id, flags)| {
+        (flags.superseded_by().is_none() && !flags.excluded && *id != old_summary).then_some(*id)
+    });
+    assert!(second_summary_id.is_some());
+    assert_eq!(
+        all.flags[&first_summary_id].superseded_by(),
+        second_summary_id
+    );
+}
+
+#[tokio::test]
+async fn fork_remaps_compact_references_and_keeps_original_bodies() {
+    let (bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .compact_user_message_max_tokens = 200;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old instruction"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("x".repeat(8_000)));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("keep this tail"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 2_700,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let snapshot = bound
+        .resources
+        .load_session_snapshot(&bound.thread_id)
+        .await
+        .unwrap();
+    let target = uuid::Uuid::now_v7().to_string();
+    let remapped = peri_acp_types::store::history::remap_fork_history(
+        &target,
+        &snapshot.payloads,
+        &snapshot.flags,
+        crate::messages::MessageId::new,
+    )
+    .expect("fork remap must succeed");
+    assert_eq!(remapped.payloads.len(), snapshot.payloads.len());
+    let archived =
+        remapped
+            .payloads
+            .iter()
+            .find_map(|payload| match payload {
+                peri_acp_types::store::PersistedPayload::Message(
+                    message @ BaseMessage::Ai { .. },
+                ) if message.content().starts_with("xxxx") => Some(payload.id()),
+                _ => None,
+            })
+            .expect("original archived body remains in the fork");
+    let flags = &remapped.flags[&archived];
+    assert!(flags.excluded);
+    let mapped_summary = flags.superseded_by().expect("superseded_by is remapped");
+    assert!(remapped
+        .payloads
+        .iter()
+        .any(|payload| payload.id() == mapped_summary));
+    let summary_flags = remapped
+        .flags
+        .get(&mapped_summary)
+        .expect("summary flags exist");
+    let range = summary_flags
+        .projection
+        .as_ref()
+        .and_then(|directive| directive.compact_range.as_ref())
+        .expect("compact range is preserved");
+    let (first, last) = range.source.expect("source endpoints are preserved");
+    assert!(remapped
+        .payloads
+        .iter()
+        .any(|payload| payload.id() == first));
+    assert!(remapped.payloads.iter().any(|payload| payload.id() == last));
+    assert!(range.after.is_none());
+    let active = remapped.active_payloads().expect("active fork view");
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].id(), mapped_summary);
+    match &active[1] {
+        peri_acp_types::store::PersistedPayload::Message(message) => {
+            assert_eq!(message.content(), "keep this tail");
+        }
+        other => panic!("expected retained tail message, got {other:?}"),
+    }
+}
+
+struct WindowLimitedSummaryModel {
+    max_messages: usize,
+    calls: AtomicUsize,
+    seen_lengths: parking_lot::Mutex<Vec<usize>>,
+    seen_texts: parking_lot::Mutex<Vec<String>>,
+    always_overflow: bool,
+}
+
+#[async_trait::async_trait]
+impl peri_model::Model for WindowLimitedSummaryModel {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
+
+    fn context_window(&self) -> Option<u32> {
+        Some(100_000)
+    }
+
+    async fn stream(
+        &self,
+        _: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelStream> {
+        unreachable!("summary only uses complete")
+    }
+
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_lengths.lock().push(request.messages.len());
+        self.seen_texts
+            .lock()
+            .push(serde_json::to_string(&request.messages).unwrap_or_default());
+        if self.always_overflow || request.messages.len() > self.max_messages {
+            return Err(
+                peri_model::ModelError::protocol(peri_model::ProtocolErrorKind::Provider)
+                    .with_message("context window exceeded"),
+            );
+        }
+        ModelResponse::try_new(
+            ModelMessage::assistant_text("<summary>trimmed summary</summary>"),
+            peri_model::StopReason::EndTurn,
+            None,
+            None,
+        )
+    }
+}
+
+#[tokio::test]
+async fn summary_request_trims_oldest_history_until_it_fits() {
+    let model = WindowLimitedSummaryModel {
+        max_messages: 4,
+        calls: AtomicUsize::new(0),
+        seen_lengths: parking_lot::Mutex::new(Vec::new()),
+        seen_texts: parking_lot::Mutex::new(Vec::new()),
+        always_overflow: false,
+    };
+    let messages = vec![
+        BaseMessage::human("oldest message"),
+        BaseMessage::ai("middle message"),
+        BaseMessage::human("newest message"),
+    ];
+    let summary =
+        crate::agent::compact_v2::generation::generate(messages, &model, &CompactConfig::default())
+            .await
+            .expect("trimming must let the summary request fit");
+    assert!(summary.contains("trimmed summary"));
+    let lengths = model.seen_lengths.lock().clone();
+    assert!(lengths.len() > 1, "{lengths:?}");
+    assert!(
+        lengths.windows(2).all(|pair| pair[0] > pair[1]),
+        "{lengths:?}"
+    );
+    assert_eq!(*lengths.last().unwrap(), 4);
+    let texts = model.seen_texts.lock().clone();
+    assert!(texts[0].contains("oldest message"));
+    let last = texts.last().unwrap();
+    assert!(last.contains("newest message"));
+    assert!(!last.contains("oldest message"));
+    assert_eq!(model.calls.load(Ordering::SeqCst), texts.len());
+}
+
+#[tokio::test]
+async fn summary_request_returns_provider_error_when_trimming_exhausts_history() {
+    let model = WindowLimitedSummaryModel {
+        max_messages: 2,
+        calls: AtomicUsize::new(0),
+        seen_lengths: parking_lot::Mutex::new(Vec::new()),
+        seen_texts: parking_lot::Mutex::new(Vec::new()),
+        always_overflow: true,
+    };
+    let error = crate::agent::compact_v2::generation::generate(
+        vec![BaseMessage::human("only history")],
+        &model,
+        &CompactConfig::default(),
+    )
+    .await
+    .expect_err("no history remains after trimming");
+    assert!(matches!(error, AgentError::ModelError(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("context window exceeded"),
+        "{error}"
+    );
+    let lengths = model.seen_lengths.lock().clone();
+    assert!(lengths.len() >= 2, "{lengths:?}");
+    assert!(
+        lengths.windows(2).all(|pair| pair[0] > pair[1]),
+        "{lengths:?}"
+    );
+    assert_eq!(*lengths.last().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn version_mismatch_discards_background_summary() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("versioned"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 2_700,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::human("versioned changed").with_message_id(old));
+    complete(&ctx, &worker).await;
+    assert!(!step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    assert!(history.get(old).is_some());
+    assert!(!history.is_excluded(old));
+    assert_eq!(history.visible_messages().len(), 1);
+}
+
+#[test]
+fn active_own_reserved_bytes_excludes_inherited_and_excluded_entries() {
+    use crate::session::MessageTranscript;
+    let mut transcript =
+        MessageTranscript::new().with_ancestor(vec![BaseMessage::ai("inherited ".repeat(2_000))]);
+    let excluded = transcript.append(BaseMessage::ai("old ".repeat(2_000)));
+    transcript.append(BaseMessage::human("active"));
+    transcript.set_excluded(excluded, true);
+    let active = transcript.active_own_reserved_bytes();
+    assert!(active > 0);
+    assert!(active < transcript.memory_snapshot().own_bytes.reserved);
+    assert!(active < transcript.memory_snapshot().inherited_bytes.reserved);
+}
+
+#[tokio::test]
+async fn version_mismatch_while_over_window_preserves_history_and_stops_blocking() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("versioned"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 2_900,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::human("versioned changed").with_message_id(old));
+    complete(&ctx, &worker).await;
+    assert!(!step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    assert!(history.get(old).is_some());
+    assert!(!history.is_excluded(old));
+    assert_eq!(history.visible_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn resident_budget_ignores_inherited_history_and_tracks_active_own_bytes() {
+    use crate::session::MessageTranscript;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(200_000));
+    {
+        let config = ctx.compact.compact_config.as_mut().unwrap();
+        config.async_compact_threshold = 0.95;
+        config.max_resident_history_bytes = 1_024;
+    }
+    let mut transcript =
+        MessageTranscript::new().with_ancestor(vec![BaseMessage::ai("inherited ".repeat(2_000))]);
+    let excluded = transcript.append(BaseMessage::ai("old volatile ".repeat(2_000)));
+    transcript.set_excluded(excluded, true);
+    transcript.append(BaseMessage::human("active small"));
+    assert!(transcript.active_own_reserved_bytes() < 1_024);
+    assert!(
+        transcript.active_own_reserved_bytes() < transcript.memory_snapshot().own_bytes.reserved
+    );
+    assert!(
+        transcript.active_own_reserved_bytes()
+            < transcript.memory_snapshot().inherited_bytes.reserved
+    );
+    *ctx.session.transcript.write() = transcript;
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+    assert!(!ctx.compact.pending_compact.is_running());
 }

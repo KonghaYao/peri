@@ -248,8 +248,8 @@ fn test_app_config_env_skip_when_none() {
 #[test]
 fn test_app_config_compact_serde_roundtrip() {
     let compact = peri_acp_types::compact::CompactConfig {
-        auto_compact_enabled: false,
-        auto_compact_threshold: 0.9,
+        async_compact_enabled: false,
+        async_compact_threshold: 0.9,
         max_resident_history_bytes: 4096,
         ..Default::default()
     };
@@ -262,8 +262,8 @@ fn test_app_config_compact_serde_roundtrip() {
     let back: AppConfig = serde_json::from_str(&json)
         .expect("app config compact serde roundtrip: fixture JSON must match the expected schema");
     let c = back.compact.expect("app config compact serde roundtrip: the fixture establishes back.compact before this assertion");
-    assert!(!c.auto_compact_enabled);
-    assert!((c.auto_compact_threshold - 0.9).abs() < 0.001);
+    assert!(!c.async_compact_enabled);
+    assert!((c.async_compact_threshold - 0.9).abs() < 0.001);
     assert_eq!(c.max_resident_history_bytes, 4096);
 
     // 缺省 compact 字段使用 128 MiB 默认值。

@@ -5,7 +5,7 @@ use compact_support::{step, Scenario};
 use peri_agent::messages::{BaseMessage, ToolCallRequest};
 
 #[tokio::test]
-async fn the_largest_safe_range_does_not_bridge_an_instruction_or_unread_tool_result() {
+async fn whole_prefix_replacement_removes_protected_tail_and_keeps_original_bodies() {
     let scenario = Scenario::default();
     let ctx = scenario.attempt(32_000);
     let history = scenario.session.transcript();
@@ -35,19 +35,23 @@ async fn the_largest_safe_range_does_not_bridge_an_instruction_or_unread_tool_re
 
     let t = history.read();
     let view = t.visible_model_messages().unwrap();
-    assert_eq!(view.len(), 5);
-    assert_eq!(serde_json::json!(view[0]), serde_json::json!(prefix));
-    assert_eq!(serde_json::json!(view[1]), serde_json::json!(constraint));
-    assert_eq!(serde_json::json!(view[3]), serde_json::json!(call));
-    assert_eq!(serde_json::json!(view[4]), serde_json::json!(result));
-    assert_eq!(t.flags(old.id()).superseded_by(), Some(view[2].id()));
+    assert_eq!(view.len(), 1, "{view:?}");
+    assert!(view[0].content().contains("RESULT:"));
+    let summary = view[0].id();
+    for id in [
+        prefix.id(),
+        constraint.id(),
+        old.id(),
+        call.id(),
+        result.id(),
+    ] {
+        assert_eq!(t.flags(id).superseded_by(), Some(summary));
+        assert!(t.is_excluded(id));
+    }
     assert_eq!(
         serde_json::json!(t.get(old.id()).unwrap().message()),
         serde_json::json!(&old)
     );
-    let protected = t.compact_protected_ids();
-    assert!(protected.contains(&result.id()));
-    assert!(protected.contains(&constraint.id()));
 }
 
 #[tokio::test]

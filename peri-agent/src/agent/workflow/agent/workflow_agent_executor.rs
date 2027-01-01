@@ -64,7 +64,7 @@ pub struct WorkflowAgentContext {
     /// 仅由会话装配注入，不得取自 workflow 参数或模型工具输入。
     pub session_id: Option<String>,
     pub session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
-    /// Compact 配置（None = 不启用自动 compact）
+    /// Compact 配置（None = 不启用 Async Compact）
     pub compact_config: Option<CompactConfig>,
     /// 父会话冻结的 beta flag 投影；workflow 子会话继承同一份策略。
     pub beta_flags: peri_acp_types::beta_flags::BetaFlags,
@@ -395,7 +395,7 @@ impl WorkflowAgentExecutor {
         let compact_config = self.ctx.compact_config.clone();
         let context_budget = compact_config.as_ref().map(|cc| {
             ContextBudget::new(ContextBudget::DEFAULT_CONTEXT_WINDOW)
-                .with_auto_compact_threshold(cc.auto_compact_threshold)
+                .with_async_compact_threshold(cc.async_compact_threshold)
         });
         // 本 run 的 retry observer：重试观测直接翻译为 LlmRetrying 交给本地 handler。
         let retry_observer =

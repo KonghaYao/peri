@@ -16,7 +16,7 @@ async fn disabled_automatic_compaction_has_no_implicit_full_fallback() {
         .compact_config
         .as_mut()
         .unwrap()
-        .auto_compact_enabled = false;
+        .async_compact_enabled = false;
     assert!(!step(&ctx).await.unwrap());
     ctx.compact.context_budget.as_mut().unwrap().context_window = 2_000;
     assert!(!step(&ctx).await.unwrap());

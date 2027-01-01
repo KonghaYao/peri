@@ -26,7 +26,7 @@ command-loop-description = 注册定时循环任务（自然语言描述，如 /
 command-cron-list-description = 查看和管理定时任务
 command-tasks-description = 查看 agent 线程和定时任务
 command-plugin-description = 管理插件（浏览、安装、卸载）
-command-config-description = 全局配置（autocompact、语言、系统提示词覆盖）
+command-config-description = 全局配置（Async Compact、语言、系统提示词覆盖）
 command-effort-description = 查看或设置推理力度（low/medium/high/xhigh/max）
 command-rename-description = 查看或修改当前会话标题
 command-lang-description = 切换界面语言（如 /lang zh-CN）
@@ -219,7 +219,7 @@ setup-preset-prompt =   选择供应商预设：
 config-panel-title =  /config — 配置
 config-beta-section = Beta · 新会话生效；标注项需重启
 beta-lifecycle-restart = 需重启
-config-field-autocompact = Autocompact
+config-field-autocompact = Async Compact
 config-field-compact-threshold = Compact 阈值
 config-field-language = 语言
 config-field-persona = Persona
@@ -245,8 +245,8 @@ config-group-general = 通用
 config-group-prompt-overrides = 提示词覆盖
 
 # Config field descriptions
-config-desc-autocompact = （开/关 — 上下文满时自动压缩）
-config-desc-threshold = 50-99% — 自动压缩触发阈值
+config-desc-autocompact = （开/关 — 上下文满时执行 Async Compact）
+config-desc-threshold = 50-99% — Async Compact 触发阈值
 config-desc-language = en, zh-CN，或留空为自动
 config-desc-persona = 覆盖系统提示词 persona（留空=默认）
 config-desc-tone = 覆盖系统提示词 tone（留空=默认）

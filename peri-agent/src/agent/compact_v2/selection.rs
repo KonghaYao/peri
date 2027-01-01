@@ -1,5 +1,6 @@
-//! One logical interval, consisting only of closed replay units. User text,
-//! inherited history and receipts with no recovery path stay in place.
+//! Legacy segment-selection helpers retained only for historical projection
+//! tests. Production Async Compact uses `super::handoff` pure-prefix replacement.
+//!
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

@@ -1,5 +1,4 @@
-//! Over-budget requests yield while a safe segment can reduce them, and
-//! otherwise admit the request for the provider.
+//! Over-budget requests yield to one worker, or fail without losing evidence.
 mod compact_support;
 
 use compact_support::{step, Scenario};
@@ -35,7 +34,7 @@ async fn hard_limit_reuses_the_in_flight_worker_then_admits_the_smaller_view() {
 }
 
 #[tokio::test]
-async fn protected_overflow_is_admitted_without_starting_a_worker_or_erasing_the_safe_segment() {
+async fn protected_looking_overflow_is_replaced_by_compact_info() {
     let scenario = Scenario::default();
     let ctx = scenario.attempt(2_000);
     let history = scenario.session.transcript();
@@ -44,12 +43,17 @@ async fn protected_overflow_is_admitted_without_starting_a_worker_or_erasing_the
         BaseMessage::human("must preserve this constraint ".repeat(1_000)),
     ];
     history.write().append_batch(original.clone());
-    for _ in 0..2 {
-        assert!(!step(&ctx).await.unwrap());
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    scenario.wait_for_worker().await;
+    scenario.finish().await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(scenario.calls(), 1);
+    let t = history.read();
+    let visible = t.visible_model_messages().unwrap();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert!(visible[0].content().contains("RESULT:"));
+    for message in &original {
+        assert!(t.is_excluded(message.id()));
+        assert_eq!(t.flags(message.id()).superseded_by(), Some(visible[0].id()));
     }
-    assert_eq!(scenario.calls(), 0);
-    assert_eq!(
-        serde_json::json!(history.read().visible_model_messages().unwrap()),
-        serde_json::json!(original)
-    );
 }

@@ -108,7 +108,7 @@ pub(crate) fn build_agent(
     let context_window = input.context_window;
     let compact_config = input.compact_config.clone();
     let context_budget = ContextBudget::new(context_window)
-        .with_auto_compact_threshold(compact_config.auto_compact_threshold);
+        .with_async_compact_threshold(compact_config.async_compact_threshold);
 
     // Git Attribution 已迁移到 GitAttributionMiddleware::prompt_contribution()，
     // 不再手动拼接到 system_prompt。
