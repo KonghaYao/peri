@@ -65,6 +65,6 @@ SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/
 
 ## 验证
 
-[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、90% 阈值与 95% 硬顶、超窗前缀压缩、摘要请求超窗裁剪与阻塞、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
+[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、90% 阈值与 95% 硬顶、超窗前缀压缩、摘要请求超窗裁剪与 provider 错误返回、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

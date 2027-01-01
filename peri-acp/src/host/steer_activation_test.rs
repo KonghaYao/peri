@@ -599,8 +599,8 @@ async fn verify_dispatch_after_failed_attach(tool_boundary: bool) {
         "attach 失败必须走 Ok(Value::Null)，不应触发 Err 的 error done"
     );
 
-    // Stop 后 A 必须保持待发。普通 Prompt B 能自行启动，工具边界模式下
-    // 因为已有 A 而等待显式选择。两条路径都不能顺带重新激活 A。
+    // Stop 后 A 必须保持待发。已停止的 A 不抢占执行，B 在普通与工具边界模式下
+    // 都能自行启动；两条路径都不能顺带重新激活 A。
     let request = EnqueueUserInputRequest {
         session_id: harness.session_id.clone(),
         generation: generation.clone(),
@@ -616,12 +616,7 @@ async fn verify_dispatch_after_failed_attach(tool_boundary: bool) {
         mailbox.enqueue(&request).await
     }
     .expect("失败后新输入应入队");
-    let expected = if tool_boundary {
-        UserInputState::Queued
-    } else {
-        UserInputState::Dispatching
-    };
-    assert_eq!(steered.results[0].state, expected);
+    assert_eq!(steered.results[0].state, UserInputState::Dispatching);
     let dispatched = mailbox
         .dispatch(&DispatchUserInputsRequest {
             session_id: harness.session_id.clone(),
