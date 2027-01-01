@@ -55,6 +55,9 @@ impl LangfuseClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
+            // 服务端/网关可能先于默认 90s 关闭空闲 keep-alive 连接；更短的
+            // 空闲回收减少复用已关闭连接导致的瞬时传输失败。
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
@@ -325,13 +328,12 @@ impl LangfuseClient {
         let response = match self.http.execute(request).await {
             Ok(response) => response,
             Err(error) => {
-                let recoverable = error.is_timeout()
-                    || error.is_connect()
-                    || error.is_request()
-                    || error.is_body();
+                let kind = transport_error_kind(&error);
+                let recoverable = matches!(kind, "timeout" | "connect" | "request" | "body");
                 let error = LangfuseError::IngestionApi(format!(
-                    "OTLP transport failed after {} retries",
-                    retries
+                    "OTLP transport failed after {} retries ({kind}: {})",
+                    retries,
+                    transport_error_detail(&error, kind)
                 ));
                 return if recoverable {
                     Attempt::Retry(error, None)
@@ -368,6 +370,41 @@ pub(super) fn retryable(error: LangfuseError, attempts: u64) -> SendOutcome {
         error,
         retry_after: Duration::ZERO,
         attempts,
+    }
+}
+
+/// 传输错误分类；与日志/错误里保留的诊断细节共用同一判定。
+fn transport_error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_request() {
+        "request"
+    } else if error.is_body() {
+        "body"
+    } else {
+        "other"
+    }
+}
+
+/// 提取不含请求 URL 的错误原因链，保留传输失败诊断上下文。
+fn transport_error_detail(error: &reqwest::Error, kind: &str) -> String {
+    use std::error::Error as _;
+
+    let mut parts = Vec::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.iter().any(|part| part == &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    if parts.is_empty() {
+        kind.to_string()
+    } else {
+        parts.join(": ")
     }
 }
 

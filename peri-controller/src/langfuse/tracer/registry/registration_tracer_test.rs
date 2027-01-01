@@ -658,12 +658,12 @@ async fn test_tool_ended_never_closes_child() {
     let _ = main_act;
 }
 
-// ── bg subagent:turn_end 兜底 ───────────────────────────────────────────────
+// ── bg subagent:跨父 turn 存活 ──────────────────────────────────────────────
 
-/// bg:ToolStart → ToolEnded(deferred)→ child events → on_turn_end(无 Stop)。
-/// 兜底关闭 AGENT obs,metadata 含 incomplete_reason;无幽灵序列挂主 agent。
+/// bg:ToolStart → ToolEnded(deferred)→ child events → on_turn_end(父 turn 结束,
+/// Stop 未到)→ 父 turn 结束后继续运行 → 真正 Stop 时才导出终态。
 #[tokio::test]
-async fn test_bg_subagent_turn_end_cleanup() {
+async fn background_subagent_survives_parent_turn_end_until_stop() {
     let (mut t, session) = make_tracer(1.0);
     t.set_main_agent_id("main".to_string());
     t.on_turn_start("turn_13");
@@ -678,37 +678,64 @@ async fn test_bg_subagent_turn_end_cleanup() {
         .expect("the on stage start gated fixture result is required for this assertion");
     t.on_tool_start("child_1", "call_bash", "Bash", &serde_json::json!({}));
     t.on_tool_end("child_1", "call_bash", "out", false);
+    let child_obs_id = t
+        .subagent
+        .observation_id_of("child_1")
+        .expect("joined background child must have an observation id");
     t.on_stage_end("child_1", &child_reason, StageStatus::Done);
     t.on_tool_end("main", "call_agent", "spawned", false);
-    // Stop 永不到达
 
     let _h = t.on_turn_end(peri_acp_types::session::AttemptTelemetryOutcome::Completed);
     tokio::task::yield_now().await;
 
     let events = session.events_snapshot();
-    let completions = agent_obs_completions(&events);
-    assert_eq!(completions.len(), 1, "on_turn_end 应兜底关闭 AGENT obs");
-    let (obs_id, end_time, _) = &completions[0];
-    assert!(end_time.is_some(), "兜底关闭应带 end_time");
-    // 兜底关闭 metadata 应携带 incomplete_reason
-    let meta_reason = events.iter().find_map(|e| {
-        if let IngestionEvent::ObservationCreate { body, .. } = e {
-            if body.r#type == ObservationType::Agent {
-                return body
-                    .metadata
-                    .as_ref()
-                    .and_then(|m| m.get("incomplete_reason"))
-                    .and_then(|r| r.as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-        None
-    });
     assert_eq!(
-        meta_reason.as_deref(),
-        Some("MissingStop"),
-        "兜底关闭 metadata 应携带 incomplete_reason"
+        agent_obs_completions(&events).len(),
+        0,
+        "后台子 agent 跨父 turn，父 turn 结束时不得提前关闭其 AGENT obs"
     );
+    assert_eq!(
+        t.subagent.status_of("child_1"),
+        Some(&SubagentStatus::Active),
+        "后台子 agent 在 Stop 前保持 Active"
+    );
+    assert_eq!(
+        t.subagent.incomplete_count(),
+        0,
+        "父 turn 结束不得给后台子 agent 标 incomplete"
+    );
+
+    // 真正 Stop 到达后导出唯一一次成功终态。
+    t.on_subagent_stop("main", "child_1", "done", false);
+    let events = session.events_snapshot();
+    let completions = agent_obs_completions(&events);
+    assert_eq!(completions.len(), 1, "Stop 后应导出恰好一次 AGENT obs");
+    assert_eq!(completions[0].0, child_obs_id);
+    let body = events
+        .iter()
+        .find_map(|e| {
+            if let IngestionEvent::ObservationCreate { body, .. } = e {
+                if body.id.as_deref() == Some(child_obs_id.as_str()) {
+                    return Some(body);
+                }
+            }
+            None
+        })
+        .expect("child AGENT obs should exist");
+    assert_eq!(body.level, None, "成功结束的后台子 agent 不得标 ERROR");
+    assert!(
+        body.metadata
+            .as_ref()
+            .and_then(|m| m.get("incomplete_reason"))
+            .is_none(),
+        "正常 Stop 收尾不应携带 incomplete_reason"
+    );
+    assert_eq!(
+        t.subagent.status_of("child_1"),
+        Some(&SubagentStatus::Closed)
+    );
+    assert_eq!(t.subagent.incomplete_count(), 0, "不得触发 DuplicateStop");
+
     // child tool-batch flush:bash 工具已上报
     assert!(
         events.iter().any(|e| {
@@ -718,7 +745,7 @@ async fn test_bg_subagent_turn_end_cleanup() {
                 false
             }
         }),
-        "child 工具应随兜底 flush 上报"
+        "child 工具应上报"
     );
     // 无幽灵序列挂主 agent:除主 agent 自身 stage span(设计 parent 即 agent-run)外,任何事件
     // 都不得直接挂上去;child 域内容(AGENT obs / stage / 工具 batch)必然指向 child 自身的序列。
@@ -728,5 +755,4 @@ async fn test_bg_subagent_turn_end_cleanup() {
         Some(main_act.span_id.as_str()),
         "bg child 内容",
     );
-    let _ = obs_id;
 }
