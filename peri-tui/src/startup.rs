@@ -22,9 +22,12 @@ use cli_tui::TuiOptions;
 // 实现已移至 peri_tui::kit::panic（lib 侧），AppShell mount 后重装 hook，
 // 覆盖 ratatui::init() 的包装 hook——见 kit/panic.rs 模块注释。
 
+#[cfg(test)]
+pub(super) use environment::local_session_db_path;
 use peri_acp::host::stdio::StdioInput;
 use peri_acp_types::session_resources::AccessMode;
-use peri_acp_types::session_store::{SessionStoreDeployment, SessionStoreLocator};
+use peri_acp_types::session_store::SessionStoreDeployment;
+use peri_tui::launch::environment;
 
 // ─── CLI 定义 ──────────────────────────────────────────────────────────────
 
@@ -311,77 +314,10 @@ pub(super) enum MarketplaceAction {
 
 // ─── 环境变量注入 ──────────────────────────────────────────────────────────
 
-/// 从 settings.json 读取 env 字段并注入进程环境变量
-/// 仅在进程环境变量不存在时设置（进程环境优先）
-/// 路径跟随 config_path()（支持 set_global_config_path 重定向）
-pub(super) fn inject_env_from_settings() {
-    inject_env_from_file(
-        &peri_tui::config::config_path(),
-        &[&["config", "env"], &["env"]],
-    );
-}
-
-/// 从 Claude Code 配置文件 ~/.claude/settings.json 读取 env 字段并注入进程环境变量。
-///
-/// Claude Code 将 API Key 等凭据存储在其 settings.json 的顶层 `env` 字段中。
-/// 此函数在 Peri 自身配置加载后调用，确保即使 Peri 尚未配置也能接入已配置的
-/// Claude Code 凭据。进程环境变量和 Peri 配置中的 env 优先级更高（不会被覆盖）。
-pub(super) fn inject_env_from_claude_settings() {
-    let path = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".claude")
-        .join("settings.json");
-
-    inject_env_from_file(&path, &[&["env"]]);
-}
-
-/// 从指定 JSON 文件按优先级路径数组提取 env 字段并注入进程环境变量。
-///
-/// `env_paths` 每个元素是一个 JSON 路径段数组，如 `["config", "env"]` 表示 `json.config.env`。
-/// 按数组顺序尝试，首次命中即停止。未命中任何路径则无操作。
-pub(super) fn inject_env_from_file(path: &std::path::Path, env_paths: &[&[&str]]) {
-    if !path.exists() {
-        return;
-    }
-
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return;
-    };
-
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) else {
-        return;
-    };
-
-    for segments in env_paths {
-        let mut current = &json;
-        for seg in *segments {
-            current = match current.get(*seg) {
-                Some(v) => v,
-                None => {
-                    current = &serde_json::Value::Null;
-                    break;
-                }
-            };
-        }
-        if let Some(env_map) = current.as_object() {
-            inject_env_map(env_map);
-            return;
-        }
-    }
-}
-
-/// 遍历 env map 注入进程环境变量，仅在变量未设置时写入
-pub(super) fn inject_env_map(env_map: &serde_json::Map<String, serde_json::Value>) {
-    for (key, value) in env_map {
-        if let Some(value_str) = value.as_str()
-            && std::env::var(key).is_err()
-        {
-            // SAFETY: Startup calls this before creating a runtime; tests execute one isolated fixture per process.
-            unsafe {
-                std::env::set_var(key, value_str);
-            }
-        }
-    }
+#[cfg(test)]
+pub(super) fn inject_env_from_file(path: &std::path::Path, paths: &[&[&str]]) {
+    // SAFETY: Each test runs alone in its own process.
+    unsafe { environment::inject_env_from_file(path, paths) };
 }
 
 /// 从指定路径或 JSON 字符串加载额外 settings 并合并到环境变量
@@ -406,7 +342,8 @@ pub(super) fn inject_settings_override(source: &str) {
     if let Some(env_obj) = json.get("config").and_then(|c| c.get("env"))
         && let Some(env_map) = env_obj.as_object()
     {
-        inject_env_map(env_map);
+        // SAFETY: CLI overrides are applied before the runtime starts.
+        unsafe { environment::inject_env_map(env_map) };
     }
 }
 
@@ -553,31 +490,6 @@ pub(super) fn session_store_deployment(
         None => deployment,
     };
     Ok(deployment.with_access(access))
-}
-
-/// 本机会话库的绝对路径；远程或待解析 locator 不猜路径。
-pub(super) fn local_session_db_path(deployment: &SessionStoreDeployment) -> Option<PathBuf> {
-    match deployment.locator() {
-        SessionStoreLocator::Default => {
-            dirs::home_dir().map(|home| home.join(".peri").join("threads").join("threads.db"))
-        }
-        SessionStoreLocator::LocalPath(path) if path.is_absolute() => Some(path.clone()),
-        SessionStoreLocator::LocalPath(path) => {
-            std::env::current_dir().ok().map(|cwd| cwd.join(path))
-        }
-        SessionStoreLocator::Locator(_) => None,
-    }
-}
-
-/// 在启动 TUI / print / ACP 子进程之前导出本机会话库路径，供 hooks 与插件 MCP 继承。
-///
-/// 以本次入口解析出的本机库为准（覆盖进程内已有同名变量）；远程/待解析 locator
-/// 没有确定的本地路径，不设置。
-pub(super) fn export_session_db_path(deployment: &SessionStoreDeployment) {
-    if let Some(path) = local_session_db_path(deployment) {
-        // SAFETY: 设置点位于 main 启动路径，尚未创建并发读取环境的线程或子进程。
-        unsafe { std::env::set_var("PERI_DB_PATH", path) }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -756,11 +668,8 @@ pub(super) fn run() -> Result<()> {
     // 优先级：进程环境 > 项目本地配置 > Peri 全局配置 > Claude Code 配置
     // 项目本地配置（./.peri/settings.json），项目覆盖全局
     if !settings_stdin {
-        if let Some(path) = peri_tui::config::workspace_config_path() {
-            inject_env_from_file(&path, &[&["config", "env"], &["env"]]);
-        }
-        inject_env_from_settings(); // ~/.peri/settings.json
-        inject_env_from_claude_settings(); // ~/.claude/settings.json
+        // SAFETY: Settings are read before the runtime starts.
+        unsafe { environment::inject_settings_env() };
     }
 
     let cli = Cli::parse();
@@ -780,7 +689,8 @@ pub(super) fn run() -> Result<()> {
     };
 
     // hooks 与插件 MCP 以子进程方式读取会话库：导出本次入口实际解析出的本机路径。
-    export_session_db_path(&session_store);
+    // SAFETY: No runtime or worker exists yet.
+    unsafe { environment::export_session_db_path(&session_store) };
 
     // 以 clap 解析结果为准（幂等；prescan 与 clap 同源 argv，二者一致）
     peri_tui::config::set_global_config_path(if settings_stdin {

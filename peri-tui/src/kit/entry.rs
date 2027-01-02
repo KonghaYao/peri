@@ -29,7 +29,9 @@ use crate::kit::service_snapshot::SnapshotSource;
 use crate::kit::submit_request::SubmitRequest;
 use crate::kit::thread_load_consumer::ThreadLoadDispatcher;
 
-use crate::launch::{TuiLaunchOptions, teardown_app};
+use crate::launch::{TuiHostResult, TuiLaunchOptions, teardown_app};
+use peri_acp::host::assemble::HostAssemblyInput;
+use peri_acp::provider::transport_route::ModelTransportRoute;
 use ratatui_kit::crossterm::event::DisableBracketedPaste;
 use ratatui_kit::crossterm::event::DisableMouseCapture;
 use ratatui_kit::crossterm::event::EnableBracketedPaste;
@@ -115,7 +117,17 @@ pub(crate) fn setup_pass_draft(
 /// 关闭报告不完整时仍会退出并 Drop App，不安排重试，也不保证未完成资源已 join。
 pub async fn run_kit_fullscreen(
     opts: TuiLaunchOptions,
+    panic_notify_rx: mpsc::UnboundedReceiver<String>,
+) -> Result<()> {
+    run_kit_fullscreen_with_host(opts, panic_notify_rx, crate::launch::spawn_local_host).await
+}
+
+/// Run the same fullscreen UI with a deployment-provided ACP host.
+/// Setup may defer host construction until a provider has been configured.
+pub async fn run_kit_fullscreen_with_host(
+    opts: TuiLaunchOptions,
     mut panic_notify_rx: mpsc::UnboundedReceiver<String>,
+    spawn_host: impl AsyncFn(HostAssemblyInput, Option<ModelTransportRoute>) -> TuiHostResult,
 ) -> Result<()> {
     // 1. 初始化全局 atoms（必须在 element! 之前）
     atoms::init_atoms();
@@ -143,7 +155,7 @@ pub async fn run_kit_fullscreen(
     // 2. 构建 App + ACP server/client
     // [Fix P0] panic_notify_rx 不再传给 build_app_and_acp（其仅丢弃）——
     // 改由下方 3a 的消费 task 持有，收到 panic 通知后在状态栏提示用户。
-    let (mut app, mut acp_client) = crate::launch::build_app_and_acp(&opts, None).await?;
+    let (mut app, mut acp_client) = crate::launch::build_app_with_host(&opts, &spawn_host).await?;
 
     // 2b. H2: 把 peri_config 共享句柄塞到全局 OnceLock，让 ModelPanel 等组件
     //     在 #[component] 闭包里能直接 write active_alias。ACP server 持同一 Arc。
@@ -370,6 +382,29 @@ pub async fn run_kit_fullscreen(
 
     let _heartbeat = spawn_render_heartbeat(shutdown.clone());
 
+    // Register before either fullscreen pass can advertise readiness. A
+    // terminal owner may request shutdown while the wizard is still open.
+    let terminated = CancellationToken::new();
+    #[cfg(unix)]
+    if let Ok(mut sigterm) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        let sigterm_shutdown = shutdown.clone();
+        let terminated = terminated.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = sigterm_shutdown.cancelled() => {}
+                _ = sigterm.recv() => {
+                    tracing::info!("SIGTERM received; requesting graceful TUI shutdown");
+                    crate::kit::program_resume::mark_signal_exit();
+                    terminated.cancel();
+                    atoms::EXIT_REQUESTED.set(true);
+                    atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
+                }
+            }
+        });
+    }
+
     // 首次启动先让向导独占一个 fullscreen 生命周期。成功保存后
     // AppShell 才退出该 pass，随后在同一 App/共享配置上装配 ACP；取消或
     // 关闭向导直接沿 teardown 退出，不能落入无消费者的离线主界面。
@@ -398,7 +433,7 @@ pub async fn run_kit_fullscreen(
         match setup_pass_outcome(opts.setup_only, *atoms::SETUP_COMPLETED.state().read()) {
             SetupPassOutcome::Continue => {
                 *atoms::SETUP_PREFLIGHT.state().write() = false;
-                acp_client = match crate::launch::attach_acp(&mut app).await {
+                acp_client = match crate::launch::attach_acp_with_host(&mut app, spawn_host).await {
                     Ok(client) => Some(client),
                     Err(error) => {
                         shutdown.cancel();
@@ -469,6 +504,12 @@ pub async fn run_kit_fullscreen(
     // quit state before mounting the normal shell so a setup cancellation or
     // completion cannot immediately terminate the second pass.
     *atoms::EXIT_REQUESTED.state().write() = false;
+    // Preserve a shutdown requested between the wizard and the main shell.
+    if terminated.is_cancelled() {
+        shutdown.cancel();
+        teardown_app(&mut app).await;
+        return Ok(());
+    }
     *atoms::QUIT_PENDING_SINCE.state().write() = None;
     *atoms::LAST_CTRL_C_PROCESSED.state().write() = None;
 
@@ -738,32 +779,6 @@ pub async fn run_kit_fullscreen(
             }
         }
     });
-
-    // 5a2. SIGTERM 走正常退出：外部停止（PTY/服务管理）若直接终止进程，host 来不及
-    // 排空 turn 的 durable 工作意图，下一次进入会把刚完成的会话误判为中断恢复。
-    // 复用 /exit 的退出通道，让 fullscreen 返回后执行既有的 shutdown + teardown。
-    #[cfg(unix)]
-    {
-        let sigterm_shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            let Ok(mut sigterm) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            else {
-                return;
-            };
-            tokio::select! {
-                _ = sigterm_shutdown.cancelled() => {}
-                _ = sigterm.recv() => {
-                    tracing::info!("SIGTERM received; requesting graceful TUI shutdown");
-                    // OSC 7577：终端正要消失，恢复命令必须保留，fullscreen 返回后的
-                    // clear 会读到这个标记并跳过。
-                    crate::kit::program_resume::mark_signal_exit();
-                    atoms::EXIT_REQUESTED.set(true);
-                    atoms::RENDER_HEARTBEAT.set(atoms::RENDER_HEARTBEAT.get().wrapping_add(1));
-                }
-            }
-        });
-    }
 
     let result = element!(AppShell).fullscreen().await;
     let _ = execute!(
