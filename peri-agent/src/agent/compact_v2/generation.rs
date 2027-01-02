@@ -12,8 +12,9 @@ use crate::messages::{BaseMessage, MessageId};
 pub(crate) use super::budget::SummaryWindow;
 
 /// 摘要请求输出上限的最小推理余量：小窗口把长度目标压到约 2k 后，目标两倍
-/// 不足以覆盖带思考/推理模型的 reasoning token，会先耗尽配额导致空正文。
-const MIN_REQUEST_MAX_TOKENS: u32 = 8_192;
+/// 不足以覆盖带思考/推理模型的 reasoning token（effort=max 可达约 8k–12k），
+/// 会先耗尽配额导致空正文。
+const MIN_REQUEST_MAX_TOKENS: u32 = 12_288;
 
 pub(crate) async fn generate(
     segment: Vec<BaseMessage>,
@@ -144,10 +145,10 @@ impl SummaryBudget {
         (self.initial_target_tokens() / 2).max(1)
     }
 
-    /// 单次摘要请求的输出上限：目标的两倍；窗口收紧目标时至少保留 8,192 的
+    /// 单次摘要请求的输出上限：目标的两倍；窗口收紧目标时至少保留 12,288 的
     /// 推理余量，再受 provider 已解析上限与窗口一半约束。
     ///
-    /// 32k 目标约 2.2k 时上界为 8,192；64k 目标 6,400 时上界为 12,800；200k
+    /// 32k 目标约 2.2k 时上界为 12,288；64k 目标 6,400 时上界为 12,800；200k
     /// 目标 16,000、provider 上限 32,000 时保持 32,000。未声明输出上限的
     /// provider 只有在窗口余量收紧目标时才写入上界，其余沿用 provider 默认。
     pub(super) fn request_max_tokens(&self) -> Option<u32> {
