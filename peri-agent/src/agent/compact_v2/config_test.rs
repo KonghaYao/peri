@@ -9,7 +9,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 fn test_default_values() {
     let config = CompactConfig::default();
     assert!(config.async_compact_enabled);
-    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
     assert_eq!(config.compact_user_message_max_tokens, 20_000);
     assert!(
         config.excluded_tools.is_empty(),
@@ -31,7 +31,7 @@ fn test_max_resident_history_bytes_default_deserialize_and_override() {
         134_217_728
     );
 
-    let config: CompactConfig = serde_json::from_str(r#"{"async_compact_threshold":0.9}"#)
+    let config: CompactConfig = serde_json::from_str(r#"{"async_compact_threshold":0.65}"#)
         .expect("from_str must accept this test fixture representation");
     assert_eq!(
         config.max_resident_history_bytes, 134_217_728,
@@ -59,7 +59,7 @@ fn test_max_resident_history_bytes_default_deserialize_and_override() {
 #[test]
 fn test_serde_roundtrip() {
     let config = CompactConfig {
-        async_compact_threshold: 0.90,
+        async_compact_threshold: 0.65,
         summary_max_tokens: 8000,
         summary_max_requests: 5,
         ..Default::default()
@@ -70,17 +70,17 @@ fn test_serde_roundtrip() {
     assert!(!json.contains("auto_compact"));
     let deserialized: CompactConfig =
         serde_json::from_str(&json).expect("from_str must accept this test fixture representation");
-    assert!((deserialized.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((deserialized.async_compact_threshold - 0.65).abs() < 0.001);
     assert_eq!(deserialized.summary_max_tokens, 8000);
     assert_eq!(deserialized.summary_max_requests, 5);
 }
 
 #[test]
 fn test_serde_partial_deserialize() {
-    let json = r#"{"async_compact_threshold": 0.90}"#;
+    let json = r#"{"async_compact_threshold": 0.65}"#;
     let config: CompactConfig =
         serde_json::from_str(json).expect("from_str must accept this test fixture representation");
-    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
     assert!(config.async_compact_enabled);
     assert_eq!(config.summary_max_requests, 3);
 }
@@ -91,7 +91,7 @@ fn test_serde_empty_object() {
     let config: CompactConfig =
         serde_json::from_str(json).expect("from_str must accept this test fixture representation");
     assert!(config.async_compact_enabled);
-    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn test_apply_env_overrides_on_custom_config() {
     env::remove_var("DISABLE_AUTO_COMPACT");
     env::set_var("COMPACT_THRESHOLD", "0.80");
     let mut config = CompactConfig {
-        async_compact_threshold: 0.90,
+        async_compact_threshold: 0.65,
         ..Default::default()
     };
     config.apply_env_overrides();
@@ -144,18 +144,23 @@ fn test_async_compact_threshold_clamps_out_of_range() {
         serde_json::from_str(json).expect("from_str must accept this test fixture representation");
     assert!((config.async_compact_threshold - 0.95).abs() < 0.001);
 
-    // 负数/非法值不再 clamp 成 0.0 病态值，回落到文档默认 0.90
+    // 负数/非法值不再 clamp 成 0.0 病态值，回落到文档默认 0.65
     for invalid in ["-0.5", "-1.5"] {
         let json = format!(r#"{{"async_compact_threshold": {invalid}}}"#);
         let config: CompactConfig = serde_json::from_str(&json)
             .expect("from_str must accept this test fixture representation");
-        assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+        assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
     }
 }
 
 #[test]
 fn test_async_compact_threshold_normal_values_unchanged() {
-    // 合法范围内的值保持不变
+    // 合法范围内的值保持不变（显式 0.90 仍被尊重）
+    let json = r#"{"async_compact_threshold": 0.90}"#;
+    let config: CompactConfig =
+        serde_json::from_str(json).expect("from_str must accept this test fixture representation");
+    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+
     let json = r#"{"async_compact_threshold": 0.80}"#;
     let config: CompactConfig =
         serde_json::from_str(json).expect("from_str must accept this test fixture representation");
@@ -180,8 +185,28 @@ fn test_async_compact_threshold_normal_values_unchanged() {
 #[test]
 fn test_async_compact_threshold_default_is_valid() {
     let config = CompactConfig::default();
-    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
     assert!(config.async_compact_threshold >= 0.0 && config.async_compact_threshold <= 0.95);
+}
+
+#[test]
+fn test_effective_async_compact_threshold_defaults_and_clamps() {
+    assert!((CompactConfig::default().effective_async_compact_threshold() - 0.65).abs() < 0.001);
+    let explicit = CompactConfig {
+        async_compact_threshold: 0.90,
+        ..Default::default()
+    };
+    assert!((explicit.effective_async_compact_threshold() - 0.90).abs() < 0.001);
+    let clamped = CompactConfig {
+        async_compact_threshold: 1.5,
+        ..Default::default()
+    };
+    assert!((clamped.effective_async_compact_threshold() - 0.95).abs() < 0.001);
+    let invalid = CompactConfig {
+        async_compact_threshold: -0.5,
+        ..Default::default()
+    };
+    assert!((invalid.effective_async_compact_threshold() - 0.65).abs() < 0.001);
 }
 
 #[test]
@@ -197,7 +222,7 @@ fn test_legacy_auto_compact_keys_are_accepted_as_aliases() {
     assert!((clamped.async_compact_threshold - 0.95).abs() < 0.001);
     let invalid: CompactConfig = serde_json::from_str(r#"{"auto_compact_threshold":-0.5}"#)
         .expect("legacy invalid threshold must fall back to default");
-    assert!((invalid.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((invalid.async_compact_threshold - 0.65).abs() < 0.001);
 }
 
 #[test]
@@ -205,13 +230,13 @@ fn test_deprecated_auto_compact_target_key_is_ignored() {
     // 废弃的目标水位键不报错，也不影响任何有效配置。
     let config: CompactConfig = serde_json::from_str(r#"{"auto_compact_target":0.5}"#)
         .expect("deprecated target key must be ignored, not rejected");
-    assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
 
     for target in ["1.5", "-0.2"] {
         let config: CompactConfig =
             serde_json::from_str(&format!(r#"{{"auto_compact_target":{target}}}"#))
                 .expect("out-of-range target value must also be ignored");
-        assert!((config.async_compact_threshold - 0.90).abs() < 0.001);
+        assert!((config.async_compact_threshold - 0.65).abs() < 0.001);
     }
 
     let config: CompactConfig =

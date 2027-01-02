@@ -14,11 +14,11 @@
 | 已超窗 | Loop 让出。Runtime 仅在任务完成且原请求仍有效时复核预算并恢复；发布后仍超窗且估测严格下降时可再触发一次前缀压缩。 |
 | 无可用压缩内容、摘要失败或重算后没有进展 | 保留原历史并照常发送请求，由 provider 返回超窗错误；摘要恢复预算耗尽的生成失败仍以 `CompactRecoveryExhausted` 显式结束本轮。失败快照可由后续显式触发重试。已发布压缩在同一压力样本下不再自动重调度；若请求仍超窗且估测严格下降，可由发布后的复核继续一次前缀压缩，前缀只剩旧摘要或没有新的活跃内容时停止调度并转发请求。 |
 
-配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。开关 `async_compact_enabled` 默认开启，旧键 `auto_compact_enabled` 作为反序列化别名继续可读；Async Compact 触发阈值 `async_compact_threshold` 默认为窗口的 90%（200k 窗口为 180,000 tokens），硬顶 95%（超出按 95% clamp），旧键 `auto_compact_threshold` 同样作为别名可读。已废弃的目标水位 `auto_compact_target` 不再有对应字段，旧键被 serde 忽略且不参与任何行为。非法阈值（负数或非有限数）回落默认 0.90，不再 clamp 成 0.0 的必触发值。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值只统计**活跃自有区**（不含 inherited 与已排除原文）的 reserved bytes，不能推断进程 RSS；超限触发后记录水位，需超过上次触发水位才会再次触发（滞后），避免继承区或易失原文造成空转。关闭 Async Compact 仍恢复已提交的摘要和旧投影。
+配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。开关 `async_compact_enabled` 默认开启，旧键 `auto_compact_enabled` 作为反序列化别名继续可读；Async Compact 触发阈值 `async_compact_threshold` 默认为窗口的 65%（200k 窗口为 130,000 tokens），硬顶 95%（超出按 95% clamp；显式配置如 0.90 仍按配置执行；请求准入硬顶为窗口扣除输出预留 `window/25`，约 96%），旧键 `auto_compact_threshold` 同样作为别名可读。已废弃的目标水位 `auto_compact_target` 不再有对应字段，旧键被 serde 忽略且不参与任何行为。非法阈值（负数或非有限数）回落默认 0.65，不再 clamp 成 0.0 的必触发值。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值只统计**活跃自有区**（不含 inherited 与已排除原文）的 reserved bytes，不能推断进程 RSS；超限触发后记录水位，需超过上次触发水位才会再次触发（滞后），避免继承区或易失原文造成空转。关闭 Async Compact 仍恢复已提交的摘要和旧投影。
 
-`compact_user_message_max_tokens`（默认 20,000）控制压缩后保留尾部的 token 预算；实际预算同时不超过窗口的五分之一。尾部只保留最近的活跃自有条目，前缀中旧 assistant/tool 工作、旧摘要、提醒、受保护证据和用户消息一并进入摘要输入，不再按保留策略或保护边界筛选。Codex 的 65% 后台预压缩与 post-turn 阈值（默认 0）以及 OpenAI 原生 compaction item / `compaction_trigger` 能力分支尚未启用，作为后续扩展点。
+`compact_user_message_max_tokens`（默认 20,000）控制压缩后保留尾部的 token 预算；实际预算同时不超过窗口的五分之一，并收缩为比例阈值扣除不可压缩固定请求前缀（基础 system、direct 工具定义、env、外部指令）后的余量。固定请求前缀本身已越过阈值时（如 32k 窗口冻结 system 与工具定义约 22k，占 69%），尾部预算为 0 且比例阈值暂停，只由硬顶输入预算与驻留门控触发压缩，避免压缩后仍贴近硬顶导致新增少量内容就反复压缩。尾部只保留最近的活跃自有条目，前缀中旧 assistant/tool 工作、旧摘要、提醒、受保护证据和用户消息一并进入摘要输入，不再按保留策略或保护边界筛选。外部 Codex 兼容层的后台预压缩与 post-turn 阈值（默认 0）以及 OpenAI 原生 compaction item / `compaction_trigger` 能力分支尚未启用，作为后续扩展点。
 
-纯前缀替换不设保护规则、工具 retention/回执保护、旧摘要保护、最小收益门槛、排除区间或碎片多段迭代。边界只保证协议有效：若尾部预算边界会拆开 `tool_call` / `tool_use` 与 `tool_result` 配对，边界推进到该交换最后一条结果之后，使整个交换进入压缩前缀，尾部其余消息逐字节保持原样；不再向后收缩到调用消息，否则单个超出尾部预算的大并行工具批次会把前缀压到只剩旧摘要。若按预算选出的前缀只包含既有摘要，则把剩余活跃历史一并纳入前缀以取得进展；活跃历史只剩摘要时没有可压缩内容。继承的 ancestor 区只读，不参与自有区压缩。一次压缩后上下文只剩 compact 信息与保留尾部；摘要消息本身在后续压缩中不被特殊保护，可再次进入前缀被新摘要替换。同一压力样本只调度一次，压缩发布后需要新的正增长或压力证据才会再次触发主动阈值压缩。
+纯前缀替换不设保护规则、工具 retention/回执保护、旧摘要保护、最小收益门槛、排除区间或碎片多段迭代。边界只保证协议有效：若尾部预算边界会拆开 `tool_call` / `tool_use` 与 `tool_result` 配对，边界推进到该交换最后一条结果之后，使整个交换进入压缩前缀，尾部其余消息逐字节保持原样；不再向后收缩到调用消息，否则单个超出尾部预算的大并行工具批次会把前缀压到只剩旧摘要。若按预算选出的前缀只包含既有摘要，则把剩余活跃历史一并纳入前缀以取得进展；活跃历史只剩摘要时没有可压缩内容。继承的 ancestor 区只读，不参与自有区压缩。一次压缩后上下文只剩 compact 信息与保留尾部；摘要消息本身在后续压缩中不被特殊保护，可再次进入前缀被新摘要替换。同一压力样本只调度一次，压缩发布后需要新的正增长或压力证据才会再次触发主动阈值压缩。比例阈值只在固定请求前缀低于阈值且上次压缩后的估算已回落到阈值以下时待命；固定前缀已超过阈值或压缩后仍停在阈值上方时暂停比例触发，直到观察到估算回落到阈值以下（硬顶与驻留门控不受影响）。
 
 压缩前的活跃前缀条目全部标记 `excluded` 与 `superseded_by = 摘要 ID`；摘要携带 `compact_range`（`source` 指向前缀首尾，`after = None` 使摘要位于自有区最前，`prior_receipts` 保留仍存活跃来源的已提交回执），因此已发布摘要替换整个前缀而不只是某个连续工具交换。
 
@@ -65,6 +65,6 @@ SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/
 
 ## 验证
 
-[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、90% 阈值与 95% 硬顶、超窗前缀压缩、摘要请求超窗裁剪与 provider 错误返回、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
+[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、65% 阈值与 95% 硬顶、200k 下 65% 触发与压后回落、32k 固定提示词（约占 69%）只在硬顶触发且不循环压缩、超窗前缀压缩、摘要请求超窗裁剪与 provider 错误返回、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

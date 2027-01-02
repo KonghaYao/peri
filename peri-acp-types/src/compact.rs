@@ -458,7 +458,7 @@ use std::collections::HashMap;
 use crate::tools::ContextRetention;
 
 /// Async Compact 自动触发阈值的默认窗口比例。
-pub const DEFAULT_ASYNC_COMPACT_THRESHOLD: f64 = 0.90;
+pub const DEFAULT_ASYNC_COMPACT_THRESHOLD: f64 = 0.65;
 /// Async Compact 自动触发阈值的硬顶窗口比例；更宽松的配置按此执行。
 pub const MAX_ASYNC_COMPACT_THRESHOLD: f64 = 0.95;
 /// 整份压缩后按 token 预算保留的最近真实用户消息默认上限。
@@ -520,14 +520,15 @@ where
 pub struct CompactConfig {
     #[serde(default = "default_true", alias = "auto_compact_enabled")]
     pub async_compact_enabled: bool,
-    /// Async Compact 自动触发阈值（窗口比例，0.0–0.95），默认 0.90，硬顶 0.95。
+    /// Async Compact 自动触发阈值（窗口比例，0.0–0.95），默认 0.65，硬顶 0.95。
     #[serde(
         default = "default_async_compact_threshold",
         alias = "auto_compact_threshold",
         deserialize_with = "deserialize_threshold_range"
     )]
     pub async_compact_threshold: f64,
-    /// 整份压缩后按 token 预算保留尾部的上限；默认 20000，实际还受窗口五分之一限制。
+    /// 整份压缩后按 token 预算保留尾部的上限；默认 20000，实际还受窗口五分之一
+    /// 及比例阈值扣除固定请求前缀后的余量限制。
     ///
     /// 尾部从最新消息向前累积到预算边界，边界按工具调用/结果配对对齐。
     #[serde(default = "default_compact_user_message_max_tokens")]
@@ -587,6 +588,18 @@ impl Default for CompactConfig {
 pub const LEGACY_COMPACT_KEYS: [&str; 1] = ["ptl_max_retries"];
 
 impl CompactConfig {
+    /// 生效的 Async Compact 触发阈值比例：非有限或负数回落默认值，
+    /// 超过硬顶按硬顶 clamp。触发判定与保留尾预算共用这一口径。
+    #[must_use]
+    pub fn effective_async_compact_threshold(&self) -> f64 {
+        let threshold = self.async_compact_threshold;
+        if threshold.is_finite() && threshold >= 0.0 {
+            threshold.min(MAX_ASYNC_COMPACT_THRESHOLD)
+        } else {
+            DEFAULT_ASYNC_COMPACT_THRESHOLD
+        }
+    }
+
     /// 在已有配置基础上应用环境变量覆盖
     pub fn apply_env_overrides(&mut self) {
         if std::env::var("DISABLE_COMPACT").is_ok() {

@@ -22,10 +22,16 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct LoopModel {
     pub(super) requests: parking_lot::Mutex<Vec<Vec<BaseMessage>>>,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
+    fixed_prompt_tokens: u64,
 }
 
 #[async_trait::async_trait]
 impl ReactLLM for LoopModel {
+    fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
+        crate::agent::token::estimate_request_tokens(messages, tools)
+            .saturating_add(self.fixed_prompt_tokens)
+    }
+
     async fn generate_reasoning(
         &self,
         messages: &[BaseMessage],
@@ -45,7 +51,8 @@ impl ReactLLM for LoopModel {
             Reasoning::with_answer("", "done")
         };
         response.usage = Some(peri_model::TokenUsage {
-            input_tokens: 1_000,
+            input_tokens: 1_000u32
+                .saturating_add(u32::try_from(self.fixed_prompt_tokens).unwrap_or(u32::MAX)),
             output_tokens: 100,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
@@ -152,12 +159,27 @@ pub(super) async fn make_scenario(
     Arc<SummaryModel>,
     EventHandles,
 ) {
+    make_scenario_with_fixed_prompt(failures, cancel_retry, 0).await
+}
+
+pub(super) async fn make_scenario_with_fixed_prompt(
+    failures: usize,
+    cancel_retry: bool,
+    fixed_prompt_tokens: u64,
+) -> (
+    TestSession,
+    StageContext,
+    Arc<LoopModel>,
+    Arc<SummaryModel>,
+    EventHandles,
+) {
     let bound = TestSession::open().await;
     let session = bound.session("/tmp/compact-retry", FrozenContext::builder().build());
     let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let model = Arc::new(LoopModel {
         requests: Default::default(),
         order: order.clone(),
+        fixed_prompt_tokens,
     });
     let turn = session.start_attempt();
     let summary = Arc::new(SummaryModel {
@@ -1296,11 +1318,13 @@ async fn tiny_history_compacts_without_minimum_gain_gate() {
 }
 
 #[tokio::test]
-async fn async_compact_threshold_triggers_at_ninety_percent_and_caps_at_ninety_five() {
+async fn async_compact_threshold_triggers_at_sixty_five_percent_and_caps_at_ninety_five() {
     const WINDOW: u32 = 200_000;
     for (input_tokens, configured_threshold, expect_job) in [
-        (179_999u32, None, false),
-        (180_000u32, None, true),
+        (129_999u32, None, false),
+        (130_000u32, None, true),
+        (179_999u32, Some(0.9f64), false),
+        (180_000u32, Some(0.9f64), true),
         (189_999u32, Some(1.0f64), false),
         (190_000u32, Some(1.0f64), true),
     ] {
@@ -1924,8 +1948,8 @@ async fn single_turn_parallel_tool_batch_compacts_whole_prefix_on_32k() {
         .estimated_context_tokens()
         .unwrap();
     assert!(
-        after < 32_000 * 9 / 10,
-        "after={after} must fall below the 90% trigger"
+        after < 32_000 * 65 / 100,
+        "after={after} must fall below the 65% trigger"
     );
     {
         let history = ctx.session.transcript.read();
@@ -2142,4 +2166,221 @@ async fn lone_previous_summary_is_not_scheduled_for_compaction() {
     assert!(!step(&ctx).await.unwrap());
     assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
     assert!(!ctx.compact.pending_compact.is_running());
+}
+
+#[tokio::test]
+async fn default_threshold_compacts_at_sixty_five_percent_and_rearms_only_after_growth() {
+    const WINDOW: u32 = 200_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    for _ in 0..4 {
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai("a".repeat(120_000)));
+    }
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 129_999,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        0,
+        "129_999/200_000 is below the 65% trigger"
+    );
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 130_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .expect("130_000/200_000 must trigger Async Compact at 65%");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < 65_000,
+        "after={after} must drop well below the 65% trigger (130_000)"
+    );
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("z".repeat(600_000)));
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .expect("new growth back to 65% must re-arm compaction");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn small_window_fixed_prompt_above_threshold_compacts_only_at_hard_limit() {
+    const WINDOW: u32 = 32_000;
+    const FIXED_PROMPT: u64 = 22_000; // ~69% of 32k: frozen system prompt + tool definitions
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED_PROMPT).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    assert!(
+        (CompactConfig::default().async_compact_threshold - 0.65).abs() < 0.001,
+        "regression assumes the 65% default trigger"
+    );
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("original task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("work ".repeat(400)));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        0,
+        "fixed prompt already exceeds the 65% threshold; ratio trigger must not fire"
+    );
+    for index in 0..5 {
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::human(format!(
+                "step {index} {}",
+                "y".repeat(1_000)
+            )));
+        assert!(!step(&ctx).await.unwrap());
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+    }
+
+    // Hard input budget: 32_000 - 32_000/25 = 30_720.
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("z".repeat(40_000)));
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after >= 22_000,
+        "after={after} includes the immutable fixed prompt"
+    );
+    assert!(
+        after < 25_000,
+        "after={after} must leave headroom under the hard budget instead of keeping a 6.4k tail"
+    );
+    assert_eq!(ctx.session.transcript.read().visible_messages().len(), 1);
+
+    for _ in 0..5 {
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::human("small follow-up"));
+        assert!(!step(&ctx).await.unwrap());
+        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    }
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("w".repeat(40_000)));
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn small_window_fixed_prompt_main_turn_completes_without_compaction() {
+    let (_bound, mut ctx, main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, 22_000).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(32_000));
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("32k fixed-prompt turn must not loop");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        0,
+        "ratio compaction stays disabled while the fixed prompt exceeds the threshold"
+    );
+    assert_eq!(main.requests.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn parallel_tool_batch_on_32k_with_fixed_prompt_compacts_once_and_resumes() {
+    let (_bound, mut ctx, main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, 22_000).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(32_000));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("read project files"));
+    append_parallel_tool_batch(&ctx, 9, &"x".repeat(14_000), "read");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("32k fixed-prompt compaction must converge without rescheduling forever");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < 32_000 - 32_000 / 25,
+        "after={after} must sit below the hard input budget"
+    );
+    assert!(
+        after < 25_000,
+        "after={after} must not retain a tail that immediately re-enters the hard budget"
+    );
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]
+        .iter()
+        .any(|message| message.content().contains("RECOVERED")));
+    assert!(requests[0]
+        .iter()
+        .all(|message| !message.content().contains("xxxx")));
+    assert!(requests[1]
+        .iter()
+        .any(|message| message.content().contains("work completed")));
 }
