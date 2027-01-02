@@ -2426,8 +2426,12 @@ fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
     let threshold = (f64::from(window) * config.effective_async_compact_threshold()).ceil() as u64;
     assert_eq!(threshold, 41_600);
     for fixed in [22_000u64, 25_000] {
-        let tail =
-            crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(window), fixed);
+        let tail = crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(window),
+            Some(61_440),
+            fixed,
+        );
         let baseline = fixed + tail + 4_500;
         assert!(
             baseline <= threshold - 8_000,
@@ -2439,14 +2443,49 @@ fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
         );
     }
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(200_000), 0),
+        crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(200_000),
+            Some(192_000),
+            0,
+        ),
         20_000,
         "200k window keeps the configured 20k tail budget"
     );
+    // 32k: 硬顶 30,720 - 固定前缀 22,000 - 摘要目标 2,180 - 工作余量 2,000 = 4,540。
+    let tail = crate::agent::compact_v2::handoff::tail_budget_tokens(
+        &config,
+        Some(32_000),
+        Some(30_720),
+        22_000,
+    );
+    assert_eq!(tail, 4_540);
+    assert!((3_500..=5_000).contains(&tail), "tail={tail}");
+    assert!(22_000 + 2_180 + tail <= 30_720 - 2_000);
+    // hard_cap 缺省时回落到 window - window/25。
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(32_000), 22_000),
+        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(32_000), None, 22_000),
+        4_540
+    );
+    // e2e 量级固定前缀 21,967：余量 8,753 / 4 = 2,188，尾部 4,565。
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(32_000),
+            Some(30_720),
+            21_967,
+        ),
+        4_565
+    );
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(32_000),
+            Some(30_720),
+            30_720,
+        ),
         0,
-        "32k fixed prefix above the 65% threshold still shrinks the tail to zero"
+        "fixed prefix + summary + work margin exceeding the hard cap saturates to zero"
     );
 }
 
@@ -2773,8 +2812,8 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
         );
         assert_eq!(
             request.max_tokens,
-            Some(4_360),
-            "max_tokens = min(32,000, target*2)"
+            Some(8_192),
+            "max_tokens = min(32,000, max(target*2, reasoning floor 8,192))"
         );
     }
     complete(&ctx, &worker).await;
@@ -2815,7 +2854,7 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
             );
             assert_eq!(
                 request.max_tokens,
-                Some(4_360),
+                Some(8_192),
                 "round {round} request ceiling must stay bounded"
             );
         }
@@ -2903,7 +2942,7 @@ async fn small_window_32k_max_tokens_truncation_recovers_within_bounded_requests
         assert!(
             requests
                 .iter()
-                .all(|request| request.max_tokens == Some(4_360)),
+                .all(|request| request.max_tokens == Some(8_192)),
             "every recovery request must keep the bounded output ceiling"
         );
         let second = serde_json::to_string(&requests[1]).unwrap();
@@ -2977,4 +3016,489 @@ async fn two_hundred_k_summary_budget_keeps_target_and_provider_max_tokens() {
         after < 65_000,
         "after={after} must still drop well below the 200k 65% trigger"
     );
+}
+
+fn read_payload(prefix: &str, index: usize, chars: usize) -> String {
+    let marker = format!("RECENT_READ {prefix} #{index}: ");
+    let padding = chars.saturating_sub(marker.chars().count());
+    format!("{marker}{}", "r".repeat(padding))
+}
+
+fn append_parallel_read_batch(
+    ctx: &StageContext,
+    prefix: &str,
+    payloads: &[String],
+) -> Vec<crate::messages::MessageId> {
+    let requests = (0..payloads.len())
+        .map(|index| {
+            crate::messages::ToolCallRequest::new(
+                format!("{prefix}-{index}"),
+                "Read",
+                serde_json::json!({"path": format!("file-{index}.rs")}),
+            )
+        })
+        .collect();
+    let mut ids = vec![ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai_with_tool_calls("", requests))];
+    for (index, payload) in payloads.iter().enumerate() {
+        ids.push(
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::tool_result(
+                    format!("{prefix}-{index}"),
+                    payload.clone(),
+                )),
+        );
+    }
+    ids
+}
+
+struct EditTool(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl BaseTool for EditTool {
+    fn name(&self) -> &str {
+        "Edit"
+    }
+    fn description(&self) -> &str {
+        "Apply one edit to a file"
+    }
+    fn context_retention(&self) -> crate::tools::ContextRetention {
+        crate::tools::ContextRetention::Recomputable
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"]
+        })
+    }
+    async fn invoke(
+        &self,
+        _: serde_json::Value,
+        _: ToolContext<'_>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok("edit applied".into())
+    }
+}
+
+struct EditScriptModel {
+    fixed_prompt_tokens: u64,
+    requests: parking_lot::Mutex<Vec<Vec<BaseMessage>>>,
+    edited: AtomicUsize,
+    saw_recent_read: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ReactLLM for EditScriptModel {
+    fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
+        crate::agent::token::estimate_request_tokens(messages, tools)
+            .saturating_add(self.fixed_prompt_tokens)
+    }
+
+    async fn generate_reasoning(
+        &self,
+        messages: &[BaseMessage],
+        _: &[&dyn BaseTool],
+        _: Option<StreamingContext>,
+    ) -> crate::error::AgentResult<Reasoning> {
+        self.requests.lock().push(messages.to_vec());
+        let text = serde_json::to_string(messages).unwrap_or_default();
+        let saw = text.contains("RECENT_READ ");
+        if saw {
+            self.saw_recent_read.store(true, Ordering::SeqCst);
+        }
+        let mut response = if saw && self.edited.load(Ordering::SeqCst) == 0 {
+            self.edited.fetch_add(1, Ordering::SeqCst);
+            Reasoning::with_tools(
+                "",
+                vec![ToolCall::new(
+                    "edit-1",
+                    "Edit",
+                    serde_json::json!({"path": "recent.rs"}),
+                )],
+            )
+        } else {
+            Reasoning::with_answer("", "done")
+        };
+        response.usage = Some(peri_model::TokenUsage {
+            input_tokens: 1_000u32
+                .saturating_add(u32::try_from(self.fixed_prompt_tokens).unwrap_or(u32::MAX)),
+            output_tokens: 100,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+        Ok(response)
+    }
+}
+
+struct ThinkingSummaryModel {
+    output_limit: Option<u32>,
+    reasoning_tokens: u32,
+    summary_chars: usize,
+    requests: parking_lot::Mutex<Vec<ModelRequest>>,
+    truncated: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl peri_model::Model for ThinkingSummaryModel {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
+    fn output_token_limit(&self) -> Option<u32> {
+        self.output_limit
+    }
+    async fn stream(
+        &self,
+        _: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelStream> {
+        unreachable!("摘要只使用 complete")
+    }
+    async fn complete(
+        &self,
+        request: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelResponse> {
+        let max_tokens = request.max_tokens.unwrap_or(u32::MAX);
+        self.requests.lock().push(request);
+        let summary_text = recovered_summary(self.summary_chars);
+        let summary_tokens = u32::try_from(self.summary_chars.div_ceil(4)).unwrap_or(u32::MAX);
+        let required = self.reasoning_tokens.saturating_add(summary_tokens);
+        if max_tokens < required {
+            self.truncated.fetch_add(1, Ordering::SeqCst);
+            return ModelResponse::try_new(
+                ModelMessage::assistant_text(""),
+                peri_model::StopReason::MaxTokens,
+                Some(peri_model::TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: max_tokens,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: None,
+                }),
+                None,
+            );
+        }
+        ModelResponse::try_new(
+            ModelMessage::assistant_text(summary_text),
+            peri_model::StopReason::EndTurn,
+            Some(peri_model::TokenUsage {
+                input_tokens: 1_000,
+                output_tokens: required,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+            }),
+            None,
+        )
+    }
+}
+
+#[tokio::test]
+async fn small_window_32k_parallel_read_batch_survives_hard_cap_compaction_and_allows_edit() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 22_000;
+    const HARD_CAP: u64 = 30_720;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    // e2e 量级摘要：5,270 chars ≈ 1,318 tokens。
+    worker.summary_chars.store(5_270, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    let old_work = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(32_000)));
+    // 4 个并行 Read 结果共 9,200 chars ≈ 2,300 tokens，整段交换落在 4,540 尾部预算内。
+    let payloads: Vec<String> = (0..4)
+        .map(|index| read_payload("t40", index, 2_300))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t40", &payloads);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = worker.requests.lock();
+        let request = serde_json::to_string(&requests[0]).unwrap();
+        assert!(request.contains(&"o".repeat(100)));
+        assert!(
+            !request.contains("RECENT_READ t40"),
+            "retained read batch must stay out of the summary input"
+        );
+        assert_eq!(summary_request_target(&requests[0]), 1_090);
+        assert_eq!(requests[0].max_tokens, Some(8_192));
+    }
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < HARD_CAP - 1_500,
+        "after={after} must keep >=1.5k headroom below {HARD_CAP}"
+    );
+    assert!(after <= 29_000, "after={after} must stay <= ~29k");
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 6, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert!(!visible.iter().any(|message| message.id() == old_work));
+        let visible_ids: std::collections::HashSet<_> =
+            visible.iter().map(|message| message.id()).collect();
+        for id in &batch {
+            assert!(
+                visible_ids.contains(id),
+                "paired call and every read result must stay in the retained tail"
+            );
+        }
+        let text = serde_json::to_string(&visible).unwrap();
+        for index in 0..4 {
+            assert!(text.contains(&format!("RECENT_READ t40 #{index}")));
+        }
+    }
+    super::admit_final_request(&ctx, after)
+        .expect("request carrying the retained read tail must be admitted");
+
+    // 模型看到保留的 Read 结果后直接调用 Edit，而不是再次重读。
+    let edit_calls = Arc::new(AtomicUsize::new(0));
+    ctx.runtime.tools.write().insert(
+        "Edit".into(),
+        Arc::new(EditTool(edit_calls.clone())) as Arc<dyn BaseTool>,
+    );
+    ctx.runtime.tool_catalog = Arc::new(
+        crate::session::tool_catalog::SessionToolCatalog::try_new(
+            ctx.runtime.tools.read().clone(),
+            None,
+        )
+        .expect("catalog with Edit"),
+    );
+    let edit_model = Arc::new(EditScriptModel {
+        fixed_prompt_tokens: FIXED,
+        requests: Default::default(),
+        edited: AtomicUsize::new(0),
+        saw_recent_read: std::sync::atomic::AtomicBool::new(false),
+    });
+    ctx.runtime.llm = edit_model.clone();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("32k turn with retained tail must converge");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(
+        edit_calls.load(Ordering::SeqCst),
+        1,
+        "model must perform an Edit after seeing the retained read results"
+    );
+    assert!(edit_model.saw_recent_read.load(Ordering::SeqCst));
+    {
+        let requests = edit_model.requests.lock();
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        for index in 0..4 {
+            assert!(
+                first.contains(&format!("RECENT_READ t40 #{index}")),
+                "next model request must carry the retained read result #{index}"
+            );
+        }
+    }
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        1,
+        "turn after compaction must not re-enter a compact loop"
+    );
+}
+
+#[tokio::test]
+async fn small_window_32k_read_compact_rounds_keep_recent_tail_under_hard_cap() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 22_000;
+    const HARD_CAP: u64 = 30_720;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    worker.summary_chars.store(5_270, Ordering::SeqCst);
+    worker.paused.store(true, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(32_000)));
+    for round in 0..3usize {
+        let mut appended = 0usize;
+        let mut latest_batch: Vec<crate::messages::MessageId>;
+        let mut latest_prefix: String;
+        loop {
+            let prefix = format!("r{round}b{appended}");
+            let payloads: Vec<String> = (0..4)
+                .map(|index| read_payload(&prefix, index, 2_000))
+                .collect();
+            latest_batch = append_parallel_read_batch(&ctx, &prefix, &payloads);
+            latest_prefix = format!("RECENT_READ {prefix} #");
+            appended += 1;
+            match step(&ctx).await {
+                Ok(false) => assert!(
+                    appended < 6,
+                    "round {round} must reach the hard cap within bounded reads"
+                ),
+                Err(AgentError::CompactPending) => break,
+                other => panic!("round {round}: unexpected step result {other:?}"),
+            }
+        }
+        wait_entered(&worker).await;
+        assert_eq!(worker.calls.load(Ordering::SeqCst), round + 1);
+        {
+            let requests = worker.requests.lock();
+            let request = serde_json::to_string(requests.last().unwrap()).unwrap();
+            assert!(
+                !request.contains(&format!("{latest_prefix}0")),
+                "round {round}: retained read batch must stay out of the summary input"
+            );
+        }
+        complete(&ctx, &worker).await;
+        assert!(step(&ctx).await.unwrap());
+        let after = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap();
+        assert!(
+            after < HARD_CAP - 1_500,
+            "round {round} after={after} must leave >=1.5k headroom below {HARD_CAP}"
+        );
+        assert!(after <= 29_000, "round {round} after={after} <= ~29k");
+        {
+            let history = ctx.session.transcript.read();
+            let visible = history.visible_messages();
+            let text = serde_json::to_string(&visible).unwrap();
+            assert!(
+                text.contains(&format!("{latest_prefix}0"))
+                    && text.contains(&format!("{latest_prefix}3")),
+                "round {round}: latest read results must remain in the retained tail"
+            );
+            let visible_ids: std::collections::HashSet<_> =
+                visible.iter().map(|message| message.id()).collect();
+            assert!(
+                latest_batch.iter().all(|id| visible_ids.contains(id)),
+                "round {round}: retained tail must keep the paired exchange"
+            );
+        }
+        // 模型基于保留结果执行编辑写入；下一轮从这里继续读新文件。
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai_with_tool_calls(
+                "",
+                vec![crate::messages::ToolCallRequest::new(
+                    format!("edit-{round}"),
+                    "Edit",
+                    serde_json::json!({"path": "recent.rs"}),
+                )],
+            ));
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::tool_result(
+                format!("edit-{round}"),
+                "edit applied",
+            ));
+        assert!(
+            !step(&ctx).await.unwrap(),
+            "round {round} must not reschedule immediately after publish"
+        );
+        assert_eq!(worker.calls.load(Ordering::SeqCst), round + 1);
+    }
+}
+
+#[tokio::test]
+async fn small_window_32k_summary_request_leaves_room_for_reasoning_tokens() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 22_000;
+    let (_bound, mut ctx, _main, _worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    let thinking = Arc::new(ThinkingSummaryModel {
+        output_limit: Some(32_000),
+        reasoning_tokens: 3_500,
+        summary_chars: 5_270,
+        requests: Default::default(),
+        truncated: AtomicUsize::new(0),
+    });
+    ctx.compact.compact_llm = Some(thinking.clone());
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(80_000)));
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    let mut ready = ctx
+        .compact
+        .pending_compact
+        .completion()
+        .expect("pending summary");
+    tokio::time::timeout(std::time::Duration::from_secs(3), ready.changed())
+        .await
+        .expect("summary job must finish in one request")
+        .expect_err("job completion closes the ready channel");
+    assert_eq!(
+        thinking.truncated.load(Ordering::SeqCst),
+        0,
+        "3.5k reasoning + 1.3k summary must fit the request max_tokens"
+    );
+    {
+        let requests = thinking.requests.lock();
+        assert_eq!(requests.len(), 1, "summary must complete without recovery");
+        let request = &requests[0];
+        assert_eq!(summary_request_target(request), 1_090);
+        assert_eq!(request.max_tokens, Some(8_192));
+        let limit = request.max_tokens.unwrap();
+        assert!(
+            limit > 3_500 + 1_317,
+            "limit={limit} must cover reasoning + summary"
+        );
+        assert!(limit >= 2 * 2_180, "limit={limit} must exceed 2x target");
+        assert!(
+            limit <= 32_000,
+            "limit={limit} must respect provider output limit"
+        );
+    }
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after <= 25_000,
+        "after={after} keeps the small summary target"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+    }
 }

@@ -24,13 +24,17 @@ pub(crate) struct SummaryWindow {
 /// 摘要长度目标的最小值：余量极小时仍给出可用的最小目标，避免被压成零。
 const MIN_SUMMARY_TARGET_TOKENS: u64 = 512;
 
+/// 摘要请求输出上限的最小推理余量：小窗口把长度目标压到约 2k 后，目标两倍
+/// 不足以覆盖带思考/推理模型的 reasoning token，会先耗尽配额导致空正文。
+const MIN_REQUEST_MAX_TOKENS: u32 = 8_192;
+
 impl SummaryWindow {
     /// 按硬顶余量收紧摘要长度目标。
     ///
     /// 目标取「硬顶 - 固定前缀」余量的四分之一：32k 窗口、固定前缀 22k 时目标
     /// 约 2.2k，压后估算约 24k（≤78%）并保留 6k+ 工作余量；200k 窗口下余量
     /// 远大于 16k 目标，保持 `summary_max_tokens` 不变。
-    fn summary_target_tokens(self, configured: u32) -> u32 {
+    pub(super) fn summary_target_tokens(self, configured: u32) -> u32 {
         let Some(window) = self.context_window.filter(|window| *window > 0) else {
             return configured;
         };
@@ -115,6 +119,8 @@ pub(super) struct SummaryBudget {
     pub(super) max_requests: u32,
     /// 窗口余量是否收紧了长度目标；未声明输出上限的 provider 仅在收紧时写入请求上界。
     window_limited: bool,
+    /// 窗口收紧目标时为推理 token 保留的请求输出下限（不超过窗口一半）。
+    reasoning_floor: u32,
 }
 
 impl SummaryBudget {
@@ -147,11 +153,16 @@ impl SummaryBudget {
             config.summary_max_tokens.min(limit)
         });
         let target_tokens = window.summary_target_tokens(configured);
+        let reasoning_floor = match window.context_window.filter(|window| *window > 0) {
+            Some(context_window) => MIN_REQUEST_MAX_TOKENS.min(context_window / 2).max(1),
+            None => MIN_REQUEST_MAX_TOKENS,
+        };
         Ok(Self {
             output_limit,
             target_tokens,
             max_requests: config.summary_max_requests,
             window_limited: target_tokens < configured,
+            reasoning_floor,
         })
     }
 
@@ -165,13 +176,20 @@ impl SummaryBudget {
         (self.initial_target_tokens() / 2).max(1)
     }
 
-    /// 单次摘要请求的输出上限：目标的两倍，并受 provider 已解析上限约束。
+    /// 单次摘要请求的输出上限：目标的两倍；窗口收紧目标时至少保留 8,192 的
+    /// 推理余量，再受 provider 已解析上限与窗口一半约束。
     ///
-    /// 32k 窗口 target≈2.2k 时上界≈4.3k，避免仍按 provider 的 32k 上限发出请求；
-    /// 200k 窗口 target=16000、provider 上限 32000 时保持不变。未声明输出上限的
-    /// provider 只有在窗口余量收紧目标时才写入上界，其余沿用 provider 默认。
+    /// 32k 窗口 target≈2.2k 时上界为 8,192，让 3–4k 推理加 1–2k 摘要仍能闭合；
+    /// 64k target=9,860 时保持 19,720；200k 窗口 target=16,000、provider 上限
+    /// 32,000 时保持 32,000。未声明输出上限的 provider 只有在窗口余量收紧目标
+    /// 时才写入上界，其余沿用 provider 默认。
     pub(super) fn request_max_tokens(&self) -> Option<u32> {
         let ceiling = self.target_tokens.saturating_mul(2).max(1);
+        let ceiling = if self.window_limited {
+            ceiling.max(self.reasoning_floor)
+        } else {
+            ceiling
+        };
         match self.output_limit {
             Some(limit) => Some(limit.min(ceiling)),
             None if self.window_limited => Some(ceiling),

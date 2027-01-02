@@ -156,8 +156,13 @@ impl PendingCompact {
         let fixed_prefix_tokens = super::context_pressure::fixed_prefix_tokens(ctx);
         let (session, snapshot, messages) = {
             let transcript = ctx.session.transcript.read();
-            let Some((snapshot, messages)) =
-                HandoffSnapshot::capture(&transcript, config, context_window, fixed_prefix_tokens)?
+            let Some((snapshot, messages)) = HandoffSnapshot::capture(
+                &transcript,
+                config,
+                context_window,
+                hard_cap_tokens,
+                fixed_prefix_tokens,
+            )?
             else {
                 return Ok(false);
             };

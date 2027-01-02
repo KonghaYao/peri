@@ -48,27 +48,50 @@ pub(crate) struct PreparedHandoff {
 
 /// 压缩后保留尾部的 token 预算。
 ///
-/// 除配置上限与窗口五分之一外，还要从比例阈值余量中扣除摘要预留，使压缩后的
-/// 基础估算（固定前缀 + 摘要 + 尾部）明显低于阈值。否则 64k 窗口下固定前缀
-/// 22–25k 加上摘要 2.5–4.5k 会贴着 41,600 触发线，生成期的新增内容立即把
-/// 占用推过硬顶。摘要预留以 `summary_max_tokens` 为上限，并同时按窗口四分之一
-/// 与比例阈值的一半封顶，避免极小窗口下预留吃光尾部预算。
+/// 正常窗口（固定前缀低于比例阈值）除配置上限与窗口五分之一外，还要从比例
+/// 阈值余量中扣除摘要预留，使压缩后的基础估算（固定前缀 + 摘要 + 尾部）明显
+/// 低于阈值。否则 64k 窗口下固定前缀 22–25k 加上摘要 2.5–4.5k 会贴着 41,600
+/// 触发线，生成期的新增内容立即把占用推过硬顶。摘要预留以 `summary_max_tokens`
+/// 为上限，并同时按窗口四分之一与比例阈值的一半封顶，避免极小窗口下预留吃光
+/// 尾部预算。
+///
+/// 固定前缀本身已越过比例阈值时（32k 小窗口由冻结 system/工具定义主导），
+/// 比例阈值已无法达到，尾部改按请求硬顶余量保留：硬顶扣除固定前缀、生效的
+/// 窗口自适应摘要目标与一份确定性的工作余量（窗口 1/16），剩余预算留给最近
+/// 活跃消息，使压缩后的请求仍有工作余量并能看到刚读到的工具结果。
 pub(crate) fn tail_budget_tokens(
     config: &CompactConfig,
     context_window: Option<u32>,
+    hard_cap_tokens: Option<u64>,
     fixed_prefix_tokens: u64,
 ) -> u64 {
     let configured = u64::from(config.compact_user_message_max_tokens);
-    let Some(window) = context_window.filter(|window| *window > 0) else {
+    let Some(window_u32) = context_window.filter(|window| *window > 0) else {
         return configured;
     };
-    let window = u64::from(window);
+    let window = u64::from(window_u32);
     let cap = configured.min(window / 5);
     let ratio = config.effective_async_compact_threshold();
     if ratio <= 0.0 {
         return cap;
     }
     let threshold = (window as f64 * ratio).ceil() as u64;
+    if fixed_prefix_tokens >= threshold {
+        let hard_cap = hard_cap_tokens.unwrap_or_else(|| window.saturating_sub(window / 25));
+        let summary_target = generation::SummaryWindow {
+            context_window: Some(window_u32),
+            hard_cap_tokens: Some(hard_cap),
+            fixed_prefix_tokens,
+        }
+        .summary_target_tokens(config.summary_max_tokens);
+        let work_margin = window / 16;
+        return cap.min(
+            hard_cap
+                .saturating_sub(fixed_prefix_tokens)
+                .saturating_sub(u64::from(summary_target))
+                .saturating_sub(work_margin),
+        );
+    }
     let summary_reserve = u64::from(config.summary_max_tokens)
         .min(window / 4)
         .min(threshold / 2);
@@ -196,6 +219,7 @@ impl HandoffSnapshot {
         t: &MessageTranscript,
         config: &CompactConfig,
         context_window: Option<u32>,
+        hard_cap_tokens: Option<u64>,
         fixed_prefix_tokens: u64,
     ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
         if t.has_staged() {
@@ -211,7 +235,8 @@ impl HandoffSnapshot {
             return Ok(None);
         }
 
-        let tail_budget = tail_budget_tokens(config, context_window, fixed_prefix_tokens);
+        let tail_budget =
+            tail_budget_tokens(config, context_window, hard_cap_tokens, fixed_prefix_tokens);
         let mut boundary = entries.len();
         let mut used = 0u64;
         if tail_budget > 0 {
