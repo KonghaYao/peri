@@ -366,6 +366,62 @@ async fn generate_with(
     super::generation::generate(summary_segment(), model, &CompactConfig::default(), window).await
 }
 
+#[tokio::test]
+async fn multi_turn_summary_prompt_carries_accumulated_edits_with_unchanged_budgets() {
+    let windows = [
+        (WINDOW_32K, 1_090u32, Some(12_288u32)),
+        (
+            SummaryWindow {
+                context_window: Some(64_000),
+                hard_cap_tokens: Some(61_440),
+                fixed_prefix_tokens: 21_967,
+            },
+            3_200,
+            Some(12_800),
+        ),
+        (
+            SummaryWindow {
+                context_window: Some(200_000),
+                hard_cap_tokens: Some(192_000),
+                fixed_prefix_tokens: 21_967,
+            },
+            8_000,
+            Some(32_000),
+        ),
+    ];
+    for (window, initial_target, max_tokens) in windows {
+        let segment = vec![
+            BaseMessage::human("previous task"),
+            BaseMessage::ai("p".repeat(100_000)),
+            super::generation::build_summary_message(
+                "<summary>previous compaction: modified src/a.rs; pending edit src/b.rs old_string snippet.</summary>",
+                crate::messages::MessageId::new(),
+            ),
+            BaseMessage::human("continue the pending edit"),
+        ];
+        let model = ReasoningSummaryModel::new(
+            Some(32_000),
+            [ScriptedReply::Scripted {
+                text: "<summary>new summary</summary>".to_owned(),
+                stop_reason: StopReason::EndTurn,
+            }],
+        );
+        let summary =
+            super::generation::generate(segment, &model, &CompactConfig::default(), window)
+                .await
+                .expect("summary generation must complete");
+        assert!(summary.contains("new summary"));
+        assert_eq!(model.request_limits(), vec![max_tokens]);
+        let payload = &model.request_payloads()[0];
+        assert!(payload.contains(&format!("Target at most {initial_target} output tokens")));
+        assert!(payload.contains("cumulative modified-files list"));
+        assert!(payload.contains("verbatim `old_string` excerpt"));
+        assert!(payload.contains("pending-edit verbatim snippet"));
+        assert!(payload.contains("previous compaction: modified src/a.rs"));
+        assert!(payload.contains("continue the pending edit"));
+    }
+}
+
 #[test]
 fn summary_request_ceiling_uses_12288_floor_and_preserves_larger_windows() {
     let thirty_two = budget(Some(32_000), Some(32_000), Some(30_720), 21_967);

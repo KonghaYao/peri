@@ -73,6 +73,79 @@ fn summary_instruction_lists_recovery_resources_before_current_state() {
 }
 
 #[test]
+fn summary_prompts_require_cumulative_changes_and_verbatim_pending_edits() {
+    let prompt = crate::agent::compact_v2::generation::summary_instruction(1024);
+    let system_prompt = crate::agent::compact_v2::generation::SUMMARY_SYSTEM_PROMPT;
+
+    for (name, text) in [("system", system_prompt), ("user", prompt.as_str())] {
+        assert!(
+            text.contains("cumulative modified-files list"),
+            "{name} prompt 缺少累计修改文件清单字段"
+        );
+        assert!(
+            text.contains("verbatim `old_string` excerpt"),
+            "{name} prompt 缺少 verbatim old_string 片段要求"
+        );
+        assert!(
+            text.contains("can be used directly for Edit without re-reading the whole file"),
+            "{name} prompt 必须说明摘要片段可直接用于 Edit"
+        );
+        assert!(
+            text.contains("Grep"),
+            "{name} prompt 必须保留 Grep 定位后小片段读取的路径"
+        );
+        assert!(
+            text.contains("10-40 lines"),
+            "{name} prompt 必须限定确需原文时只读 10-40 行"
+        );
+        assert!(
+            text.contains("edit immediately"),
+            "{name} prompt 必须要求小片段读取后立即编辑"
+        );
+        assert!(
+            text.contains("cover the whole list, not only the latest round"),
+            "{name} prompt 必须要求最终答复覆盖全部历史修改"
+        );
+        assert!(
+            text.contains("re-reading a whole file"),
+            "{name} prompt 必须禁止把整文件重读列为默认步骤"
+        );
+    }
+
+    assert!(system_prompt
+        .contains("preserving earlier entries even when the current segment has no new edits"));
+    assert!(system_prompt.contains("Do not copy whole files"));
+    assert!(system_prompt.contains(
+        "keep the full modified-files list plus only the most critical 1-2 verbatim snippets"
+    ));
+    assert!(
+        system_prompt.contains("if Grep can locate it, read only 10-40 lines and edit immediately")
+    );
+
+    assert!(prompt.contains("Cumulative modified-files list (carry across compactions)"));
+    assert!(prompt.contains(
+        "Always inherit and preserve earlier entries from previous summaries even if the current segment has no new edits"
+    ));
+    assert!(prompt.contains("never drop historical modifications"));
+    assert!(prompt.contains("Verbatim snippets for pending edits"));
+    assert!(prompt.contains("Save only the immediately pending snippets, never a whole file"));
+    assert!(prompt.contains("about 2,188 tokens at 32k"));
+    assert!(prompt.contains(
+        "keep the full cumulative modified-files list and only the most critical 1-2 snippets first"
+    ));
+    assert!(
+        prompt.contains("Never list re-reading or fully re-reading a whole file as a next step")
+    );
+    assert!(
+        prompt.contains("use Grep to locate the text, read only 10-40 lines, and edit immediately")
+    );
+    assert!(prompt.contains("except Recovery resources and the cumulative modified-files list"));
+    assert!(prompt.contains(
+        "Preserve every historical modification in the cumulative modified-files list and never drop earlier entries"
+    ));
+}
+
+#[test]
 fn recovery_prompts_name_recovery_resources() {
     for prompt in [SUMMARY_RECOVERY_PROMPT, SUMMARY_FINAL_PROMPT] {
         assert!(prompt.contains("recovery resources"));
@@ -104,6 +177,11 @@ fn continuation_hint_is_single_line_and_gates_the_first_action() {
         "minimal necessary slice (offset/limit)",
         "edit or verify immediately",
         "do not pre-read all files before acting",
+        "cumulative modified-files list",
+        "preserve it across later compactions",
+        "cover every historical modification in the final answer, not just the latest round",
+        "pending-edit verbatim snippets",
+        "edited directly without re-reading the whole file",
     ] {
         assert!(hint.contains(fragment), "续接标记缺少 {fragment}: {hint}");
     }

@@ -79,6 +79,24 @@ fn c2_chain_collection_matches_static_declaration() {
 /// C2 契约 3：关闭 DefaultSystemPromptMiddleware / LangMiddleware → 链上
 /// 无持有者、收集结果无对应段落（基础段 + persona / language 全部消失）。
 #[test]
+fn default_system_prompt_continues_from_compacted_progress() {
+    let sections = DefaultSystemPromptMiddleware::sections(None);
+    let runtime = sections
+        .iter()
+        .find(|section| section.id == "07_runtime")
+        .expect("base prompt must carry 07_runtime section");
+    let content = runtime.content.as_str();
+    assert!(content.contains("cumulative modified-files list"));
+    assert!(content.contains("pending-edit verbatim snippet"));
+    assert!(content.contains("instead of pre-reading all files"));
+    assert!(content.contains(
+        "the final answer must cover all historical modifications, not only the latest round"
+    ));
+}
+
+/// C2 契约 3：关闭 DefaultSystemPromptMiddleware / LangMiddleware → 链上
+/// 无持有者、收集结果无对应段落（基础段 + persona / language 全部消失）。
+#[test]
 fn c2_disable_holders_removes_sections_from_chain() {
     let mut ctx = super::base_context();
     ctx.meta_harness_disabled

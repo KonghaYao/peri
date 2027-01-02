@@ -23,10 +23,24 @@ fn test_agent_schema_only_promises_supported_inputs() {
     let model_desc = props["model"]["description"].as_str().unwrap();
     assert!(model_desc.contains("resume uses the current definition's model"));
     assert!(model_desc.contains("Ignored when fork=true"));
+    assert!(model_desc.contains("Omit it by default"));
+    assert!(model_desc.contains("explorer"));
+    assert!(model_desc.contains("small-window profile like sonnet"));
     assert!(!model_desc.contains("original execution context"));
+    let prompt_desc = props["prompt"]["description"].as_str().unwrap();
+    assert!(prompt_desc.contains(
+        "immediately return confirmed findings plus explicit unknowns without calling more tools"
+    ));
+    let send_only_desc = props["send_only"]["description"].as_str().unwrap();
+    assert!(send_only_desc.contains("no further tool calls"));
     let tool_desc = tool.description();
     assert!(tool_desc.contains("不保留先前的 model override"));
     assert!(tool_desc.contains("参数也被忽略"));
+    assert!(tool_desc.contains("**Default: omit `model`**"));
+    assert!(tool_desc.contains("explorer and other read-only review roles"));
+    assert!(tool_desc.contains("small-window profile like `sonnet`"));
+    assert!(tool_desc.contains("Do not ask for additional evidence or line-number proof"));
+    assert!(tool_desc.contains("do not modify those files concurrently"));
     assert!(!tool_desc.contains("original execution context"));
 }
 
