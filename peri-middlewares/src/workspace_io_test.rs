@@ -60,7 +60,16 @@ impl ServerHandler for DelayedReader {
                 "isDir": false,
             })
         } else {
-            serde_json::json!({"text": "remote"})
+            let path = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("path"))
+                .and_then(|path| path.as_str());
+            if path == Some("missing.txt") {
+                serde_json::json!({"text": null})
+            } else {
+                serde_json::json!({"text": "remote"})
+            }
         };
         self.entered.notify_one();
         tokio::select! {
@@ -152,12 +161,19 @@ impl Fixture {
     }
 
     fn read(&self) -> tokio::task::JoinHandle<Result<String, WorkspaceReadError>> {
+        self.read_path("remote.txt")
+    }
+
+    fn read_path(
+        &self,
+        path: &'static str,
+    ) -> tokio::task::JoinHandle<Result<String, WorkspaceReadError>> {
         let reader = McpWorkspaceFileReader::new(
             Some(self.pool.clone()),
             Some("session".to_string()),
             &Default::default(),
         );
-        tokio::spawn(async move { reader.read_text(Path::new("remote.txt")).await })
+        tokio::spawn(async move { reader.read_text(Path::new(path)).await })
     }
 
     fn branch(&self) -> tokio::task::JoinHandle<Result<Option<String>, WorkspaceReadError>> {
@@ -207,6 +223,19 @@ async fn missing_workspace_never_falls_back_to_host_file() {
             .unwrap_err(),
         WorkspaceReadError::Unavailable
     );
+}
+
+/// 服务端把缺失文件编码为 `text: null`（成功响应，不触发 rmcp 错误日志）。
+#[tokio::test]
+async fn missing_file_response_maps_to_not_found() {
+    let fixture = Fixture::new().await;
+    let read = fixture.read_path("missing.txt");
+    tokio::time::timeout(Duration::from_secs(1), fixture.entered.notified())
+        .await
+        .unwrap();
+    fixture.release.notify_one();
+    assert_eq!(read.await.unwrap(), Err(WorkspaceReadError::NotFound));
+    fixture.shutdown().await;
 }
 
 #[tokio::test]

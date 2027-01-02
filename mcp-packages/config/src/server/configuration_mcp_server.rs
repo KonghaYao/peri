@@ -297,7 +297,11 @@ pub(super) fn failure(error: io::Error) -> ConfigurationFailure {
     if cause.is_some() {
         message.push_str("\n[Cause chain truncated after 16 levels]");
     }
-    tracing::warn!(diagnostic = %message, "configuration operation failed");
+    if matches!(kind, ConfigurationErrorKind::NotFound) {
+        tracing::debug!(diagnostic = %message, "configuration operation: not found");
+    } else {
+        tracing::warn!(diagnostic = %message, "configuration operation failed");
+    }
     ConfigurationFailure { kind, message }
 }
 

@@ -17,13 +17,13 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 
 ## 配置面接入
 
-全局与工作区逐键合并，同名键采用工作区值。因此工作区可以用 `false` 覆盖全局的 `true`。非布尔值使该来源解析失败；未知键产生诊断并从有效设置剔除。保存走配置版本检查与字节 CAS。若两层设置恰好相同，来源诊断记录 Global，有效值不受影响。
+全局与工作区逐键合并，同名键采用工作区值。因此工作区可以用 `false` 覆盖全局的 `true`。非布尔值使该来源解析失败；未知键产生诊断并从有效设置剔除，已退役的 `RETIRED_BETA_FLAGS` 残留键静默剔除、不告警。保存走配置版本检查与字节 CAS。若两层设置恰好相同，来源诊断记录 Global，有效值不受影响。
 
 `ConfigurationSnapshot::flags()` 保存已覆盖且已识别的值；已知键来自 ACP 注册表与 TUI 本地键（`history-window-v1`、`history-v2`）。对 ACP 开关，`is_enabled` 在缺省时返回 false。需要区别显式关闭和缺省的 TUI 开关读取 `value`，按上表决定启动行为。
 
 ## 正确实现规范
 
-1. **注册表是唯一权威**：用户可见或 ACP 消费的 beta flag 必须登记在 `peri-acp-types/src/beta_flags.rs` 的 `BETA_FLAGS`，声明稳定 kebab-case id、canonical 描述与 `BetaFlagLifecycle`。ConfigPanel 只按注册表顺序渲染行并呈现生命周期，不得另写 flag 清单。键常量从 `peri_acp_types::beta_flags` 引用；`peri-config` 可以 re-export，不得再定义同名字符串常量。flag 转正或退出时删除注册项，残留设置按未知键忽略。
+1. **注册表是唯一权威**：用户可见或 ACP 消费的 beta flag 必须登记在 `peri-acp-types/src/beta_flags.rs` 的 `BETA_FLAGS`，声明稳定 kebab-case id、canonical 描述与 `BetaFlagLifecycle`。ConfigPanel 只按注册表顺序渲染行并呈现生命周期，不得另写 flag 清单。键常量从 `peri_acp_types::beta_flags` 引用；`peri-config` 可以 re-export，不得再定义同名字符串常量。flag 转正或退出时删除注册项并登记到同模块的 `RETIRED_BETA_FLAGS`：残留旧配置静默剔除、不告警且不生效；真正未知的键仍产生诊断并剔除。
 2. **配置与投影**：beta flag 只通过 `config.betas` 稀疏布尔覆盖表持久化，并经合并设置/`BetaFlags` 投影消费（默认 `is_enabled`，需区分显式 `false` 时用 `value`）。未配置、未知 id 与缺失快照一律按关闭；注册表不得声明默认开启条目。global → workspace 逐 key 合并，workspace 显式 `false` 必须能关闭 global `true`。消费方不自行解析配置文本或另建旁路开关。
 3. **生效时机**：注册表用 `BetaFlagLifecycle` 声明实际生命周期，实现、UI 与文档必须一致：
    - `NewSession`：随新会话装配冻结，保存后新建会话生效，已运行会话不受影响。
@@ -47,7 +47,7 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 {"config":{"betas":{"history-v2":true}}}
 ```
 
-新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
+新 ACP 开关随能力实现登记，转正或退出时删除注册项并登记到 `RETIRED_BETA_FLAGS`。残留旧设置按退役键静默忽略，未知键仍产生诊断并剔除。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
 
 
 

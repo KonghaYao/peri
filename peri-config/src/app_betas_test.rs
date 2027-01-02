@@ -1,6 +1,42 @@
 //! `config.betas` 覆盖表测试：解析、合并、差异提取（设计 §配置面接入）。
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use super::{AppConfig, BetasConfig};
+
+#[derive(Clone, Default)]
+struct WarnCounter(Arc<AtomicUsize>);
+
+impl WarnCounter {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl tracing::Subscriber for WarnCounter {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
 
 /// 覆盖表按 bool 稀疏 map 解析，缺省为空（不落盘）。
 #[test]
@@ -104,4 +140,27 @@ fn retired_switches_are_ignored() {
         serde_json::from_str(r#"{"kanban-v1":true,"coordinator-v1":true}"#).unwrap();
     cfg.validate();
     assert!(cfg.is_default());
+}
+
+/// 历史退役 flag 从旧配置静默剔除，启动期不再产生 WARN。
+#[test]
+fn retired_flag_ids_are_dropped_without_warning() {
+    let mut cfg: BetasConfig = serde_json::from_str(
+        r#"{"async-compact-v1":true,"quest-mode":true,"full-async-tools":true,"coordinator-v1":true,"kanban-v1":true}"#,
+    )
+    .unwrap();
+    let warnings = WarnCounter::default();
+    tracing::subscriber::with_default(warnings.clone(), || cfg.validate());
+    assert!(cfg.is_default(), "退役键不得进入有效配置");
+    assert_eq!(warnings.count(), 0, "退役键不得产生 WARN");
+}
+
+/// 真正拼错的未知 flag 仍保留 WARN 诊断并被剔除（不与退役键混为一谈）。
+#[test]
+fn unknown_flag_id_still_warns_and_is_dropped() {
+    let mut cfg: BetasConfig = serde_json::from_str(r#"{"typo-flag":true}"#).unwrap();
+    let warnings = WarnCounter::default();
+    tracing::subscriber::with_default(warnings.clone(), || cfg.validate());
+    assert!(cfg.is_default(), "未知键不得进入有效配置");
+    assert_eq!(warnings.count(), 1, "未知键必须保留 WARN 诊断");
 }

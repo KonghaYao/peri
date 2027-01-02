@@ -15,7 +15,7 @@
 //! [`BetaFlags`] 是 resolve 投影（`覆盖.get(id).unwrap_or(false)`）的载体：由合并后
 //! settings 派生（`peri-config`），会话装配期读取一次后随冻结载体
 //! （`peri_agent::session::FrozenContext`）传播——执行路径不重读配置、不解析 flag
-//! 语义。
+//! 语义。已退役 id 记录在 [`RETIRED_BETA_FLAGS`]，旧配置按退役键忽略而不是未知键告警。
 
 use std::collections::BTreeMap;
 
@@ -42,9 +42,27 @@ pub struct BetaFlag {
 /// Session betas shown by the config panel. Async compaction is unconditional.
 pub const BETA_FLAGS: &[BetaFlag] = &[];
 
+/// 已退役的 beta flag 历史 id：只用于静默剔除旧配置，不参与投影与消费。
+///
+/// 与 [`BETA_FLAGS`] 一样是 flag 身份的唯一权威：退出注册表时把 id 移入本表，
+/// 残留设置按退役键静默忽略；不在此表也不在注册表的键仍是未知键。
+pub const RETIRED_BETA_FLAGS: &[&str] = &[
+    "async-compact-v1",
+    "quest-mode",
+    "full-async-tools",
+    "coordinator-v1",
+    "kanban-v1",
+];
+
 /// 按稳定 id 查注册表，未知 id 按未覆盖处理。
 pub fn find(id: &str) -> Option<&'static BetaFlag> {
     BETA_FLAGS.iter().find(|flag| flag.id == id)
+}
+
+/// 是否是已退役的 beta flag id（旧配置残留，按无操作忽略）。
+#[must_use]
+pub fn is_retired(id: &str) -> bool {
+    RETIRED_BETA_FLAGS.contains(&id)
 }
 
 /// 覆盖来源层（诊断用；`explain` 与装配期日志的事实源）。

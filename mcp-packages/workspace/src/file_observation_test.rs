@@ -49,6 +49,22 @@ async fn read_text_wire_is_live_complete_and_cwd_bound() {
         };
         assert_eq!(result.0["text"], expected);
     }
+    let missing = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .peer()
+            .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+                "workspace/readText",
+                Some(serde_json::json!({"path": "missing.txt"})),
+            ))),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ServerResult::CustomResult(missing) = missing else {
+        panic!("missing file must be a successful response, not an error response")
+    };
+    assert!(missing.0["text"].is_null());
     client
         .close_with_timeout(Duration::from_secs(1))
         .await
@@ -59,12 +75,28 @@ async fn read_text_wire_is_live_complete_and_cwd_bound() {
         .unwrap();
 }
 
+/// 新文件基线读取：缺失返回 `text: null`，不是读取错误。
 #[tokio::test]
-async fn invalid_missing_and_non_utf8_reads_do_not_expose_paths() {
+async fn missing_read_returns_null_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = crate::file_observation::read_text(
+        dir.path().to_str().unwrap(),
+        CustomRequest::new(
+            "workspace/readText",
+            Some(serde_json::json!({"path": "missing"})),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(result.0["text"].is_null());
+    assert!(!result.0.to_string().contains(dir.path().to_str().unwrap()));
+}
+
+#[tokio::test]
+async fn invalid_and_non_utf8_reads_do_not_expose_paths() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("binary"), [0xff]).unwrap();
     for params in [
-        serde_json::json!({"path": "missing"}),
         serde_json::json!({"path": "binary"}),
         serde_json::json!({"path": 5}),
         serde_json::json!({"path": ""}),
