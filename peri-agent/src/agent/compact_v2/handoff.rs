@@ -34,7 +34,6 @@ impl std::io::Write for DigestWriter {
 #[derive(Clone)]
 pub(crate) struct HandoffSnapshot {
     origin: (u64, u64),
-    prefix_ids: Vec<MessageId>,
     version: [u8; 32],
     replaced_ids: Vec<MessageId>,
     source: (MessageId, MessageId),
@@ -62,8 +61,15 @@ pub(crate) fn tail_budget_tokens(
     super::budget::tail_budget_tokens(config, context_window, hard_cap_tokens, fixed_prefix_tokens)
 }
 
+const STALE_HISTORY: &str = "Compact history changed. The original history was retained.";
+
 fn stale() -> AgentError {
-    AgentError::LlmError("Compact history changed. The original history was retained.".into())
+    AgentError::LlmError(STALE_HISTORY.into())
+}
+
+/// Whether a discarded summary failed because the replaced prefix changed.
+pub(crate) fn is_stale_history(error: &AgentError) -> bool {
+    matches!(error, AgentError::LlmError(message) if message == STALE_HISTORY)
 }
 
 fn active_own_ids(t: &MessageTranscript) -> Vec<MessageId> {
@@ -254,9 +260,8 @@ impl HandoffSnapshot {
         }
 
         let prefix = &entries[..boundary];
-        let prefix_ids = entries.iter().map(|entry| entry.id()).collect::<Vec<_>>();
-        let version = fingerprint(t, &prefix_ids)?;
         let replaced_ids = prefix.iter().map(|entry| entry.id()).collect::<Vec<_>>();
+        let version = fingerprint(t, &replaced_ids)?;
         let source = (
             *replaced_ids.first().expect("non-empty prefix"),
             *replaced_ids.last().expect("non-empty prefix"),
@@ -264,7 +269,6 @@ impl HandoffSnapshot {
         Ok(Some((
             Self {
                 origin: t.compact_prefix(),
-                prefix_ids,
                 version,
                 replaced_ids,
                 source,
@@ -277,19 +281,24 @@ impl HandoffSnapshot {
     pub(crate) fn prepare(
         &self,
         t: &MessageTranscript,
+        summary_id: MessageId,
         summary: &str,
     ) -> AgentResult<PreparedHandoff> {
         let origin = t.compact_prefix();
         let current_ids = active_own_ids(t);
         if t.has_staged()
             || (origin.0 == self.origin.0 && origin != self.origin)
-            || !current_ids.starts_with(&self.prefix_ids)
-            || fingerprint(t, &self.prefix_ids)? != self.version
+            || !current_ids.starts_with(&self.replaced_ids)
+            || fingerprint(t, &self.replaced_ids)? != self.version
         {
             return Err(stale());
         }
+        if t.get(summary_id).is_some() {
+            return Err(AgentError::LlmError(
+                "Compact summary message id is already in use".into(),
+            ));
+        }
 
-        let summary_id = MessageId::new();
         let summary_message = generation::build_summary_message(summary, summary_id);
         let retained_sources: HashSet<MessageId> = t
             .entries()

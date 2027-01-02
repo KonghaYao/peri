@@ -336,8 +336,8 @@ async fn running_job_is_reused_and_prefix_compaction_preserves_tail_and_rewind()
         .await
         .unwrap();
     assert!(
-        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
-        "a pending proportional compact must backpressure the next request"
+        !step(&ctx).await.unwrap(),
+        "a pending proportional compact must not backpressure the next request"
     );
     let appended = ctx
         .session
@@ -1112,7 +1112,13 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_fail
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     worker.paused.store(false, Ordering::SeqCst);
     complete(&ctx, &worker).await;
-    assert!(!step(&ctx).await.unwrap());
+    assert!(
+        matches!(
+            step(&ctx).await,
+            Err(AgentError::CompactRecoveryExhausted { .. })
+        ),
+        "over-window summary failure must surface an explicit error"
+    );
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
         2,
@@ -1128,7 +1134,7 @@ async fn repeated_final_projection_overflow_reuses_the_same_job_and_rejects_fail
 }
 
 #[tokio::test]
-async fn over_window_without_compactable_history_is_admitted_to_provider() {
+async fn over_window_without_compactable_history_is_explicit_error() {
     let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
     ctx.compact.context_budget = Some(ContextBudget::new(512));
     ctx.compact
@@ -1140,7 +1146,10 @@ async fn over_window_without_compactable_history_is_admitted_to_provider() {
             cache_creation_input_tokens: None,
             cache_read_input_tokens: None,
         });
-    assert!(!step(&ctx).await.unwrap());
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactBudgetUnrecovered { .. })
+    ));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1847,7 +1856,7 @@ fn active_own_reserved_bytes_excludes_inherited_and_excluded_entries() {
 }
 
 #[tokio::test]
-async fn version_mismatch_while_over_window_preserves_history_and_stops_blocking() {
+async fn version_mismatch_while_over_window_retries_once_from_current_snapshot() {
     let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
     ctx.compact.context_budget = Some(ContextBudget::new(3_000));
     let old = ctx
@@ -1874,11 +1883,21 @@ async fn version_mismatch_while_over_window_preserves_history_and_stops_blocking
         .write()
         .replace_by_id(BaseMessage::human("versioned changed").with_message_id(old));
     complete(&ctx, &worker).await;
-    assert!(!step(&ctx).await.unwrap());
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+        "a changed replaced prefix under over-window may reschedule once from the current snapshot"
+    );
+    wait_entered(&worker).await;
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
     let history = ctx.session.transcript.read();
-    assert!(history.get(old).is_some());
-    assert!(!history.is_excluded(old));
-    assert_eq!(history.visible_messages().len(), 1);
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+    assert!(
+        history.get(old).is_none(),
+        "committed retry must release the replaced prefix payload"
+    );
 }
 
 #[tokio::test]
@@ -2089,7 +2108,10 @@ async fn settled_compaction_blocks_repeated_over_budget_scheduling() {
         .await
         .unwrap();
     complete(&ctx, &worker).await;
-    assert!(step(&ctx).await.unwrap());
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactBudgetUnrecovered { .. })
+    ));
     let after = ctx
         .compact
         .token_tracker
@@ -2100,7 +2122,10 @@ async fn settled_compaction_blocks_repeated_over_budget_scheduling() {
         after > 140 - 140 / 25,
         "after={after} should exceed available"
     );
-    assert!(!step(&ctx).await.unwrap());
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactBudgetUnrecovered { .. })
+    ));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     assert!(!ctx.compact.pending_compact.is_running());
     let estimate = ctx
@@ -2109,8 +2134,144 @@ async fn settled_compaction_blocks_repeated_over_budget_scheduling() {
         .read()
         .local_request_estimate()
         .unwrap_or(after);
-    assert!(super::admit_final_request(&ctx, estimate).is_ok());
+    assert!(matches!(
+        super::admit_final_request(&ctx, estimate),
+        Err(AgentError::CompactBudgetUnrecovered { .. })
+    ));
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn over_publish_still_over_with_strict_decline_schedules_one_more_reduction() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    worker.summary_chars.store(12_000, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old ".repeat(4_000)));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("big ".repeat(4_000)));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("tail note"));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    complete(&ctx, &worker).await;
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+        "strict token decline while still over budget may schedule one more reduction"
+    );
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[1].content(), "tail note");
+    }
+    worker.summary_chars.store(2_000, Ordering::SeqCst);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    let history = ctx.session.transcript.read();
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 1, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+}
+
+#[tokio::test]
+async fn over_window_stale_history_retry_is_bounded_to_one_reschedule() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("versioned"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 2_900,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::human("versioned one").with_message_id(old));
+    complete(&ctx, &worker).await;
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+        "first stale over summary may reschedule once"
+    );
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::human("versioned two").with_message_id(old));
+    complete(&ctx, &worker).await;
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::LlmError(message)) if message.contains("original history")),
+        "second stale over summary must surface an explicit error"
+    );
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    assert!(!ctx.compact.pending_compact.has_job());
+    let history = ctx.session.transcript.read();
+    assert!(history.get(old).is_some());
+    assert!(!history.is_excluded(old));
+    assert_eq!(history.visible_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn reserved_slot_id_collision_rejects_publication_without_touching_history() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(3_000));
+    let old = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old ".repeat(4_000)));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    let slot_id = ctx
+        .compact
+        .pending_compact
+        .job_slot_id()
+        .expect("background job reserves a slot id");
+    let intruder = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("collision").with_message_id(slot_id));
+    assert_eq!(intruder, slot_id);
+    complete(&ctx, &worker).await;
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::LlmError(message)) if message.contains("already in use")),
+        "an occupied slot id must reject the summary before commit"
+    );
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    let history = ctx.session.transcript.read();
+    assert!(history.get(old).is_some());
+    assert!(!history.is_excluded(old));
+    let visible = history.visible_messages();
+    assert_eq!(visible.len(), 2, "{visible:?}");
+    assert!(visible
+        .iter()
+        .all(|message| !message.content().contains("RECOVERED")));
 }
 
 #[tokio::test]
@@ -2299,7 +2460,10 @@ async fn small_window_fixed_prompt_above_threshold_compacts_at_ratio_threshold()
         1,
         "fixed prompt already exceeds the 65% threshold; ratio trigger must still fire"
     );
-    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    assert!(
+        !step(&ctx).await.unwrap(),
+        "in-flight proportional compaction must not backpressure another check"
+    );
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
     let after = ctx
@@ -2331,7 +2495,10 @@ async fn small_window_fixed_prompt_above_threshold_compacts_at_ratio_threshold()
     assert!(!step(&ctx).await.unwrap());
     wait_entered(&worker).await;
     assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
-    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    assert!(
+        !step(&ctx).await.unwrap(),
+        "in-flight proportional compaction must not backpressure another check"
+    );
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
     let after = ctx
@@ -2371,8 +2538,8 @@ async fn small_window_fixed_prompt_main_turn_compacts_and_completes() {
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
-        2,
-        "fixed prompt above the threshold compacts once before each request"
+        1,
+        "one background slot covers the turn's fixed-prompt pressure sample"
     );
     assert_eq!(main.requests.lock().len(), 2);
 }
@@ -2785,15 +2952,12 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
         .estimated_context_tokens()
         .unwrap();
     assert!(
-        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
-        "a pending proportional compact must backpressure the next request"
+        !step(&ctx).await.unwrap(),
+        "a pending proportional compact must not backpressure the next request"
     );
     assert!(
-        matches!(
-            super::admit_final_request(&ctx, current),
-            Err(AgentError::CompactPending)
-        ),
-        "final request admission must also yield to the pending compact"
+        super::admit_final_request(&ctx, current).is_ok(),
+        "final request admission must not block on a pending proportional compact"
     );
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
@@ -2897,7 +3061,7 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
 }
 
 #[tokio::test]
-async fn sixty_four_k_proportional_generation_backpressures_then_resumes() {
+async fn sixty_four_k_proportional_generation_keeps_loop_running_then_activates_next_loop() {
     const WINDOW: u32 = 64_000;
     const FIXED: u64 = 21_967;
     const THRESHOLD: u64 = 41_600;
@@ -2918,17 +3082,41 @@ async fn sixty_four_k_proportional_generation_backpressures_then_resumes() {
         .collect();
     let batch = append_parallel_read_batch(&ctx, "t43b", &payloads);
     worker.paused.store(true, Ordering::SeqCst);
-    let run = tokio::spawn(crate::agent::stages::run_react_loop(ctx.clone(), 8));
-    wait_entered(&worker).await;
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("proportional summary generation must not block the loop");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
-    // 摘要生成期主循环让出等待，不发起新模型请求造成额外增长。
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    wait_entered(&worker).await;
+    let slot_id = ctx
+        .compact
+        .pending_compact
+        .job_slot_id()
+        .expect("background job reserves a slot id");
     assert!(
-        main.requests.lock().is_empty(),
-        "pending proportional compact must block the next model request"
+        ctx.compact.pending_compact.has_job(),
+        "the background summary slot survives the turn"
     );
-    assert!(ctx.compact.pending_compact.has_job());
-    // 生成期间外部到达的用户消息只进入队列，不再发起新请求造成额外增长。
+    assert!(
+        ctx.session.transcript.read().get(slot_id).is_none(),
+        "a reserved slot is memory-only and must not persist an empty row"
+    );
+    {
+        let requests = main.requests.lock();
+        assert_eq!(requests.len(), 2);
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        assert!(!first.contains("RECOVERED"), "summary is not published yet");
+        for index in 0..8 {
+            assert!(
+                first.contains(&format!("RECENT_READ t43b #{index}")),
+                "non-blocking request must carry retained read result #{index}"
+            );
+        }
+    }
+    // 生成期间到达的用户消息留到下一轮；后台摘要完成后由下一轮 Compact 激活。
     ctx.session
         .queue
         .push_async(QueuedMessage::prompt(
@@ -2936,25 +3124,30 @@ async fn sixty_four_k_proportional_generation_backpressures_then_resumes() {
             BaseMessage::human("message during summary"),
         ))
         .await;
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert!(main.requests.lock().is_empty());
     complete(&ctx, &worker).await;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
-        .await
-        .expect("backpressured turn must resume after publish")
-        .unwrap();
+    assert!(ctx.compact.pending_compact.has_ready());
+    assert!(
+        ctx.session.transcript.read().get(slot_id).is_none(),
+        "ready result stays in the memory slot until activation"
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("next loop must activate the ready slot and finish");
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     {
         let requests = main.requests.lock();
-        assert_eq!(requests.len(), 2);
-        let first = serde_json::to_string(&requests[0]).unwrap();
-        assert!(first.contains("RECOVERED"));
-        assert!(first.contains("message during summary"));
+        assert_eq!(requests.len(), 3);
+        let third = serde_json::to_string(&requests[2]).unwrap();
+        assert!(third.contains("RECOVERED"));
+        assert!(third.contains("message during summary"));
         for index in 0..8 {
             assert!(
-                first.contains(&format!("RECENT_READ t43b #{index}")),
-                "resumed request must carry retained read result #{index}"
+                third.contains(&format!("RECENT_READ t43b #{index}")),
+                "activated request must carry retained read result #{index}"
             );
         }
     }
@@ -2972,8 +3165,13 @@ async fn sixty_four_k_proportional_generation_backpressures_then_resumes() {
     );
     {
         let history = ctx.session.transcript.read();
-        let visible: std::collections::HashSet<_> =
-            history.visible_messages().iter().map(|m| m.id()).collect();
+        let visible: Vec<_> = history.visible_messages();
+        assert_eq!(
+            visible[0].id(),
+            slot_id,
+            "activation must write the summary into the reserved slot id"
+        );
+        let visible: std::collections::HashSet<_> = visible.iter().map(|m| m.id()).collect();
         for id in &batch {
             assert!(
                 visible.contains(id),
@@ -3056,7 +3254,7 @@ async fn sixty_four_k_proportional_discarded_summary_resumes_request() {
         .collect();
     let batch = append_parallel_read_batch(&ctx, "t43d", &payloads);
     worker.paused.store(true, Ordering::SeqCst);
-    let run = tokio::spawn(crate::agent::stages::run_react_loop(ctx.clone(), 8));
+    assert!(!step(&ctx).await.unwrap());
     wait_entered(&worker).await;
     // 摘要生成期间前缀内容被改写，发布时版本失配只能丢弃本次摘要。
     ctx.session
@@ -3064,12 +3262,17 @@ async fn sixty_four_k_proportional_discarded_summary_resumes_request() {
         .write()
         .replace_by_id(BaseMessage::ai("x".repeat(56_000)).with_message_id(old_work));
     complete(&ctx, &worker).await;
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
-        .await
-        .expect("discarded summary must resume the request")
-        .unwrap();
+    assert!(
+        !step(&ctx).await.unwrap(),
+        "discarded proportional summary must not block or compact"
+    );
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("discarded proportional summary must let the loop finish");
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     {
         let requests = main.requests.lock();
         assert_eq!(requests.len(), 2);
@@ -3090,7 +3293,9 @@ async fn sixty_four_k_proportional_discarded_summary_resumes_request() {
                 "original read batch must be preserved"
             );
         }
+        assert!(!history.is_excluded(old_work));
     }
+    ctx.compact.pending_compact.cancel();
 }
 
 async fn wait_entered(model: &SummaryModel) {
@@ -3290,11 +3495,8 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
         .unwrap();
     assert!(grown < HARD_CAP, "grown={grown} must stay below {HARD_CAP}");
     assert!(
-        matches!(
-            super::admit_final_request(&ctx, grown),
-            Err(AgentError::CompactPending)
-        ),
-        "pending proportional compaction must yield the grown request"
+        super::admit_final_request(&ctx, grown).is_ok(),
+        "pending proportional compaction must not block the grown request"
     );
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());

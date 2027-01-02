@@ -43,8 +43,6 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                                 {
                                     return LoopResult::Error(error);
                                 }
-                                // A started continuation remains session-scoped
-                                // background work for the next entry.
                                 if !matches!(error, AgentError::CompactPending) {
                                     tracing::warn!(
                                         %error,
@@ -92,26 +90,57 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                 return LoopResult::Interrupted;
             };
             let reason = job.reason();
-            match publish(&context, job)
-                .await
-                .and_then(|previous| check_after_publish(&context, previous))
-            {
-                Ok(()) => break,
-                Err(AgentError::CompactPending) => continue,
-                Err(AgentError::Interrupted) => return LoopResult::Interrupted,
+            match publish(&context, job).await {
+                Ok(previous) => match check_after_publish(&context, previous) {
+                    Ok(()) => break,
+                    Err(AgentError::CompactPending) => continue,
+                    Err(AgentError::Interrupted) => return LoopResult::Interrupted,
+                    Err(error) => return LoopResult::Error(error),
+                },
                 Err(error) => {
-                    // 超窗压缩失败时请求无法装入窗口，保留显式错误；比例/驻留
-                    // 摘要失败或版本失效只丢弃本次摘要并恢复原请求，不永久阻塞。
-                    let uncertain = context
+                    if context
                         .session
                         .transcript
                         .read()
                         .compaction_commit_state()
-                        .is_uncertain();
-                    if reason == CompactReason::Over || uncertain || current_over_budget(&context) {
+                        .is_uncertain()
+                    {
                         return LoopResult::Error(error);
                     }
-                    tracing::warn!(%error, "discarded completed summary; resuming the request");
+                    if matches!(error, AgentError::Interrupted) {
+                        return LoopResult::Interrupted;
+                    }
+                    tracing::warn!(
+                        %error,
+                        "discarded completed summary while waiting for over-window reduction"
+                    );
+                    // 超窗下摘要失败或前缀失效必须显式报错；前缀变化允许从
+                    // 当前快照重试一次，仍无进展则由下一次激活/准入报错。
+                    if reason == CompactReason::Over || current_over_budget(&context) {
+                        if crate::agent::compact_v2::handoff::is_stale_history(&error)
+                            && context.compact.pending_compact.claim_over_retry()
+                        {
+                            if let Some(config) = context
+                                .compact
+                                .compact_config
+                                .as_ref()
+                                .filter(|config| config.async_compact_enabled)
+                            {
+                                match context.compact.pending_compact.start(
+                                    &context,
+                                    config,
+                                    CompactReason::Over,
+                                ) {
+                                    Ok(true) => continue,
+                                    Ok(false) => {}
+                                    Err(start_error) => {
+                                        return LoopResult::Error(start_error);
+                                    }
+                                }
+                            }
+                        }
+                        return LoopResult::Error(error);
+                    }
                     break;
                 }
             }

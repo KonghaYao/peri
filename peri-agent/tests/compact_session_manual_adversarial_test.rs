@@ -19,7 +19,10 @@ async fn disabled_automatic_compaction_has_no_implicit_full_fallback() {
         .async_compact_enabled = false;
     assert!(!step(&ctx).await.unwrap());
     ctx.compact.context_budget.as_mut().unwrap().context_window = 2_000;
-    assert!(!step(&ctx).await.unwrap());
+    assert!(matches!(
+        step(&ctx).await,
+        Err(AgentError::CompactBudgetUnrecovered { .. })
+    ));
     assert_eq!(scenario.calls(), 0);
     assert_eq!(
         serde_json::json!(history.read().visible_model_messages().unwrap()),

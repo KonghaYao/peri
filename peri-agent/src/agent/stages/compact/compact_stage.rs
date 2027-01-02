@@ -74,10 +74,27 @@ fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> boo
     tokens >= threshold
 }
 
+fn async_config(ctx: &StageContext) -> Option<&CompactConfig> {
+    ctx.compact
+        .compact_config
+        .as_ref()
+        .filter(|config| config.async_compact_enabled)
+}
+
+fn over_budget_error(ctx: &StageContext, tokens: u64, full_attempts: u32) -> AgentError {
+    AgentError::CompactBudgetUnrecovered {
+        input_tokens: u32::try_from(tokens).unwrap_or(u32::MAX),
+        context_window: window_tokens(ctx)
+            .and_then(|window| u32::try_from(window).ok())
+            .unwrap_or(0),
+        full_attempts,
+    }
+}
+
 /// Recovery annotations are rebuilt after tool permissions are pinned. They
 /// can make the final projection larger than the cached history. When that
-/// request exceeds the input budget, schedule an asynchronous reduction and
-/// yield to it; otherwise admit the request so the provider reports the error.
+/// request exceeds the input budget, the turn must wait for a reduction; it is
+/// never forwarded to the provider over budget.
 pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentResult<()> {
     let (_, available) = pressure(ctx);
     if available == u64::MAX {
@@ -92,64 +109,42 @@ pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
             .max(estimate)
     };
     let over = input_tokens > available;
-    let config = ctx
-        .compact
-        .compact_config
-        .as_ref()
-        .filter(|c| c.async_compact_enabled);
-    let (due, resident) = config.map_or((false, false), |config| {
-        (
-            threshold_due(ctx, config, input_tokens),
-            resident_over_budget(ctx, config),
-        )
-    });
-    let pending_yield = ctx.compact.pending_compact.has_job() && (over || due || resident);
-    if !over && !pending_yield {
+    if !over {
+        // A ready slot must be activated before sending a request rendered from
+        // the old view; the Runtime publishes it and resumes this request.
+        if ctx.compact.pending_compact.has_ready() {
+            return Err(AgentError::CompactPending);
+        }
         return Ok(());
     }
     if ctx.session.turn.is_cancelled() {
         return Err(AgentError::Interrupted);
     }
-    if pending_yield {
-        if let Some(config) = config {
-            let reason = if over {
-                CompactReason::Over
-            } else if due {
-                CompactReason::Proportional
-            } else {
-                CompactReason::Resident
-            };
-            if ctx.compact.pending_compact.start(ctx, config, reason)? {
-                return Err(AgentError::CompactPending);
-            }
-        }
+    if ctx.compact.pending_compact.has_job() {
+        return Err(AgentError::CompactPending);
     }
-    if !over {
-        return Ok(());
-    }
-    // Reuse the session job even if it completed during request preparation.
-    // Only the Runtime may publish it and resume this request.
-    if let Some(config) = config {
-        let settled = ctx
+    let Some(config) = async_config(ctx) else {
+        return Err(over_budget_error(ctx, input_tokens, 0));
+    };
+    let settled = ctx
+        .compact
+        .token_tracker
+        .read()
+        .compaction_settled_for_current_sample();
+    if !settled
+        && ctx
             .compact
-            .token_tracker
-            .read()
-            .compaction_settled_for_current_sample();
-        if (!settled || ctx.compact.pending_compact.has_job())
-            && ctx
-                .compact
-                .pending_compact
-                .start(ctx, config, CompactReason::Over)?
-        {
-            return Err(AgentError::CompactPending);
-        }
+            .pending_compact
+            .start(ctx, config, CompactReason::Over)?
+    {
+        return Err(AgentError::CompactPending);
     }
     tracing::warn!(
         input_tokens,
         available,
-        "final request exceeds the input budget without a safe reduction; forwarding to the provider"
+        "final request exceeds the input budget without a safe reduction"
     );
-    Ok(())
+    Err(over_budget_error(ctx, input_tokens, 1))
 }
 
 pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<CompactOutput> {
@@ -162,22 +157,8 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
     }
     let (tokens, available) = pressure(ctx);
     let over = tokens > available;
-    let Some(config) = ctx
-        .compact
-        .compact_config
-        .as_ref()
-        .filter(|c| c.async_compact_enabled)
-    else {
-        if over {
-            tracing::warn!(
-                tokens,
-                available,
-                "request exceeds the input budget with automatic compaction disabled; forwarding to the provider"
-            );
-        }
-        return Ok(CompactOutput { compacted: false });
-    };
     if let Some(job) = ctx.compact.pending_compact.take_ready() {
+        let reason = job.reason();
         return match publish(ctx, job).await {
             Ok(previous) => {
                 check_after_publish(ctx, previous)?;
@@ -198,85 +179,98 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
                     %error,
                     "discarded asynchronous summary; the original history was retained"
                 );
-                if over {
-                    tracing::warn!(
-                        tokens,
-                        available,
-                        "summary was discarded and the request still exceeds the input budget; forwarding to the provider"
-                    );
+                let needs_reduction =
+                    reason == CompactReason::Over || over || current_over_budget(ctx);
+                if needs_reduction {
+                    // A changed replaced prefix may be re-summarized once from
+                    // the current snapshot; another miss is an explicit error.
+                    if crate::agent::compact_v2::handoff::is_stale_history(&error)
+                        && ctx.compact.pending_compact.claim_over_retry()
+                    {
+                        if let Some(config) = async_config(ctx) {
+                            if ctx.compact.pending_compact.start(
+                                ctx,
+                                config,
+                                CompactReason::Over,
+                            )? {
+                                return Err(AgentError::CompactPending);
+                            }
+                        }
+                    }
+                    return Err(error);
                 }
                 Ok(CompactOutput { compacted: false })
             }
             Err(error) => Err(error),
         };
     }
-    let due = threshold_due(ctx, config, tokens);
-    let resident = !due && !over && resident_over_budget(ctx, config);
-    // 背压：已有在途摘要且当前上下文仍触发压缩时，让出等待发布，避免摘要
-    // 生成期间继续发起新请求把新增内容带入发布后的尾部。
-    if ctx.compact.pending_compact.has_job() && (over || due || resident) {
-        let reason = if over {
-            CompactReason::Over
-        } else if due {
-            CompactReason::Proportional
-        } else {
-            CompactReason::Resident
-        };
-        if ctx.compact.pending_compact.start(ctx, config, reason)? {
+    let Some(config) = async_config(ctx) else {
+        if over {
+            return Err(over_budget_error(ctx, tokens, 0));
+        }
+        return Ok(CompactOutput { compacted: false });
+    };
+    if over {
+        if ctx.compact.pending_compact.has_job() {
             return Err(AgentError::CompactPending);
         }
+        let settled = ctx
+            .compact
+            .token_tracker
+            .read()
+            .compaction_settled_for_current_sample();
+        if !settled
+            && ctx
+                .compact
+                .pending_compact
+                .start(ctx, config, CompactReason::Over)?
+        {
+            return Err(AgentError::CompactPending);
+        }
+        tracing::warn!(
+            tokens,
+            available,
+            "request exceeds the input budget without a compactable history"
+        );
+        return Err(over_budget_error(ctx, tokens, 1));
+    }
+    let due = threshold_due(ctx, config, tokens);
+    let resident = !due && resident_over_budget(ctx, config);
+    if !due && !resident {
+        return Ok(CompactOutput { compacted: false });
+    }
+    if ctx.compact.pending_compact.has_job() {
+        return Ok(CompactOutput { compacted: false });
     }
     let settled = ctx
         .compact
         .token_tracker
         .read()
         .compaction_settled_for_current_sample();
-    if (over || due || resident) && settled && !ctx.compact.pending_compact.has_job() {
-        if over {
-            tracing::warn!(
-                tokens,
-                available,
-                "request still exceeds the input budget without a further safe reduction; forwarding to the provider"
-            );
-        }
+    if settled {
         return Ok(CompactOutput { compacted: false });
     }
-    if over || due || resident {
-        {
-            let mut tracker = ctx.compact.token_tracker.write();
-            if let Some(key) = tracker.pressure_sample_key() {
-                if !over && tracker.is_pressure_sample_consumed(key) {
-                    return Ok(CompactOutput { compacted: false });
-                }
-                tracker.consume_pressure_sample(key);
+    {
+        let mut tracker = ctx.compact.token_tracker.write();
+        if let Some(key) = tracker.pressure_sample_key() {
+            if tracker.is_pressure_sample_consumed(key) {
+                return Ok(CompactOutput { compacted: false });
             }
-        }
-        let reason = if over {
-            CompactReason::Over
-        } else if due {
-            CompactReason::Proportional
-        } else {
-            CompactReason::Resident
-        };
-        let scheduled = ctx.compact.pending_compact.start(ctx, config, reason)?;
-        if over {
-            if ctx.session.turn.is_cancelled() {
-                return Err(AgentError::Interrupted);
-            }
-            if scheduled {
-                return Err(AgentError::CompactPending);
-            }
-            tracing::warn!(
-                tokens,
-                available,
-                "request exceeds the input budget without a compactable history; forwarding to the provider"
-            );
+            tracker.consume_pressure_sample(key);
         }
     }
+    let reason = if due {
+        CompactReason::Proportional
+    } else {
+        CompactReason::Resident
+    };
+    ctx.compact.pending_compact.start(ctx, config, reason)?;
     Ok(CompactOutput { compacted: false })
 }
 
 pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentResult<()> {
+    // Only an over-budget request may wait for another reduction; due/resident
+    // compaction is background work and must never backpressure the loop.
     if ctx.session.turn.is_cancelled() {
         return Err(AgentError::Interrupted);
     }
@@ -285,26 +279,19 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
     }
     let (tokens, available) = pressure(ctx);
     let over = tokens > available;
-    let Some(config) = ctx
-        .compact
-        .compact_config
-        .as_ref()
-        .filter(|c| c.async_compact_enabled)
-    else {
-        if over {
-            tracing::warn!(
-                tokens,
-                available,
-                "request still exceeds the input budget with automatic compaction disabled; forwarding to the provider"
-            );
-        }
-        ctx.compact.token_tracker.write().mark_compaction_settled();
-        return Ok(());
-    };
     if !over {
         ctx.compact.token_tracker.write().mark_compaction_settled();
         return Ok(());
     }
+    let Some(config) = async_config(ctx) else {
+        ctx.compact.token_tracker.write().mark_compaction_settled();
+        tracing::warn!(
+            tokens,
+            available,
+            "request still exceeds the input budget with automatic compaction disabled"
+        );
+        return Err(over_budget_error(ctx, tokens, 1));
+    };
     if tokens < previous
         && ctx
             .compact
@@ -316,10 +303,10 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
     tracing::warn!(
         tokens,
         available,
-        "request still exceeds the input budget without a further safe reduction; forwarding to the provider"
+        "request still exceeds the input budget without a further safe reduction"
     );
     ctx.compact.token_tracker.write().mark_compaction_settled();
-    Ok(())
+    Err(over_budget_error(ctx, tokens, 1))
 }
 
 pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentResult<u64> {
@@ -338,7 +325,7 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
         let (affected, before) = MessageTranscript::commit_async_compaction_lifecycle(
             &ctx.session.transcript,
             |current| {
-                let prepared = job.snapshot.prepare(current, &summary)?;
+                let prepared = job.snapshot.prepare(current, job.slot_id, &summary)?;
                 ctx.compact.pending_compact.validate(&job)?;
                 let before = current.visible_messages().len();
                 Ok((prepared.change, (prepared.affected, before)))
@@ -364,6 +351,7 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
             return Err(error);
         }
     };
+    ctx.compact.pending_compact.reset_over_retry();
     ctx.model_view.release();
     // The host refreshes its frozen prompt only after a confirmed history
     // publication. This port does not invoke any middleware lifecycle hooks.

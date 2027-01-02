@@ -62,11 +62,8 @@ async fn scheduled_event_emitted_once_per_new_background_job() {
         .await
         .unwrap();
     assert!(
-        matches!(
-            step(&ctx).await,
-            Err(crate::error::AgentError::CompactPending)
-        ),
-        "复用在途任务时后续请求让出等待发布"
+        !step(&ctx).await.unwrap(),
+        "复用在途任务时不得让出等待，也不得重复调度"
     );
 
     let scheduled = std::iter::from_fn(|| events.try_observe())

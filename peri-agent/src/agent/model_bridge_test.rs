@@ -208,7 +208,7 @@ struct CaptureSystemModel {
 }
 
 #[tokio::test]
-async fn over_window_final_reason_is_admitted_with_a_single_dynamic_prompt_read() {
+async fn over_window_final_reason_fails_explicitly_with_a_single_dynamic_prompt_read() {
     use crate::agent::stages::{reason::run_reason, ReasonInput, StageContext};
     use crate::agent::token::ContextBudget;
     use crate::session::store::FrozenContext;
@@ -248,19 +248,23 @@ async fn over_window_final_reason_is_admitted_with_a_single_dynamic_prompt_read(
             has_tool_calls: false,
         })
         .await;
+        if attempt == 0 {
+            assert!(
+                matches!(result, Err(AgentError::CompactBudgetUnrecovered { .. })),
+                "over-window request must not be forwarded to the provider: {result:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert!(requests.lock().unwrap().is_empty());
+            continue;
+        }
         result.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), attempt + 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         let sent = requests.lock().unwrap();
-        assert_eq!(sent.len(), attempt + 1);
-        let dynamic = if attempt == 0 {
-            "x".repeat(8_000)
-        } else {
-            "short suffix".to_string()
-        };
-        let system = sent[attempt].messages[0].text_content().unwrap();
+        assert_eq!(sent.len(), 1);
+        let system = sent[0].messages[0].text_content().unwrap();
         assert_eq!(
             system,
-            format!("base{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\n{dynamic}")
+            format!("base{SYSTEM_PROMPT_DYNAMIC_BOUNDARY}\n\nshort suffix")
         );
     }
 }

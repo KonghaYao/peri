@@ -16,6 +16,7 @@ use crate::agent::events_v2::ObserveEvent;
 use crate::agent::model_call::ScopedModel;
 use crate::agent::stages::StageContext;
 use crate::error::{AgentError, AgentResult};
+use crate::messages::MessageId;
 use crate::thread::ThreadId;
 
 #[derive(Default)]
@@ -28,6 +29,14 @@ pub struct PendingCompact {
 struct State {
     job: Option<Job>,
     epoch: u64,
+    over_retry_used: bool,
+}
+
+/// The in-memory slot of a reserved compact message. A reservation is never
+/// persisted as an empty row; only a committed activation writes the summary.
+enum Slot {
+    Running,
+    Ready(AgentResult<String>),
 }
 
 pub(super) struct Job {
@@ -36,8 +45,10 @@ pub(super) struct Job {
     config: CompactConfig,
     reason: CompactReason,
     pub(super) snapshot: HandoffSnapshot,
+    pub(super) slot_id: MessageId,
     ready: watch::Receiver<()>,
-    task: JoinHandle<AgentResult<String>>,
+    task: JoinHandle<()>,
+    slot: Arc<Mutex<Slot>>,
     publishing: Option<Arc<AtomicBool>>,
 }
 
@@ -57,9 +68,19 @@ impl Job {
     }
 
     pub(super) async fn result(&mut self, ctx: &StageContext) -> AgentResult<String> {
-        let summary = (&mut self.task)
-            .await
-            .map_err(|e| AgentError::LlmError(format!("compact executor failed: {e}")))??;
+        if let Err(error) = (&mut self.task).await {
+            return Err(AgentError::LlmError(format!(
+                "compact executor failed: {error}"
+            )));
+        }
+        let outcome = match std::mem::replace(&mut *self.slot.lock(), Slot::Running) {
+            Slot::Ready(outcome) => outcome?,
+            Slot::Running => {
+                return Err(AgentError::LlmError(
+                    "compact executor failed without a summary result".into(),
+                ));
+            }
+        };
         let owner = ctx
             .session
             .transcript
@@ -74,7 +95,7 @@ impl Job {
                 "Compact reservation is no longer valid".into(),
             ));
         }
-        Ok(summary)
+        Ok(outcome)
     }
 }
 
@@ -87,7 +108,7 @@ impl PendingCompact {
                 .lock()
                 .job
                 .as_ref()
-                .is_some_and(|job| !job.task.is_finished())
+                .is_some_and(|job| job.ready.has_changed().is_ok())
     }
 
     /// Explicit session invalidation. The normal turn Stop does not own this job.
@@ -97,6 +118,7 @@ impl PendingCompact {
     pub fn cancel(&self) -> bool {
         let mut state = self.state.lock();
         state.epoch = state.epoch.wrapping_add(1);
+        state.over_retry_used = false;
         state.job.take().is_some()
     }
 
@@ -128,8 +150,35 @@ impl PendingCompact {
         self.state.lock().job.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn job_slot_id(&self) -> Option<MessageId> {
+        self.state.lock().job.as_ref().map(|job| job.slot_id)
+    }
+
+    pub(super) fn has_ready(&self) -> bool {
+        self.state
+            .lock()
+            .job
+            .as_ref()
+            .is_some_and(|job| job.ready.has_changed().is_err())
+    }
+
     pub(in crate::agent::stages) fn completion(&self) -> Option<watch::Receiver<()>> {
         self.state.lock().job.as_ref().map(|job| job.ready.clone())
+    }
+
+    /// A stale over-window summary may be replayed once from the current snapshot.
+    pub(super) fn claim_over_retry(&self) -> bool {
+        let mut state = self.state.lock();
+        if state.over_retry_used {
+            return false;
+        }
+        state.over_retry_used = true;
+        true
+    }
+
+    pub(super) fn reset_over_retry(&self) {
+        self.state.lock().over_retry_used = false;
     }
 
     pub(super) fn start(
@@ -199,16 +248,23 @@ impl PendingCompact {
             hard_cap_tokens,
             fixed_prefix_tokens,
         };
+        let slot_id = MessageId::new();
+        let slot = Arc::new(Mutex::new(Slot::Running));
+        let task_slot = Arc::clone(&slot);
         let (signal, ready) = watch::channel(());
         let task = tokio::spawn(async move {
             let _completion = signal;
             let model = ScopedModel::new(worker.as_ref(), attribution);
-            tokio::time::timeout(
+            let outcome = match tokio::time::timeout(
                 Duration::from_secs(180),
                 generation::generate(messages, &model, &settings, window),
             )
             .await
-            .map_err(|_| AgentError::LlmError("background compact timed out".into()))?
+            {
+                Ok(result) => result,
+                Err(_) => Err(AgentError::LlmError("background compact timed out".into())),
+            };
+            *task_slot.lock() = Slot::Ready(outcome);
         });
         let tokens = ctx
             .compact
@@ -229,6 +285,7 @@ impl PendingCompact {
             fixed_prefix_tokens,
             tail_budget,
             context_window,
+            ?slot_id,
             agent_id = %ctx.session.agent_id,
             session_id = ?ctx.project_session_id(),
             "scheduled asynchronous compact"
@@ -247,10 +304,12 @@ impl PendingCompact {
             session,
             epoch,
             snapshot,
+            slot_id,
             config: config.clone(),
             reason,
             ready,
             task,
+            slot,
             publishing: None,
         });
         Ok(true)

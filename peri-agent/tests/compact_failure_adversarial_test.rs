@@ -1,4 +1,4 @@
-//! Over-budget requests without a safe segment are admitted for the provider.
+//! Over-budget requests without a safe segment surface an explicit error and stay unchanged.
 
 use peri_agent::agent::stages::{compact::run_compact, CompactInput, StageContext};
 use peri_agent::agent::{CompactConfig, ContextBudget};
@@ -30,7 +30,7 @@ fn step(context: &StageContext) -> CompactInput {
 }
 
 #[tokio::test]
-async fn overflow_keeps_a_protected_input_and_falls_back_to_no_sync_summary() {
+async fn overflow_keeps_a_protected_input_and_surfaces_explicit_error() {
     for enabled in [false, true] {
         let ctx = stage(enabled);
         let message = BaseMessage::human("preserve my instructions".repeat(1024));
@@ -42,7 +42,10 @@ async fn overflow_keeps_a_protected_input_and_falls_back_to_no_sync_summary() {
             .visible_model_messages()
             .unwrap();
         for _ in 0..2 {
-            assert!(!run_compact(step(&ctx)).await.unwrap().compacted);
+            assert!(matches!(
+                run_compact(step(&ctx)).await,
+                Err(AgentError::CompactBudgetUnrecovered { .. })
+            ));
             let transcript = ctx.session.transcript.read();
             assert_eq!(
                 transcript.compact_protected_ids(),

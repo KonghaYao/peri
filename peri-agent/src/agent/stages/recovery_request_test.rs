@@ -782,7 +782,7 @@ fn _legacy_hint_is_recognized(legacy: &str) -> bool {
 }
 
 #[tokio::test]
-async fn legacy_recovery_annotation_past_the_window_is_admitted_to_the_provider() {
+async fn legacy_recovery_annotation_past_the_window_is_rejected_with_explicit_budget_error() {
     let mut history = MessageTranscript::new();
     let body = format!(
         "{}\nlegacy task",
@@ -801,22 +801,23 @@ async fn legacy_recovery_annotation_past_the_window_is_admitted_to_the_provider(
         has_tool_calls: false,
     })
     .await;
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(fixture.llm.calls.load(Ordering::SeqCst), 1);
-    let request = last_request(&fixture);
-    let text = request_text(&request);
-    assert!(text.contains("legacy task"));
-    assert!(text.contains(crate::agent::compact_v2::STALE_RECOVERY_HINT_CORRECTION));
     assert!(
-        crate::agent::token::estimate_request_tokens(&request.messages, &[]) > initial + 1,
-        "annotation must push the request past the configured window"
+        matches!(
+            result,
+            Err(crate::error::AgentError::CompactBudgetUnrecovered {
+                input_tokens,
+                context_window,
+                ..
+            }) if input_tokens > context_window && context_window == initial as u32 + 1
+        ),
+        "annotation-pushed over-window request must fail explicitly instead of reaching the provider: {result:?}"
     );
-    assert!(fixture
-        .ctx
-        .session
-        .transcript
-        .read()
-        .compact_protected_ids()
-        .contains(&id));
+    assert_eq!(fixture.llm.calls.load(Ordering::SeqCst), 0);
+    assert!(fixture.llm.requests.lock().unwrap().is_empty());
+    let active = fixture.ctx.session.transcript.read();
+    assert!(active.visible_messages()[0]
+        .content()
+        .contains("legacy task"));
+    assert!(active.compact_protected_ids().contains(&id));
     assert!(fixture.ctx.compact.pending_compact.completion().is_none());
 }
