@@ -24,7 +24,7 @@
 | `PERI_REPLAY_RUN` | 显式录放运行的关联标识，与代理地址配对；非空白且最多 256 bytes。它不决定代理的 record/replay 模式，也不绕过认证。回放测试须使用隔离配置和明确的合成凭据。会话创建、恢复与模型切换继承所属 host 的路由值，不在执行期重读环境。 | 同上 |
 | `DISABLE_COMPACT` | **存在即生效**：关闭 Async Compact；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
 | `DISABLE_AUTO_COMPACT` | **存在即生效**：关闭 Async Compact；`0` 也会触发。变量名沿用既有命名以兼容外部脚本。 | `peri-acp-types/src/compact.rs` |
-| `COMPACT_THRESHOLD` | 覆盖 Async Compact 触发阈值；只接受 `0.0` 到 `1.0` 的有限可解析数字，超过硬顶 `0.95` 按 `0.95` 执行；非法值保留配置值。 | `peri-acp-types/src/compact.rs` |
+| `COMPACT_THRESHOLD` | 覆盖 Async Compact 触发阈值（默认 `0.65`）；只接受 `0.0` 到 `1.0` 的有限可解析数字，超过硬顶 `0.95` 按 `0.95` 执行；非法值保留配置值。 | `peri-acp-types/src/compact.rs` |
 
 Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行链只消费装配结果。
 

@@ -160,6 +160,7 @@ impl HandoffSnapshot {
         t: &MessageTranscript,
         config: &CompactConfig,
         context_window: Option<u32>,
+        fixed_prefix_tokens: u64,
     ) -> AgentResult<Option<(Self, Vec<BaseMessage>)>> {
         if t.has_staged() {
             return Ok(None);
@@ -176,7 +177,21 @@ impl HandoffSnapshot {
 
         let configured = u64::from(config.compact_user_message_max_tokens);
         let tail_budget = match context_window.filter(|window| *window > 0) {
-            Some(window) => configured.min(u64::from(window) / 5),
+            Some(window) => {
+                let window = u64::from(window);
+                let ratio = config.effective_async_compact_threshold();
+                if ratio > 0.0 {
+                    // 保留尾与不可压缩固定前缀共同占用窗口：尾部预算还要装得下
+                    // 阈值以下剩余的空间，小窗口固定前缀贴近/超过阈值时收缩尾部，
+                    // 否则压缩后仍贴着硬顶，新增少量内容就再次触发。
+                    let threshold = (window as f64 * ratio).ceil() as u64;
+                    configured
+                        .min(window / 5)
+                        .min(threshold.saturating_sub(fixed_prefix_tokens))
+                } else {
+                    configured.min(window / 5)
+                }
+            }
             None => configured,
         };
         let mut boundary = entries.len();

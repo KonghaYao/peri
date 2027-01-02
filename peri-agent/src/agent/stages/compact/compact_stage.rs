@@ -39,13 +39,34 @@ fn window_tokens(ctx: &StageContext) -> Option<u64> {
 
 fn threshold_tokens(ctx: &StageContext, config: &CompactConfig) -> Option<u64> {
     let window = window_tokens(ctx)?;
-    let threshold = config.async_compact_threshold;
-    let ratio = if threshold.is_finite() && threshold >= 0.0 {
-        threshold.min(peri_acp_types::compact::MAX_ASYNC_COMPACT_THRESHOLD)
-    } else {
-        peri_acp_types::compact::DEFAULT_ASYNC_COMPACT_THRESHOLD
+    Some((window as f64 * config.effective_async_compact_threshold()).ceil() as u64)
+}
+
+/// 比例阈值只在可能被压缩达成时生效：固定请求前缀本身已过阈值（常见于小窗口
+/// 冻结 system + 工具定义）时压不回阈值以下，交由硬顶预算触发；上次压缩后
+/// 估算仍停在阈值上方时同样暂停比例触发，直到观察到估算回落到阈值以下。
+fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> bool {
+    let Some(threshold) = threshold_tokens(ctx, config) else {
+        return false;
     };
-    Some((window as f64 * ratio).ceil() as u64)
+    if threshold == 0 {
+        // 显式 0 阈值保留「有压力即触发」的强制语义。
+        return tokens > 0;
+    }
+    if tokens < threshold {
+        ctx.compact
+            .token_tracker
+            .write()
+            .clear_post_compaction_estimate_below(tokens, threshold);
+        return false;
+    }
+    if context_pressure::fixed_prefix_tokens(ctx) >= threshold {
+        return false;
+    }
+    ctx.compact
+        .token_tracker
+        .read()
+        .threshold_trigger_armed(threshold)
 }
 
 /// Recovery annotations are rebuilt after tool permissions are pinned. They
@@ -156,8 +177,7 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
             Err(error) => Err(error),
         };
     }
-    let due =
-        tokens > 0 && threshold_tokens(ctx, config).is_some_and(|threshold| tokens >= threshold);
+    let due = threshold_due(ctx, config, tokens);
     let resident = !due && !over && config.max_resident_history_bytes > 0 && {
         let active_own_bytes = ctx.session.transcript.read().active_own_reserved_bytes() as u64;
         ctx.compact
@@ -217,6 +237,10 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
     }
     let (tokens, available) = pressure(ctx);
     let over = tokens > available;
+    ctx.compact
+        .token_tracker
+        .write()
+        .record_post_compaction_estimate(tokens);
     let Some(config) = ctx
         .compact
         .compact_config

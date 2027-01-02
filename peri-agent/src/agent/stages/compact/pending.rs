@@ -144,10 +144,11 @@ impl PendingCompact {
             .context_budget
             .as_ref()
             .map(|budget| budget.context_window);
+        let fixed_prefix_tokens = super::context_pressure::fixed_prefix_tokens(ctx);
         let (session, snapshot, messages) = {
             let transcript = ctx.session.transcript.read();
             let Some((snapshot, messages)) =
-                HandoffSnapshot::capture(&transcript, config, context_window)?
+                HandoffSnapshot::capture(&transcript, config, context_window, fixed_prefix_tokens)?
             else {
                 return Ok(false);
             };

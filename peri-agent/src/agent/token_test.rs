@@ -476,13 +476,13 @@ fn test_context_usage_percent() {
 #[test]
 fn test_context_budget_should_async_compact() {
     let budget = ContextBudget::new(200_000);
-    // 179,999/200,000 < 90% → 不触发
+    // 129,999/200,000 < 65% → 不触发
     let mut below = TokenTracker::default();
-    below.accumulate(&make_usage(179_999, 40_000, None, None));
+    below.accumulate(&make_usage(129_999, 40_000, None, None));
     assert!(!budget.should_async_compact(&below));
-    // 180,000/200,000 = 90% → 达到 Async Compact 阈值
+    // 130,000/200,000 = 65% → 达到 Async Compact 阈值
     let mut at = TokenTracker::default();
-    at.accumulate(&make_usage(180_000, 40_000, None, None));
+    at.accumulate(&make_usage(130_000, 40_000, None, None));
     assert!(budget.should_async_compact(&at));
 }
 
@@ -503,7 +503,7 @@ fn test_context_budget_should_warn() {
 fn test_context_budget_new_uses_defaults() {
     let budget = ContextBudget::new(128_000);
     assert_eq!(budget.context_window, 128_000);
-    assert!((budget.async_compact_threshold - 0.90).abs() < 0.001);
+    assert!((budget.async_compact_threshold - 0.65).abs() < 0.001);
     assert!((budget.warning_threshold - 0.70).abs() < 0.001);
 }
 
@@ -972,7 +972,7 @@ fn test_empty_tool_output_does_not_advance_pressure_sample() {
 
 #[test]
 fn test_estimated_tool_tokens_enables_early_compact_warning() {
-    // 场景：input=100K（50%），未达 Async Compact 阈值（90%）。
+    // 场景：input=100K（50%），未达 Async Compact 阈值（65%）。
     // 但本轮工具结果注入了 ~800K 字符（~200K token），下一轮将 overflow。
     // 修复后：estimated_context_tokens 应感知到这点，触发 compact。
     let budget = ContextBudget::new(200_000);
@@ -994,8 +994,25 @@ fn test_estimated_tool_tokens_enables_early_compact_warning() {
     );
     assert!(
         budget.should_async_compact(&tracker),
-        "工具结果 + input 已超 90%，应触发 Async Compact"
+        "工具结果 + input 已超 65%，应触发 Async Compact"
     );
+}
+
+#[test]
+fn test_post_compaction_threshold_rearms_only_below_threshold() {
+    let mut tracker = TokenTracker::default();
+    assert!(tracker.threshold_trigger_armed(20_800));
+    tracker.record_post_compaction_estimate(22_500);
+    assert!(!tracker.threshold_trigger_armed(20_800));
+    tracker.clear_post_compaction_estimate_below(22_600, 20_800);
+    assert!(!tracker.threshold_trigger_armed(20_800));
+    tracker.clear_post_compaction_estimate_below(20_799, 20_800);
+    assert!(tracker.threshold_trigger_armed(20_800));
+    tracker.record_post_compaction_estimate(22_500);
+    tracker.reset();
+    assert!(!tracker.threshold_trigger_armed(20_800));
+    tracker.record_post_compaction_estimate(18_000);
+    assert!(tracker.threshold_trigger_armed(20_800));
 }
 
 #[test]
@@ -1025,9 +1042,11 @@ fn test_context_budget_available_stays_above_threshold_caps_for_common_windows()
         let budget = ContextBudget::new(window);
         let available = u64::from(window.saturating_sub(budget.output_reserve));
         assert_eq!(available, u64::from(window) * 24 / 25);
-        let default_threshold = (f64::from(window) * 0.90).ceil() as u64;
+        let default_threshold = (f64::from(window) * 0.65).ceil() as u64;
         let hard_cap = (f64::from(window) * 0.95).ceil() as u64;
-        assert!(default_threshold < available, "window={window}");
+        assert!(default_threshold < hard_cap, "window={window}");
         assert!(hard_cap <= available, "window={window}");
+        assert_eq!(hard_cap, u64::from(window) * 95 / 100, "window={window}");
+        assert_eq!(available, u64::from(window) * 96 / 100, "window={window}");
     }
 }
