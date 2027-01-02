@@ -183,36 +183,55 @@ pub(super) fn handle_compact_completed(
     }
 
     // 压缩完成后立即按压缩后估算刷新状态栏上下文占用，不等下一轮 Act 的 StateSnapshotMeta。
-    crate::kit::context_usage::apply_compact_estimate(
+    // 完成提示展示的是同一份状态前后百分比，与 composer 状态栏口径一致；任一侧未知则省略。
+    let usage_before = crate::kit::context_usage::current_usage();
+    let usage_updated = crate::kit::context_usage::apply_compact_estimate(
         estimated_tokens_after,
         estimated_tokens_saved,
     );
+    let usage_after = crate::kit::context_usage::current_usage();
+    let usage_transition = if usage_updated {
+        crate::kit::context_usage::usage_transition(usage_before, usage_after)
+    } else {
+        None
+    };
 
     // 完成事件替换压缩中行；若旧端未发 CompactScheduled，清理是 no-op。
     clear_compacting_note(state);
 
-    let (type_key, detail_key) = match strategy {
-        "async" => ("app-note-compact-type-async", "app-note-compact-detail"),
-        "micro" => ("app-note-compact-type-micro", "app-note-compact-detail"),
-        "smart" => ("app-note-compact-type-smart", "app-note-compact-detail"),
-        // 旧 Full 事件保留原展示：未测量收益，不显示数值 0。
-        "full" => ("app-note-compact-type-full", "app-note-compact-detail-full"),
+    // 旧 Full 事件保留原展示：未测量收益，不显示数值 0。
+    let (type_key, measured_saving) = match strategy {
+        "async" => ("app-note-compact-type-async", true),
+        "micro" => ("app-note-compact-type-micro", true),
+        "smart" => ("app-note-compact-type-smart", true),
+        "full" => ("app-note-compact-type-full", false),
         // 未知或空策略来自历史事件，不能冒充 Full。
-        _ => (
-            "app-note-compact-type-legacy",
-            "app-note-compact-detail-full",
-        ),
+        _ => ("app-note-compact-type-legacy", false),
+    };
+    let detail_key = match (measured_saving, usage_transition.is_some()) {
+        (true, true) => "app-note-compact-detail-usage",
+        (true, false) => "app-note-compact-detail",
+        (false, true) => "app-note-compact-detail-full-usage",
+        (false, false) => "app-note-compact-detail-full",
     };
     let compact_type = i18n::tr(type_key);
-    let detail = i18n::tr_args(
-        detail_key,
-        &[
-            ("messages".into(), FluentValue::from(affected_count as u64)),
-            ("tokens".into(), FluentValue::from(estimated_tokens_saved)),
-            ("files".into(), FluentValue::from(file_count as u64)),
-            ("skills".into(), FluentValue::from(skill_count as u64)),
-        ],
-    );
+    let mut detail_args = vec![
+        (
+            "messages".to_string(),
+            FluentValue::from(affected_count as u64),
+        ),
+        (
+            "tokens".to_string(),
+            FluentValue::from(estimated_tokens_saved),
+        ),
+        ("files".to_string(), FluentValue::from(file_count as u64)),
+        ("skills".to_string(), FluentValue::from(skill_count as u64)),
+    ];
+    if let Some((before, after)) = usage_transition {
+        detail_args.push(("before".to_string(), FluentValue::from(before)));
+        detail_args.push(("after".to_string(), FluentValue::from(after)));
+    }
+    let detail = i18n::tr_args(detail_key, &detail_args);
     let summary_display: String = summary.chars().take(60).collect();
     let text = if summary_display.is_empty() {
         i18n::tr_args(

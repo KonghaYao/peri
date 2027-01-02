@@ -1,4 +1,5 @@
 use super::*;
+use serial_test::serial;
 
 #[must_use]
 fn make_lc() -> LcRegistry {
@@ -83,4 +84,34 @@ fn test_lc_registry_cross_lang_fallback() {
         .expect("lc registry cross lang fallback: the switch fixture operation uses valid inputs");
     let result = lc.tr("nonexistent-key");
     assert_eq!(result, "nonexistent-key");
+}
+
+/// 后台任务线程默认 locale 为英文；UI 语言切换后需跨线程生效并在退出作用域时恢复。
+#[test]
+#[serial]
+fn test_switch_publishes_ui_language_for_worker_threads() {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            init(Some("en"));
+            bind_ui_language();
+        }
+    }
+    let _restore = Restore;
+    init(Some("en"));
+    bind_ui_language();
+    switch("zh-CN");
+
+    let (before, localized, after) = std::thread::spawn(|| {
+        let before = tr("app-compact-compressing");
+        let localized = with_ui_language(|| tr("app-compact-compressing"));
+        let after = tr("app-compact-compressing");
+        (before, localized, after)
+    })
+    .join()
+    .expect("worker thread should complete");
+
+    assert_eq!(before, "Compressing context…", "后台线程默认 locale 为英文");
+    assert_eq!(localized, "压缩上下文…", "with_ui_language 使用已发布的 UI 语言");
+    assert_eq!(after, "Compressing context…", "退出作用域后恢复原 locale");
 }

@@ -1,15 +1,24 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use fluent::FluentResource;
 use fluent_bundle::{FluentArgs, FluentBundle, FluentValue};
+use parking_lot::RwLock;
 
 const EN_FTL: &str = include_str!("../../locales/en/main.ftl");
 const ZH_CN_FTL: &str = include_str!("../../locales/zh-CN/main.ftl");
 
 thread_local! {
     static LC: RefCell<LcRegistry> = RefCell::new(LcRegistry::new(None));
+}
+
+/// 进程 UI 语言。FluentBundle 非 Send 只能留在 thread_local，后台任务
+/// （如 ACP bridge）通过该值临时切到 UI locale 再翻译。
+static UI_LANGUAGE: OnceLock<RwLock<Arc<str>>> = OnceLock::new();
+
+fn ui_language_store() -> &'static RwLock<Arc<str>> {
+    UI_LANGUAGE.get_or_init(|| RwLock::new(Arc::from("en")))
 }
 
 // ---------------------------------------------------------------------------
@@ -19,6 +28,22 @@ thread_local! {
 /// 初始化 thread_local LcRegistry（entry.rs 启动时调用一次）。
 pub fn init(lang: Option<&str>) {
     LC.with(|lc| *lc.borrow_mut() = LcRegistry::new(lang));
+}
+
+/// 将当前线程的 locale 发布为进程 UI 语言，供后台任务翻译使用。
+pub(crate) fn bind_ui_language() {
+    let lang = current_language();
+    *ui_language_store().write() = lang;
+}
+
+fn ui_language() -> Arc<str> {
+    Arc::clone(&ui_language_store().read())
+}
+
+/// 在后台线程按已发布的 UI 语言执行翻译或渲染，结束后恢复该线程原 locale。
+pub(crate) fn with_ui_language<T>(run: impl FnOnce() -> T) -> T {
+    let lang = ui_language();
+    with_language(&lang, run).expect("published UI language exists in the registry")
 }
 
 pub(crate) fn current_language() -> Arc<str> {
@@ -47,11 +72,16 @@ pub(crate) fn with_language<T>(lang: &str, render: impl FnOnce() -> T) -> Option
 
 /// 切换语言并递增 LANG_VERSION，触发所有订阅组件重渲染。
 pub fn switch(lang: &str) {
-    LC.with(|lc| {
-        if let Err(e) = lc.borrow_mut().switch(lang) {
+    let switched = LC.with(|lc| match lc.borrow_mut().switch(lang) {
+        Ok(()) => true,
+        Err(e) => {
             tracing::warn!("i18n switch failed: {e}");
+            false
         }
     });
+    if switched {
+        bind_ui_language();
+    }
     crate::kit::atoms::LANG_VERSION.set(crate::kit::atoms::LANG_VERSION.get().wrapping_add(1));
 }
 

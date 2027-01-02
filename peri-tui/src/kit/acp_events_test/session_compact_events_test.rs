@@ -1267,3 +1267,181 @@ fn test_compacting_row_does_not_block_zero_output_rollback() {
         vec![crate::i18n::tr("app-compact-compressing")]
     );
 }
+
+#[test]
+#[serial]
+fn test_compact_notes_follow_ui_locale() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::i18n::init(Some("en"));
+            *CONTEXT_USAGE.state().write() = None;
+        }
+    }
+    let _restore = Restore;
+
+    let event = |strategy: &str| AcpEventData::CompactCompleted {
+        summary: String::new(),
+        messages: Vec::new(),
+        trigger: "auto".into(),
+        strategy: strategy.into(),
+        affected_count: 141,
+        estimated_tokens_saved: 118_869,
+        estimated_tokens_after: 68_859,
+        files: Vec::new(),
+        skills: Vec::new(),
+    };
+
+    crate::i18n::init(Some("zh-CN"));
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 184_000,
+        window: 200_000,
+    });
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec!["压缩上下文…"]);
+
+    super::dispatch_and_notify(&mut state, &event("async"));
+    let zh_notes = current_note_texts(&mut state);
+    assert_eq!(zh_notes.len(), 1, "中文完成提示应替换压缩中行");
+    let zh = &zh_notes[0];
+    assert!(zh.contains("异步压缩完成"), "中文完成提示需本地化: {zh}");
+    assert!(
+        zh.contains("估算节省 118869 tokens"),
+        "应展示估算节省口径: {zh}"
+    );
+    assert!(
+        zh.contains("上下文占用 92% → 34%"),
+        "应展示真实占用变化: {zh}"
+    );
+    assert!(
+        !zh.contains("Async compaction") && !zh.contains("Compressing"),
+        "中文界面不得混入英文压缩文案: {zh}"
+    );
+
+    crate::i18n::init(Some("en"));
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 184_000,
+        window: 200_000,
+    });
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+    );
+    assert_eq!(current_note_texts(&mut state), vec!["Compressing context…"]);
+
+    super::dispatch_and_notify(&mut state, &event("async"));
+    let en_notes = current_note_texts(&mut state);
+    assert_eq!(en_notes.len(), 1, "英文完成提示应替换压缩中行");
+    let en = &en_notes[0];
+    assert!(en.contains("Async compaction completed"), "{en}");
+    assert!(en.contains("~118869 tokens saved (est.)"), "{en}");
+    assert!(en.contains("context 92% → 34%"), "{en}");
+    assert!(!en.contains("压缩"), "英文界面不得混入中文压缩文案: {en}");
+}
+
+#[test]
+#[serial]
+fn test_compact_completed_omits_percentage_when_usage_unknown() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    struct Restore(Option<ContextUsage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::i18n::init(Some("en"));
+            *CONTEXT_USAGE.state().write() = self.0;
+        }
+    }
+    let _restore = Restore(*CONTEXT_USAGE.state().read());
+    crate::i18n::init(Some("en"));
+
+    for stored in [None, Some(ContextUsage::Unknown)] {
+        *CONTEXT_USAGE.state().write() = stored;
+        let mut state = compact_test_state();
+        super::dispatch_and_notify(
+            &mut state,
+            &AcpEventData::CompactCompleted {
+                summary: String::new(),
+                messages: Vec::new(),
+                trigger: "auto".into(),
+                strategy: "async".into(),
+                affected_count: 5,
+                estimated_tokens_saved: 500,
+                estimated_tokens_after: 300,
+                files: Vec::new(),
+                skills: Vec::new(),
+            },
+        );
+        let note = current_note_texts(&mut state)
+            .into_iter()
+            .next()
+            .expect("完成提示应出现");
+        assert!(!note.contains('%'), "未知占用不得伪造百分比: {note}");
+        assert!(!note.contains("→"), "未知占用不得显示变化箭头: {note}");
+    }
+}
+
+#[test]
+#[serial]
+fn test_full_compact_does_not_invent_percentage_without_update() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    let previous = *CONTEXT_USAGE.state().read();
+    struct Restore(Option<ContextUsage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::i18n::init(Some("en"));
+            *CONTEXT_USAGE.state().write() = self.0;
+        }
+    }
+    let _restore = Restore(previous);
+    crate::i18n::init(Some("en"));
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 184_000,
+        window: 200_000,
+    });
+
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactCompleted {
+            summary: String::new(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "full".into(),
+            affected_count: 7,
+            estimated_tokens_saved: 0,
+            estimated_tokens_after: 0,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+    );
+    let note = current_note_texts(&mut state)
+        .into_iter()
+        .next()
+        .expect("Full 完成提示应出现");
+    assert!(note.contains("Full compaction completed"), "{note}");
+    assert!(note.contains("unmeasured"), "{note}");
+    assert!(
+        !note.contains('%'),
+        "占用未因事件更新时不得显示百分比变化: {note}"
+    );
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 184_000,
+            window: 200_000,
+        }),
+        "未测量的 Full 事件不得改写已知占用"
+    );
+}
