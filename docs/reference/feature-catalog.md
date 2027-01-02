@@ -242,3 +242,4 @@
 | F-SWARM-030 | L2 | Invocation 投递；会话目标映射，completed 仅表示受理 | [契约](../design/62-swarm-registry.md) |
 | F-SWARM-031 | L3 | 多副本调度；occurrence 唯一、lease/attempts 与崩溃重抢 | [契约](../design/62-swarm-registry.md) |
 | F-SWARM-032 | L2 | 保存 Agent 会话；创建固化快照、attach、ID 过滤与本会话 update，automation `new_session` 复用同一选择器 | [契约](../design/61-swarm-managed-api.md#保存的-agent-如何绑定到会话) |
+| F-SWARM-033 | L2 | 后台 Peri 工作台；断开后任务继续，跨目录接回同一进程 | [契约](../design/50-tui-data-flow.md#后台终端与重新接入) |
