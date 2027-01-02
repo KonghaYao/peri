@@ -62,9 +62,6 @@ pub struct TokenTracker {
     /// 上次驻留预算触发时的活跃 own 字节水位；用于避免在只读增长下空转触发。
     #[serde(skip)]
     resident_high_water_bytes: Option<u64>,
-    /// 最近一次成功发布压缩后的上下文估算；高于阈值时比例触发暂不可达。
-    #[serde(skip)]
-    post_compaction_estimate: Option<u64>,
 }
 
 impl TokenTracker {
@@ -226,26 +223,6 @@ impl TokenTracker {
         self.settled_compaction_sample == Some(self.pressure_generations())
     }
 
-    /// 记录一次已发布压缩的估算结果。
-    pub(crate) fn record_post_compaction_estimate(&mut self, tokens: u64) {
-        self.post_compaction_estimate = Some(tokens);
-    }
-
-    /// 比例阈值是否仍有意义：上次压缩后估算落到阈值以下才重新待命。
-    /// 小窗口中固定请求前缀本身已把估算推过阈值时，压缩无法再压回，
-    /// 此时只保留硬顶与驻留门控，避免每步重复压缩。
-    pub(crate) fn threshold_trigger_armed(&self, threshold_tokens: u64) -> bool {
-        self.post_compaction_estimate
-            .is_none_or(|estimate| estimate < threshold_tokens)
-    }
-
-    /// 估算已回落到阈值以下时清除压缩后基线，让比例阈值重新待命。
-    pub(crate) fn clear_post_compaction_estimate_below(&mut self, tokens: u64, threshold: u64) {
-        if tokens < threshold {
-            self.post_compaction_estimate = None;
-        }
-    }
-
     /// 驻留预算门控：只应由调用方传入可回收的活跃 own 字节。
     /// 超限触发并记录水位；之后必须超过上次触发水位才会再次触发（滞后），
     /// 落到预算以内则清空水位。
@@ -284,7 +261,6 @@ impl TokenTracker {
         let current_input_estimate = self.current_input_estimate;
         let prompt_suffix_tokens = self.prompt_suffix_tokens;
         let resident_high_water_bytes = self.resident_high_water_bytes;
-        let post_compaction_estimate = self.post_compaction_estimate;
         *self = Self {
             usage_generation,
             tool_growth_generation,
@@ -294,7 +270,6 @@ impl TokenTracker {
             current_input_estimate,
             prompt_suffix_tokens,
             resident_high_water_bytes,
-            post_compaction_estimate,
             ..Self::default()
         };
     }

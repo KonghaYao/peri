@@ -38,13 +38,45 @@ pub(crate) struct HandoffSnapshot {
     version: [u8; 32],
     replaced_ids: Vec<MessageId>,
     source: (MessageId, MessageId),
-    before_tokens: u64,
+    tail_budget: u64,
 }
 
 pub(crate) struct PreparedHandoff {
     pub(crate) change: CompactionChange,
-    pub(crate) saved: u64,
     pub(crate) affected: usize,
+}
+
+/// 压缩后保留尾部的 token 预算。
+///
+/// 除配置上限与窗口五分之一外，还要从比例阈值余量中扣除摘要预留，使压缩后的
+/// 基础估算（固定前缀 + 摘要 + 尾部）明显低于阈值。否则 64k 窗口下固定前缀
+/// 22–25k 加上摘要 2.5–4.5k 会贴着 41,600 触发线，生成期的新增内容立即把
+/// 占用推过硬顶。摘要预留以 `summary_max_tokens` 为上限，并同时按窗口四分之一
+/// 与比例阈值的一半封顶，避免极小窗口下预留吃光尾部预算。
+pub(crate) fn tail_budget_tokens(
+    config: &CompactConfig,
+    context_window: Option<u32>,
+    fixed_prefix_tokens: u64,
+) -> u64 {
+    let configured = u64::from(config.compact_user_message_max_tokens);
+    let Some(window) = context_window.filter(|window| *window > 0) else {
+        return configured;
+    };
+    let window = u64::from(window);
+    let cap = configured.min(window / 5);
+    let ratio = config.effective_async_compact_threshold();
+    if ratio <= 0.0 {
+        return cap;
+    }
+    let threshold = (window as f64 * ratio).ceil() as u64;
+    let summary_reserve = u64::from(config.summary_max_tokens)
+        .min(window / 4)
+        .min(threshold / 2);
+    cap.min(
+        threshold
+            .saturating_sub(fixed_prefix_tokens)
+            .saturating_sub(summary_reserve),
+    )
 }
 
 fn stale() -> AgentError {
@@ -154,6 +186,10 @@ fn align_tool_pairing(entries: &[&TranscriptEntry], mut boundary: usize) -> usiz
 }
 
 impl HandoffSnapshot {
+    pub(crate) fn tail_budget(&self) -> u64 {
+        self.tail_budget
+    }
+
     /// Capture the active own history and split it into compressed prefix and
     /// retained tail. The returned messages are the frozen summary input.
     pub(crate) fn capture(
@@ -175,25 +211,7 @@ impl HandoffSnapshot {
             return Ok(None);
         }
 
-        let configured = u64::from(config.compact_user_message_max_tokens);
-        let tail_budget = match context_window.filter(|window| *window > 0) {
-            Some(window) => {
-                let window = u64::from(window);
-                let ratio = config.effective_async_compact_threshold();
-                if ratio > 0.0 {
-                    // 保留尾与不可压缩固定前缀共同占用窗口：尾部预算还要装得下
-                    // 阈值以下剩余的空间，小窗口固定前缀贴近/超过阈值时收缩尾部，
-                    // 否则压缩后仍贴着硬顶，新增少量内容就再次触发。
-                    let threshold = (window as f64 * ratio).ceil() as u64;
-                    configured
-                        .min(window / 5)
-                        .min(threshold.saturating_sub(fixed_prefix_tokens))
-                } else {
-                    configured.min(window / 5)
-                }
-            }
-            None => configured,
-        };
+        let tail_budget = tail_budget_tokens(config, context_window, fixed_prefix_tokens);
         let mut boundary = entries.len();
         let mut used = 0u64;
         if tail_budget > 0 {
@@ -251,7 +269,6 @@ impl HandoffSnapshot {
         }
 
         let prefix = &entries[..boundary];
-        let before_tokens = estimate_request_tokens(&messages, &[]);
         let prefix_ids = entries.iter().map(|entry| entry.id()).collect::<Vec<_>>();
         let version = fingerprint(t, &prefix_ids)?;
         let replaced_ids = prefix.iter().map(|entry| entry.id()).collect::<Vec<_>>();
@@ -266,7 +283,7 @@ impl HandoffSnapshot {
                 version,
                 replaced_ids,
                 source,
-                before_tokens,
+                tail_budget,
             },
             messages,
         )))
@@ -311,7 +328,6 @@ impl HandoffSnapshot {
             }
         };
         let mut flag_updates = Vec::with_capacity(self.replaced_ids.len() + 1);
-        let mut removed_messages = Vec::new();
         for id in &self.replaced_ids {
             let entry = t.get(*id).ok_or_else(stale)?;
             if let Some(BaseMessage::Ai { used_inputs, .. }) = entry.as_message() {
@@ -326,9 +342,6 @@ impl HandoffSnapshot {
                 for receipt in &range.prior_receipts {
                     push_receipt(receipt);
                 }
-            }
-            if let Some(message) = model_visible_projected(entry)? {
-                removed_messages.push(message);
             }
             let mut flags = t.flags(*id);
             flags.excluded = true;
@@ -364,15 +377,11 @@ impl HandoffSnapshot {
             },
         ));
 
-        let before = estimate_request_tokens(&removed_messages, &[]);
-        let after = estimate_request_tokens(std::slice::from_ref(&summary_message), &[]);
-        let saved = self.before_tokens.min(before).saturating_sub(after);
         Ok(PreparedHandoff {
             change: CompactionChange {
                 flag_updates,
                 appended_messages: vec![summary_message],
             },
-            saved,
             affected: self.replaced_ids.len(),
         })
     }

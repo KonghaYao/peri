@@ -402,11 +402,11 @@ pub enum ObserveEvent {
         strategy: crate::event::CompactStrategy,
         /// 受影响的消息数量（v2 compact 操作计数）
         affected_count: usize,
-        /// 估算节省的 token 数量（v2 compact projection 估算）
+        /// 压缩前估算与刷新后估算之差（estimated_tokens_before.saturating_sub(estimated_tokens_after)）
         estimated_tokens_saved: u64,
-        /// 压缩前估算 token 数（ContextPressure.estimated_tokens）
+        /// 压缩前 tracker 估算 token 数（ContextPressure.estimated_tokens）
         estimated_tokens_before: u64,
-        /// 压缩后估算 token 数（estimated_tokens_before - estimated_tokens_saved）
+        /// 刷新后真实压缩后估算 token 数（含摘要生成期新增内容）
         estimated_tokens_after: u64,
         /// 被修改的消息数量（v2 projection 变更计数）
         changed_messages: usize,

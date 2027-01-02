@@ -56,9 +56,10 @@ pub(crate) fn usage_transition(
 /// 用压缩事件自带的前后估算与当前有效 window 计算百分比变化。
 ///
 /// ACP 事件只透传 `estimated_tokens_after` 与 `estimated_tokens_saved`，生产侧
-/// `estimated_tokens_after = estimated_tokens_before.saturating_sub(saved)`，故
-/// `after > 0` 时用 `after + saved` 还原压缩前估算。`after == 0`（旧事件缺字段或
-/// 未测量）或窗口未知时返回 `None`，由调用方回退到状态栏快照。
+/// `estimated_tokens_saved = estimated_tokens_before.saturating_sub(after)` 且
+/// `after` 为刷新后的真实压缩后估算，故 `after > 0` 时用 `after + saved` 还原
+/// 压缩前估算（生成期增长到高于 before 时 saved 为 0，不虚报回落）。
+/// `after == 0`（旧事件缺字段或未测量）或窗口未知时返回 `None`，由调用方回退到状态栏快照。
 pub(crate) fn compact_event_usage_transition(
     stored: Option<ContextUsage>,
     estimated_tokens_after: u64,

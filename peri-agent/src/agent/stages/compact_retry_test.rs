@@ -96,9 +96,21 @@ pub(super) struct SummaryModel {
     pub(super) completed: tokio::sync::Notify,
     failures: usize,
     pub(super) calls: AtomicUsize,
+    /// 非零时生成接近该字符数的摘要，用于覆盖小窗口摘要预留。
+    pub(super) summary_chars: AtomicUsize,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
     cancel: Option<Arc<CancellationToken>>,
     requests: parking_lot::Mutex<Vec<ModelRequest>>,
+}
+
+fn recovered_summary(chars: usize) -> String {
+    const HEAD: &str = "<summary>RECOVERED: work completed; ";
+    if chars == 0 {
+        return format!("{HEAD}continue the task.</summary>");
+    }
+    let tail = " continue the task.</summary>";
+    let padding = chars.saturating_sub(HEAD.len() + tail.len());
+    format!("{HEAD}{}{tail}", "s".repeat(padding))
 }
 
 #[async_trait::async_trait]
@@ -136,9 +148,9 @@ impl peri_model::Model for SummaryModel {
         }
         let response = ModelResponse::try_new(
             ModelMessage::assistant_text(if call < self.failures {
-                "<analysis>no usable summary</analysis>"
+                "<analysis>no usable summary</analysis>".to_string()
             } else {
-                "<summary>RECOVERED: work completed; continue the task.</summary>"
+                recovered_summary(self.summary_chars.load(Ordering::SeqCst))
             }),
             peri_model::StopReason::EndTurn,
             None,
@@ -2383,4 +2395,237 @@ async fn parallel_tool_batch_on_32k_with_fixed_prompt_compacts_once_and_resumes(
     assert!(requests[1]
         .iter()
         .any(|message| message.content().contains("work completed")));
+}
+
+#[test]
+fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
+    let config = CompactConfig::default();
+    let window = 64_000u32;
+    let threshold = (f64::from(window) * config.effective_async_compact_threshold()).ceil() as u64;
+    assert_eq!(threshold, 41_600);
+    for fixed in [22_000u64, 25_000] {
+        let tail =
+            crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(window), fixed);
+        let baseline = fixed + tail + 4_500;
+        assert!(
+            baseline <= threshold - 8_000,
+            "fixed={fixed} tail={tail} baseline={baseline} must leave >=8k margin below {threshold}"
+        );
+        assert!(
+            tail > 0,
+            "fixed={fixed} must keep a positive tail budget at 64k"
+        );
+    }
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(200_000), 0),
+        20_000,
+        "200k window keeps the configured 20k tail budget"
+    );
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(32_000), 22_000),
+        0,
+        "32k fixed prefix above the 65% threshold still shrinks the tail to zero"
+    );
+}
+
+#[tokio::test]
+async fn sixty_four_k_compaction_lands_below_threshold_with_margin_and_rearms() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 22_000;
+    const THRESHOLD: u64 = 41_600;
+    let (_bound, mut ctx, _main, worker, mut events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.summary_chars.store(18_000, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    let big = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(80_000)));
+    let tail = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("keep tail"));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
+    assert!(summary_request.contains("pppppppp"));
+    assert!(
+        !summary_request.contains("keep tail"),
+        "retained tail must stay out of the summary input"
+    );
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let event = std::iter::from_fn(|| events.try_observe())
+        .find_map(|event| match event {
+            ObserveEvent::MessagesCompacted {
+                estimated_tokens_before,
+                estimated_tokens_after,
+                estimated_tokens_saved,
+                ..
+            } => Some((
+                estimated_tokens_before,
+                estimated_tokens_after,
+                estimated_tokens_saved,
+            )),
+            _ => None,
+        })
+        .expect("compaction must publish MessagesCompacted");
+    let tracker_after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert_eq!(
+        event.1, tracker_after,
+        "event estimated_tokens_after must equal the refreshed tracker estimate"
+    );
+    assert!(event.0 > event.1, "before={} after={}", event.0, event.1);
+    assert_eq!(
+        event.2,
+        event.0 - event.1,
+        "estimated_tokens_saved must be before - after"
+    );
+    assert!(
+        tracker_after <= THRESHOLD - 8_000,
+        "after={tracker_after} must leave >=8k margin below the {THRESHOLD} 65% threshold"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[1].id(), tail);
+        assert!(history.get(big).is_none());
+    }
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        1,
+        "compaction that fell below the threshold must stay settled"
+    );
+
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("g".repeat(80_000)));
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        2,
+        "growth back above 65% must re-arm proportional compaction"
+    );
+}
+
+#[tokio::test]
+async fn sixty_four_k_generation_growth_reports_refreshed_after_and_retriggers() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 24_000;
+    const THRESHOLD: u64 = 41_600;
+    let (_bound, mut ctx, _main, worker, mut events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.summary_chars.store(14_000, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(80_000)));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+
+    // 摘要生成期间主循环继续工作：新增约 16k tokens，并用 provider usage 记账。
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("g".repeat(64_000)));
+    super::context_pressure::refresh(&ctx).unwrap();
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 68_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    assert_eq!(
+        ctx.compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap(),
+        68_000
+    );
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let event = std::iter::from_fn(|| events.try_observe())
+        .find_map(|event| match event {
+            ObserveEvent::MessagesCompacted {
+                estimated_tokens_before,
+                estimated_tokens_after,
+                estimated_tokens_saved,
+                ..
+            } => Some((
+                estimated_tokens_before,
+                estimated_tokens_after,
+                estimated_tokens_saved,
+            )),
+            _ => None,
+        })
+        .expect("compaction must publish MessagesCompacted");
+    let tracker_after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert_eq!(
+        event.1, tracker_after,
+        "event after must be the refreshed post-compaction estimate"
+    );
+    assert_eq!(
+        event.0, 68_000,
+        "before is the publish-time tracker estimate"
+    );
+    assert_eq!(event.2, 68_000 - tracker_after);
+    assert!(
+        tracker_after >= THRESHOLD,
+        "after={tracker_after} must honestly include generation-time growth above the 65% threshold"
+    );
+
+    // 去掉按上次压缩估算暂停后：仍有压力时新的正增长可按比例再次触发。
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("post publish work"));
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        2,
+        "growth above 41,600 must re-trigger proportional compaction instead of waiting for the hard limit"
+    );
 }

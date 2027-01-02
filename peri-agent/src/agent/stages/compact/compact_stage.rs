@@ -1,4 +1,4 @@
-use super::{context_pressure, pending};
+use super::{context_pressure, pending, CompactReason};
 use crate::agent::compact_v2::{
     extract_file_info, extract_skill_names, CompactConfig, CompactOutcome,
 };
@@ -42,9 +42,10 @@ fn threshold_tokens(ctx: &StageContext, config: &CompactConfig) -> Option<u64> {
     Some((window as f64 * config.effective_async_compact_threshold()).ceil() as u64)
 }
 
-/// 比例阈值只在可能被压缩达成时生效：固定请求前缀本身已过阈值（常见于小窗口
-/// 冻结 system + 工具定义）时压不回阈值以下，交由硬顶预算触发；上次压缩后
-/// 估算仍停在阈值上方时同样暂停比例触发，直到观察到估算回落到阈值以下。
+/// 比例阈值触发：固定请求前缀本身已越过阈值（常见于小窗口冻结 system +
+/// 工具定义）时压不回阈值以下，交由硬顶预算触发。压缩后估算仍高于阈值
+/// 不暂停比例触发，同一个压力样本由 settled/样本去重保证只调度一次；新的
+/// 正增长会再次触发并在 65% 继续压缩，直到真实估算回落。
 fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> bool {
     let Some(threshold) = threshold_tokens(ctx, config) else {
         return false;
@@ -53,20 +54,7 @@ fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> boo
         // 显式 0 阈值保留「有压力即触发」的强制语义。
         return tokens > 0;
     }
-    if tokens < threshold {
-        ctx.compact
-            .token_tracker
-            .write()
-            .clear_post_compaction_estimate_below(tokens, threshold);
-        return false;
-    }
-    if context_pressure::fixed_prefix_tokens(ctx) >= threshold {
-        return false;
-    }
-    ctx.compact
-        .token_tracker
-        .read()
-        .threshold_trigger_armed(threshold)
+    tokens >= threshold && context_pressure::fixed_prefix_tokens(ctx) < threshold
 }
 
 /// Recovery annotations are rebuilt after tool permissions are pinned. They
@@ -106,7 +94,10 @@ pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
             .read()
             .compaction_settled_for_current_sample();
         if (!settled || ctx.compact.pending_compact.has_job())
-            && ctx.compact.pending_compact.start(ctx, config)?
+            && ctx
+                .compact
+                .pending_compact
+                .start(ctx, config, CompactReason::Over)?
         {
             return Err(AgentError::CompactPending);
         }
@@ -210,7 +201,14 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
                 tracker.consume_pressure_sample(key);
             }
         }
-        let scheduled = ctx.compact.pending_compact.start(ctx, config)?;
+        let reason = if over {
+            CompactReason::Over
+        } else if due {
+            CompactReason::Proportional
+        } else {
+            CompactReason::Resident
+        };
+        let scheduled = ctx.compact.pending_compact.start(ctx, config, reason)?;
         if over {
             if ctx.session.turn.is_cancelled() {
                 return Err(AgentError::Interrupted);
@@ -237,10 +235,6 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
     }
     let (tokens, available) = pressure(ctx);
     let over = tokens > available;
-    ctx.compact
-        .token_tracker
-        .write()
-        .record_post_compaction_estimate(tokens);
     let Some(config) = ctx
         .compact
         .compact_config
@@ -261,7 +255,12 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
         ctx.compact.token_tracker.write().mark_compaction_settled();
         return Ok(());
     }
-    if tokens < previous && ctx.compact.pending_compact.start(ctx, config)? {
+    if tokens < previous
+        && ctx
+            .compact
+            .pending_compact
+            .start(ctx, config, CompactReason::Over)?
+    {
         return Err(AgentError::CompactPending);
     }
     tracing::warn!(
@@ -286,20 +285,20 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
         });
     let result = async {
         let summary = job.result(ctx).await?;
-        let (saved, affected, before) = MessageTranscript::commit_async_compaction_lifecycle(
+        let (affected, before) = MessageTranscript::commit_async_compaction_lifecycle(
             &ctx.session.transcript,
             |current| {
                 let prepared = job.snapshot.prepare(current, &summary)?;
                 ctx.compact.pending_compact.validate(&job)?;
                 let before = current.visible_messages().len();
-                Ok((prepared.change, (prepared.saved, prepared.affected, before)))
+                Ok((prepared.change, (prepared.affected, before)))
             },
         )
         .await?;
-        Ok::<_, AgentError>((summary, saved, affected, before))
+        Ok::<_, AgentError>((summary, affected, before))
     }
     .await;
-    let (summary, saved, affected, before) = match result {
+    let (summary, affected, before) = match result {
         Ok(value) => value,
         Err(error) => {
             ctx.runtime
@@ -319,7 +318,7 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
     // The host refreshes its frozen prompt only after a confirmed history
     // publication. This port does not invoke any middleware lifecycle hooks.
     ctx.runtime.middleware_chain.refresh_frozen_snapshot().await;
-    let (tokens, cache_hit_rate_before, previous) = {
+    let (before_tokens, cache_hit_rate_before, previous) = {
         let mut tracker = ctx.compact.token_tracker.write();
         let before = (
             tracker.estimated_context_tokens().unwrap_or(0),
@@ -327,9 +326,46 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
             tracker.local_request_estimate().unwrap_or(0),
         );
         tracker.reset();
-        tracker.mark_compaction_settled();
         before
     };
+    // 发布后刷新模型视图：事件与提示使用刷新后的真实压缩后估算（生成期新增内容
+    // 也计入），不再用发布时 before 减去冻结前缀的本地节省量虚报回落。刷新失败时
+    // 不伪造回落，保持 before 值并交由调用方 check_after_publish 再次刷新暴露错误。
+    let refreshed = if ctx.compact.context_budget.is_some() {
+        match context_pressure::refresh(ctx) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "post-compaction refresh failed before publishing compact event"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let after_tokens = if refreshed {
+        ctx.compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap_or(before_tokens)
+    } else {
+        before_tokens
+    };
+    let saved_tokens = before_tokens.saturating_sub(after_tokens);
+    ctx.compact.token_tracker.write().mark_compaction_settled();
+    tracing::info!(
+        step,
+        before_tokens,
+        after_tokens,
+        saved_tokens,
+        affected_count = affected,
+        agent_id = %ctx.session.agent_id,
+        session_id = ?ctx.project_session_id(),
+        "published asynchronous compact"
+    );
     let messages: Vec<_> = ctx
         .session
         .transcript
@@ -352,9 +388,9 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
             re_inject_count: 0,
             strategy,
             affected_count: affected,
-            estimated_tokens_saved: saved,
-            estimated_tokens_before: tokens,
-            estimated_tokens_after: tokens.saturating_sub(saved),
+            estimated_tokens_saved: saved_tokens,
+            estimated_tokens_before: before_tokens,
+            estimated_tokens_after: after_tokens,
             changed_messages: affected,
             changed_fields: affected,
             no_op_candidates: 0,
