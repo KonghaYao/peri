@@ -63,7 +63,9 @@ fn thirty_two_k_window_bounds_summary_target_and_request_limit() {
     assert_eq!(budget.target_tokens, 2_180);
     assert_eq!(budget.initial_target_tokens(), 1_090);
     assert_eq!(budget.regeneration_target_tokens(), 545);
-    assert_eq!(budget.request_max_tokens(), Some(4_360));
+    // 目标两倍为 4,360，小窗口为推理 token 保留 8,192 的请求余量。
+    assert_eq!(budget.request_max_tokens(), Some(8_192));
+    assert!(budget.request_max_tokens().unwrap() > budget.target_tokens * 2);
     assert!(budget.request_max_tokens().unwrap() < 32_000);
 }
 
@@ -98,7 +100,7 @@ fn hard_cap_falls_back_to_window_output_reserve_when_absent() {
 fn undeclared_output_limit_only_sets_request_ceiling_when_window_shrinks_target() {
     let limited = budget(None, Some(32_000), Some(30_720), 22_000);
     assert_eq!(limited.target_tokens, 2_180);
-    assert_eq!(limited.request_max_tokens(), Some(4_360));
+    assert_eq!(limited.request_max_tokens(), Some(8_192));
 
     let unconstrained = budget(None, Some(200_000), Some(192_000), 0);
     assert_eq!(unconstrained.target_tokens, 16_000);
@@ -110,7 +112,26 @@ fn tiny_headroom_keeps_minimum_summary_target() {
     let budget = budget(Some(32_000), Some(32_000), Some(30_720), 30_720);
     assert_eq!(budget.target_tokens, 512);
     assert_eq!(budget.initial_target_tokens(), 256);
-    assert_eq!(budget.request_max_tokens(), Some(1_024));
+    assert_eq!(budget.request_max_tokens(), Some(8_192));
+}
+
+#[test]
+fn reasoning_floor_respects_window_half_and_provider_limit() {
+    // 极小窗口下推理余量不超过窗口一半，避免请求输出上限反超模型窗口。
+    let small = budget(Some(32_000), Some(8_000), Some(7_680), 6_000);
+    assert_eq!(small.target_tokens, 512);
+    assert_eq!(small.request_max_tokens(), Some(4_000));
+
+    // provider 已解析输出上限低于推理余量时仍以 provider 上限为准。
+    let capped = budget(Some(4_096), Some(32_000), Some(30_720), 22_000);
+    assert_eq!(capped.target_tokens, 2_180);
+    assert_eq!(capped.request_max_tokens(), Some(4_096));
+
+    // 64k/200k 的目标两倍已高于 8,192，保持原值。
+    let sixty_four = budget(Some(32_000), Some(64_000), Some(61_440), 22_000);
+    assert_eq!(sixty_four.request_max_tokens(), Some(19_720));
+    let two_hundred = budget(Some(32_000), Some(200_000), Some(192_000), 22_000);
+    assert_eq!(two_hundred.request_max_tokens(), Some(32_000));
 }
 
 #[test]
