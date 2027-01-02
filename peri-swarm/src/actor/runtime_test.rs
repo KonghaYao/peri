@@ -644,16 +644,9 @@ fn child_config_debug_reports_presence_without_exposing_configuration() {
     assert!(debug.contains("has_artifacts_mcp: true"));
 }
 
-/// Exercise real ACP initialization against a local store. No prompt is submitted:
-/// the model endpoint is deliberately unreachable.
-#[tokio::test]
-async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closures() {
-    use super::{AcpChild, DeploymentCapabilityProfile, ItemLog};
-    use crate::store::MemorySwarmStore;
-    use peri_acp::transport::AcpTransport;
-    use serde_json::json;
-
-    let tmp = tempfile::tempdir().unwrap();
+/// Use a real local store and an unreachable model endpoint. These tests
+/// exercise ACP initialization and session creation without submitting a prompt.
+fn offline_config(tmp: &tempfile::TempDir) -> ChildConfig {
     let cwd = tmp.path().canonicalize().unwrap();
     let mut cfg = config(
         None,
@@ -669,6 +662,81 @@ async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closu
             "profiles":{"sonnet":{"provider":"offline","model":"stub-model"}}
         }
     }).to_string());
+    cfg
+}
+
+#[tokio::test]
+async fn interactive_mini_serves_native_acp_without_granting_gateway_root_ids() {
+    use parking_lot::RwLock;
+    use peri_acp::host::assemble::HostAssemblyInput;
+    use peri_acp::provider::LlmProvider;
+    use peri_acp::transport::AcpTransport;
+    use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = offline_config(&tmp);
+    let source = super::build_config_source(&cfg).unwrap();
+    let resources = resolve_session_resources(&cfg).await.unwrap();
+    let input = HostAssemblyInput {
+        provider: LlmProvider::from_source(&source).unwrap(),
+        peri_config: Arc::new(RwLock::new(source.loaded_merged())),
+        config_source: source,
+        permission_mode: SharedPermissionMode::new(PermissionMode::Default),
+        session_resources: resources.resources,
+        workspace_id: None,
+        session_store_shutdown: Some(Box::new(resources.shutdown.unwrap())),
+        cwd: cfg.cwd.to_str().unwrap().to_owned(),
+        bare: false,
+        workspace_remote: false,
+        lazy_workspace: false,
+        drive_cron_tick: true,
+        builtin_assembly_mode: None,
+        workspace_input: None,
+        workspace_resources: None,
+        workflow_input: None,
+        builtin_closed: Default::default(),
+        skills_face_closed: false,
+        plugin_face_closed: false,
+        prepared_plugins: None,
+        session_mcp_servers: None,
+        // Even a caller handing in managed defaults cannot reserve root IDs.
+        reserved_root_session_id: true,
+    };
+    let (client, mut host) = super::spawn_interactive_mini(input, None).await.unwrap();
+    let client = Arc::new(client);
+    super::AcpChild::for_test(client.clone(), "")
+        .initialize()
+        .await
+        .unwrap();
+    let reserved = json!({"cwd":cfg.cwd, "_meta":{"peri.rootSessionId":cfg.root_session_id}});
+    let error = client
+        .send_request("session/new", reserved)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, -32602);
+    assert!(error.message.contains("peri.rootSessionId is not enabled"));
+
+    let created = client
+        .send_request("session/new", json!({"cwd":cfg.cwd}))
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let cron = client
+        .send_request("cron/list", json!({"sessionId":id}))
+        .await;
+    client.close();
+    assert!(host.shutdown().await.is_complete());
+    assert_eq!(cron.unwrap()["jobs"], json!([]));
+}
+
+#[tokio::test]
+async fn mini_and_cluster_open_different_session_capabilities_and_preserve_closures() {
+    use super::{AcpChild, DeploymentCapabilityProfile, ItemLog};
+    use crate::store::MemorySwarmStore;
+    use peri_acp::transport::AcpTransport;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = offline_config(&tmp);
     for (profile, attach, local_enabled) in [
         (DeploymentCapabilityProfile::MiniFull, false, true),
         (DeploymentCapabilityProfile::ClusterClosed, true, false),

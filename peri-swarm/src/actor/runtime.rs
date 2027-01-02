@@ -16,6 +16,9 @@
 //! 3. [`AcpChild::shutdown`] closes the client admission, joins the reader and
 //!    then consumes [`peri_acp::host::AcpHostHandle::shutdown`]; dropping the
 //!    handle would only detach the host task.
+//!
+//! [`spawn_interactive_mini`] shares host assembly with the gateway. In this
+//! case the native client owns ACP negotiation, the reader and shutdown.
 
 mod capabilities;
 mod history;
@@ -28,6 +31,7 @@ mod subagents;
 mod tasks;
 
 pub use capabilities::DeploymentCapabilityProfile;
+pub use host_open::spawn_interactive_mini;
 use incoming::read_loop;
 use recovery_result::{check_recovery_result, classify_recovery, RecoveryVerdict};
 pub(crate) use subagents::{history_from, records_from, SubagentReader};
