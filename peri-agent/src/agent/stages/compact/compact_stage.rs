@@ -79,7 +79,14 @@ pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
         .as_ref()
         .filter(|c| c.async_compact_enabled)
     {
-        if ctx.compact.pending_compact.start(ctx, config)? {
+        let settled = ctx
+            .compact
+            .token_tracker
+            .read()
+            .compaction_settled_for_current_sample();
+        if (!settled || ctx.compact.pending_compact.has_job())
+            && ctx.compact.pending_compact.start(ctx, config)?
+        {
             return Err(AgentError::CompactPending);
         }
     }
@@ -158,6 +165,21 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
             .write()
             .should_trigger_resident_budget(active_own_bytes, config.max_resident_history_bytes)
     };
+    let settled = ctx
+        .compact
+        .token_tracker
+        .read()
+        .compaction_settled_for_current_sample();
+    if (over || due || resident) && settled && !ctx.compact.pending_compact.has_job() {
+        if over {
+            tracing::warn!(
+                tokens,
+                available,
+                "request still exceeds the input budget without a further safe reduction; forwarding to the provider"
+            );
+        }
+        return Ok(CompactOutput { compacted: false });
+    }
     if over || due || resident {
         {
             let mut tracker = ctx.compact.token_tracker.write();
@@ -208,9 +230,11 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
                 "request still exceeds the input budget with automatic compaction disabled; forwarding to the provider"
             );
         }
+        ctx.compact.token_tracker.write().mark_compaction_settled();
         return Ok(());
     };
     if !over {
+        ctx.compact.token_tracker.write().mark_compaction_settled();
         return Ok(());
     }
     if tokens < previous && ctx.compact.pending_compact.start(ctx, config)? {
@@ -221,6 +245,7 @@ pub(super) fn check_after_publish(ctx: &StageContext, previous: u64) -> AgentRes
         available,
         "request still exceeds the input budget without a further safe reduction; forwarding to the provider"
     );
+    ctx.compact.token_tracker.write().mark_compaction_settled();
     Ok(())
 }
 
@@ -278,6 +303,7 @@ pub(super) async fn publish(ctx: &StageContext, mut job: pending::Job) -> AgentR
             tracker.local_request_estimate().unwrap_or(0),
         );
         tracker.reset();
+        tracker.mark_compaction_settled();
         before
     };
     let messages: Vec<_> = ctx

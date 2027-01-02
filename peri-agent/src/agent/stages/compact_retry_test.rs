@@ -964,12 +964,78 @@ async fn prefix_boundary_keeps_tool_call_and_result_paired() {
     assert!(step(&ctx).await.unwrap());
     let history = ctx.session.transcript.read();
     let visible = history.visible_messages();
+    // The oversized exchange cannot fit the tail budget; the split advances
+    // past the result so call and result leave the view together.
+    assert_eq!(visible.len(), 2, "{visible:?}");
+    assert!(visible[0].content().contains("RECOVERED"));
+    assert_eq!(visible[1].id(), done);
+    assert!(!visible.iter().any(|message| {
+        message.id() == old_user || message.id() == call || message.id() == result
+    }));
+    assert!(history.get(call).is_none());
+    assert!(history.get(result).is_none());
+}
+
+#[tokio::test]
+async fn tool_exchange_within_tail_budget_stays_paired_in_tail() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(100_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .compact_user_message_max_tokens = 300;
+    let old_big = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(4_000)));
+    let call = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "c1",
+                "Work",
+                serde_json::json!({"arg": "a".repeat(400)}),
+            )],
+        ));
+    let result = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::tool_result("c1", "ok"));
+    let done = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("done"));
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 95_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let history = ctx.session.transcript.read();
+    let visible = history.visible_messages();
     assert_eq!(visible.len(), 4, "{visible:?}");
     assert!(visible[0].content().contains("RECOVERED"));
     assert_eq!(visible[1].id(), call);
     assert_eq!(visible[2].id(), result);
     assert_eq!(visible[3].id(), done);
-    assert!(!visible.iter().any(|message| message.id() == old_user));
+    assert!(!visible.iter().any(|message| message.id() == old_big));
 }
 
 #[tokio::test]
@@ -1778,6 +1844,300 @@ async fn resident_budget_ignores_inherited_history_and_tracks_active_own_bytes()
             < transcript.memory_snapshot().inherited_bytes.reserved
     );
     *ctx.session.transcript.write() = transcript;
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
+    assert!(!ctx.compact.pending_compact.is_running());
+}
+
+fn append_parallel_tool_batch(
+    ctx: &StageContext,
+    calls: usize,
+    payload: &str,
+    prefix: &str,
+) -> Vec<crate::messages::MessageId> {
+    let requests = (0..calls)
+        .map(|index| {
+            crate::messages::ToolCallRequest::new(
+                format!("{prefix}-{index}"),
+                "Work",
+                serde_json::json!({"index": index}),
+            )
+        })
+        .collect();
+    let mut ids = vec![ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai_with_tool_calls("", requests))];
+    for index in 0..calls {
+        ids.push(
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::tool_result(
+                    format!("{prefix}-{index}"),
+                    payload,
+                )),
+        );
+    }
+    ids
+}
+
+#[tokio::test]
+async fn single_turn_parallel_tool_batch_compacts_whole_prefix_on_32k() {
+    let (_bound, mut ctx, _main, worker, mut events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(32_000));
+    let user = ctx.session.transcript.write().append(BaseMessage::human(
+        "read project files and fix inconsistencies",
+    ));
+    let mut ids = append_parallel_tool_batch(&ctx, 9, &"x".repeat(14_000), "read");
+    ids.push(user);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let compacted = std::iter::from_fn(|| events.try_observe()).find_map(|event| match event {
+        ObserveEvent::MessagesCompacted {
+            affected_count,
+            estimated_tokens_saved,
+            ..
+        } => Some((affected_count, estimated_tokens_saved)),
+        _ => None,
+    });
+    let (affected, saved) = compacted.expect("compaction must publish MessagesCompacted");
+    assert!(
+        affected > 2,
+        "affected={affected} must cover the whole prefix"
+    );
+    assert!(
+        saved > 5_000,
+        "saved={saved} must reclaim the large tool batch"
+    );
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < 32_000 * 9 / 10,
+        "after={after} must fall below the 90% trigger"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert!(ids.iter().all(|id| history.get(*id).is_none()));
+    }
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+
+    // Only new growth above the threshold schedules the next compaction.
+    let call = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "grow",
+                "Work",
+                serde_json::json!({"index": 0}),
+            )],
+        ));
+    let result = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::tool_result("grow", "y".repeat(120_000)));
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 1, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert!(!visible
+            .iter()
+            .any(|message| message.id() == call || message.id() == result));
+    }
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn single_turn_large_tool_batch_resumes_main_loop_on_32k() {
+    let (_bound, mut ctx, main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(32_000));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("read project files"));
+    append_parallel_tool_batch(&ctx, 9, &"x".repeat(14_000), "read");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("compaction must converge without rescheduling forever");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    let requests = main.requests.lock();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0]
+        .iter()
+        .any(|message| message.content().contains("RECOVERED")));
+    assert!(requests[0]
+        .iter()
+        .all(|message| !message.content().contains("xxxx")));
+    assert!(requests[1]
+        .iter()
+        .any(|message| message.content().contains("work completed")));
+}
+
+#[tokio::test]
+async fn settled_compaction_blocks_repeated_over_budget_scheduling() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(140));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .async_compact_threshold = 0.0;
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("keep"));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after > 140 - 140 / 25,
+        "after={after} should exceed available"
+    );
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    assert!(!ctx.compact.pending_compact.is_running());
+    let estimate = ctx
+        .compact
+        .token_tracker
+        .read()
+        .local_request_estimate()
+        .unwrap_or(after);
+    assert!(super::admit_final_request(&ctx, estimate).is_ok());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn multi_turn_history_on_200k_keeps_recent_exchange_and_compacts_prefix() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(200_000));
+    let mut ids = Vec::new();
+    for index in 0..6 {
+        let call_id = format!("turn-{index}");
+        let payload = char::from(b'a' + index as u8).to_string().repeat(60_000);
+        ids.push(
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::ai_with_tool_calls(
+                    "",
+                    vec![crate::messages::ToolCallRequest::new(
+                        call_id.clone(),
+                        "Work",
+                        serde_json::json!({"index": index}),
+                    )],
+                )),
+        );
+        ids.push(
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::tool_result(call_id, payload)),
+        );
+    }
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 185_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
+        .await
+        .unwrap();
+    let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
+    assert!(summary_request.contains(&"a".repeat(100)));
+    assert!(!summary_request.contains(&"f".repeat(100)));
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 3, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert_eq!(visible[1].id(), ids[10]);
+        assert_eq!(visible[2].id(), ids[11]);
+        assert!(history.get(ids[0]).is_none());
+    }
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn lone_previous_summary_is_not_scheduled_for_compaction() {
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(32_000));
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .async_compact_threshold = 0.0;
+    let summary = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("previous summary body"));
+    ctx.session.transcript.write().set_flags_projection(
+        summary,
+        crate::agent::compact_v2::MessageProjectionDirective {
+            policy_version: crate::agent::compact_v2::PROJECTION_POLICY_VERSION,
+            compact_range: Some(Box::new(peri_acp_types::projection::CompactRange {
+                source: None,
+                after: None,
+                prior_receipts: Vec::new(),
+            })),
+            ..Default::default()
+        },
+    );
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
     assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
