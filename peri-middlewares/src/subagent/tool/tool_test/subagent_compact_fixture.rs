@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-pub(super) const WORK_WINDOW: u32 = 4_000;
+// 65% 默认阈值下，固定前缀（system+工具定义）约 1.9k，单条结果约 0.78k；
+// 窗口取 10000 使 8 条结果只触发一次比例压缩，且压缩后所有请求都低于阈值。
+pub(super) const WORK_WINDOW: u32 = 10_000;
 
 pub(super) fn write_agent_def(dir: &std::path::Path, name: &str) {
     let agents_dir = dir.join(".claude").join("agents");
