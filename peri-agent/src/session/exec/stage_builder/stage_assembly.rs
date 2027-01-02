@@ -361,6 +361,7 @@ pub fn build_stage_context(
             task_manager: &task_manager,
             on_bg_complete: &on_bg_complete,
             bg_event_tx,
+            compact_llm: compact_llm_for_v2.clone(),
         },
     );
 

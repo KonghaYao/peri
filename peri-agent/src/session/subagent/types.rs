@@ -133,6 +133,18 @@ impl SubagentLlmSource {
         &self.model_name
     }
 
+    /// 子模型已解析的上下文窗口；`None` 表示装配处无法解析（由宿主窗口回退）。
+    #[must_use]
+    pub fn context_window(&self) -> Option<u32> {
+        self.model.context_window().filter(|window| *window > 0)
+    }
+
+    /// 可克隆的模型句柄（compact_llm 缺省时回退到子代理自身模型）。
+    #[must_use]
+    pub fn model_handle(&self) -> Arc<dyn peri_model::Model> {
+        Arc::clone(&self.model)
+    }
+
     /// 在子链装配点转成最终 ReactLLM：装 bridge（身份 + 请求时贡献 provider）。
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_react_llm(
@@ -331,6 +343,12 @@ pub struct SubagentHost {
     pub session_mcp_catalog: Option<Arc<dyn peri_acp_types::ports::SessionMcpCatalogPort>>,
     /// 已持久化冻结快照的解码端口（ACP stage 装配注入；子会话恢复自身快照）。
     pub frozen_decoder: Option<Arc<dyn FrozenSnapshotDecoder>>,
+    /// 父会话 Compact 配置（含 env overrides）；子代理继承以启用自动压缩。
+    pub compact_config: Option<CompactConfig>,
+    /// 父会话模型有效上下文窗口（子模型窗口未知时回退）。
+    pub context_window: Option<u32>,
+    /// 异步摘要模型（与主路径 compact_llm 同源）。
+    pub compact_llm: Option<Arc<dyn peri_model::Model>>,
 }
 
 // ─── spawn 配置与产物 ────────────────────────────────────────────────────────

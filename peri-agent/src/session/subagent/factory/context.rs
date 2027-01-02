@@ -138,6 +138,20 @@ pub(super) async fn build_subagent_session_v2(
         },
     };
     host.parent_thread_id = Some(child_thread_id.clone());
+    // 子会话自己的宿主携带有效 compact 配置与窗口，供嵌套子代理继承。
+    if let Some(config) = compact_config.clone() {
+        host.compact_config = Some(config);
+    }
+    if let Some(window) = context_budget
+        .as_ref()
+        .map(|budget| budget.context_window)
+        .filter(|window| *window > 0)
+    {
+        host.context_window = Some(window);
+    }
+    if let Some(llm) = compact_llm.clone() {
+        host.compact_llm = Some(llm);
+    }
     host.completion_target = Some(child_thread_id.clone());
     host.on_bg_complete = Some(crate::session::bg_complete::task_bg_complete_callback(
         crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
