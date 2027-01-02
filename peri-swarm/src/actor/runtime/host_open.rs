@@ -8,9 +8,11 @@ use parking_lot::RwLock;
 use peri_acp::host::assemble::{
     assemble_server_config_with_capabilities, HostAssemblyInput, VaultWorkspaceConnector,
 };
-use peri_acp::host::spawn_acp_server;
+use peri_acp::host::{spawn_acp_server, AcpHostHandle, AcpServerConfig};
+use peri_acp::provider::transport_route::ModelTransportRoute;
 use peri_acp::provider::LlmProvider;
-use peri_acp::transport::mpsc::mpsc_transport_pair;
+use peri_acp::transport::mpsc::{mpsc_transport_pair, MpscClientTransport};
+use peri_acp::transport::types::AcpError;
 use peri_acp::transport::AcpTransport;
 use peri_acp_types::permission::{PermissionMode, SharedPermissionMode};
 use peri_acp_types::recovery::RecoveryView;
@@ -23,12 +25,49 @@ use super::session_open::resolve_session_resources;
 use super::spawn_guard::SpawnGuard;
 use super::{
     build_config_source, check_recovery_result, read_loop, session_new_params,
-    session_resume_params, AcpChild, ChildConfig, ChildError, ItemLog, SessionEntry,
+    session_resume_params, AcpChild, ChildConfig, ChildError, DeploymentCapabilityProfile, ItemLog,
+    SessionEntry,
 };
 use crate::actor::vault_mount::VaultHostHandoff;
 #[cfg(unix)]
 use crate::actor::vault_mount::{VaultHostEntry, VaultRun};
 use crate::domain::escalation_servers;
+
+/// Start Mini's in-process host for a native ACP client. Its workspace,
+/// permissions and session store (including the close right) come from the
+/// caller. Only the managed gateway may reserve root session identities.
+///
+/// The client owns the sole reader. Keep it alive across viewer detachments.
+/// Close the transport and await [`AcpHostHandle::shutdown`] on host exit.
+pub async fn spawn_interactive_mini(
+    mut input: HostAssemblyInput,
+    model_transport_route: Option<ModelTransportRoute>,
+) -> Result<(MpscClientTransport, AcpHostHandle), AcpError> {
+    input.reserved_root_session_id = false;
+    input.lazy_workspace = false;
+    let mut config = assemble_host(input, DeploymentCapabilityProfile::MiniFull).await?;
+    config.model_transport_route = model_transport_route;
+    Ok(spawn_host(config, None))
+}
+
+async fn assemble_host(
+    mut input: HostAssemblyInput,
+    profile: DeploymentCapabilityProfile,
+) -> Result<AcpServerConfig, AcpError> {
+    input.drive_cron_tick &= profile.drive_cron_tick();
+    assemble_server_config_with_capabilities(input, profile.host_capabilities()).await
+}
+
+fn spawn_host(
+    config: AcpServerConfig,
+    handoff: Option<&VaultHostHandoff>,
+) -> (MpscClientTransport, AcpHostHandle) {
+    let (client, server) = mpsc_transport_pair();
+    if let Some(handoff) = handoff {
+        handoff.mark_opening();
+    }
+    (client, spawn_acp_server(Arc::new(server), config))
+}
 
 /// 专用宿主（Vault）在 ACP 层明确跳过旧 run 的自动续跑。等待中的 Turn 没有可
 /// 等待的 continuation，必须按恢复阻断分类并由标准失败结算关闭，不能留在内存
@@ -171,7 +210,7 @@ impl AcpChild {
         let permission_mode = SharedPermissionMode::new(PermissionMode::Bypass);
         permission_mode.set_mcp_approval_servers(escalation_servers(&config.mcp_tools));
         let dedicated = vault.is_some();
-        let mut host_config = assemble_server_config_with_capabilities(
+        let mut host_config = assemble_host(
             HostAssemblyInput {
                 provider,
                 peri_config: Arc::new(RwLock::new(peri_config)),
@@ -187,7 +226,7 @@ impl AcpChild {
                 workspace_remote: false,
                 // 普通沙箱服务冷代理可以延迟发现；Vault 必须探测已启动的当前 run。
                 lazy_workspace: !dedicated,
-                drive_cron_tick: config.capability_profile.drive_cron_tick(),
+                drive_cron_tick: true,
                 builtin_assembly_mode: None,
                 workspace_input: None,
                 workspace_resources: None,
@@ -199,7 +238,7 @@ impl AcpChild {
                 session_mcp_servers: None,
                 reserved_root_session_id: true,
             },
-            config.capability_profile.host_capabilities(),
+            config.capability_profile,
         )
         .await
         .map_err(ChildError::rpc)?;
@@ -212,13 +251,9 @@ impl AcpChild {
             None
         };
 
-        let (client_transport, server_transport) = mpsc_transport_pair();
-        let client = Arc::new(client_transport);
-        if let Some(handoff) = handoff {
-            handoff.mark_opening();
-        }
         let sessions = host_config.session_manager.clone();
-        let host = spawn_acp_server(Arc::new(server_transport), host_config);
+        let (client, host) = spawn_host(host_config, handoff);
+        let client = Arc::new(client);
 
         let reader_client = Arc::clone(&client);
         let root = config.root_session_id.clone();

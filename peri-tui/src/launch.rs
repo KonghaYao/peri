@@ -3,9 +3,17 @@
 //! 把 App 初始化、ACP server/client 配对、插件数据加载等步骤提取为
 //! `build_app_and_acp` / `teardown_app` 公共函数，供 `kit::entry::run_kit_fullscreen` 调用。
 
+pub mod environment;
+pub use environment::init_tui_environment;
+
 use std::sync::Arc;
 
 use anyhow::Result;
+use peri_acp::host::AcpHostHandle;
+use peri_acp::host::assemble::HostAssemblyInput;
+use peri_acp::provider::transport_route::ModelTransportRoute;
+use peri_acp::transport::mpsc::MpscClientTransport;
+use peri_acp::transport::types::AcpError;
 use tokio::sync::mpsc;
 
 use crate::acp_client::{AcpNotification, AcpTuiClient};
@@ -13,6 +21,20 @@ use crate::app::App;
 use crate::app::agent::LlmProvider;
 
 use peri_acp_types::permission::PermissionMode;
+
+/// The TUI owns the returned host through teardown and is its only ACP reader.
+pub type TuiHostResult = Result<(MpscClientTransport, AcpHostHandle), AcpError>;
+
+pub(crate) async fn spawn_local_host(
+    input: HostAssemblyInput,
+    route: Option<ModelTransportRoute>,
+) -> TuiHostResult {
+    let mut config = peri_acp::host::assemble::assemble_server_config(input).await;
+    config.model_transport_route = route;
+    let (client, server) = peri_acp::transport::mpsc::mpsc_transport_pair();
+    let host = peri_acp::host::spawn_acp_server(Arc::new(server), config);
+    Ok((client, host))
+}
 
 /// TUI 启动选项——CLI 解析后由调用方填好传入。
 ///
@@ -42,6 +64,13 @@ pub struct TuiLaunchOptions {
 pub async fn build_app_and_acp(
     opts: &TuiLaunchOptions,
     _panic_notify_rx: Option<mpsc::UnboundedReceiver<String>>,
+) -> Result<(App, Option<(AcpTuiClient, mpsc::Receiver<AcpNotification>)>)> {
+    build_app_with_host(opts, spawn_local_host).await
+}
+
+pub(crate) async fn build_app_with_host(
+    opts: &TuiLaunchOptions,
+    spawn_host: impl AsyncFnOnce(HostAssemblyInput, Option<ModelTransportRoute>) -> TuiHostResult,
 ) -> Result<(App, Option<(AcpTuiClient, mpsc::Receiver<AcpNotification>)>)> {
     let model_transport_route = peri_acp::provider::transport_route::from_environment()?;
     let mut app = App::try_new(opts.session_store.clone()).await?;
@@ -134,7 +163,7 @@ pub async fn build_app_and_acp(
     let acp_client = if needs_setup || opts.setup_only {
         None
     } else {
-        Some(attach_acp_with_transport_route(&mut app, model_transport_route).await?)
+        Some(attach_acp_with_transport_route(&mut app, model_transport_route, spawn_host).await?)
     };
 
     Ok((app, acp_client))
@@ -149,13 +178,21 @@ pub async fn build_app_and_acp(
 /// empty; an already attached deployment is rejected to avoid losing the
 /// notification receiver owned by the original attachment.
 pub async fn attach_acp(app: &mut App) -> Result<(AcpTuiClient, mpsc::Receiver<AcpNotification>)> {
+    attach_acp_with_host(app, spawn_local_host).await
+}
+
+pub(crate) async fn attach_acp_with_host(
+    app: &mut App,
+    spawn_host: impl AsyncFnOnce(HostAssemblyInput, Option<ModelTransportRoute>) -> TuiHostResult,
+) -> Result<(AcpTuiClient, mpsc::Receiver<AcpNotification>)> {
     let model_transport_route = peri_acp::provider::transport_route::from_environment()?;
-    attach_acp_with_transport_route(app, model_transport_route).await
+    attach_acp_with_transport_route(app, model_transport_route, spawn_host).await
 }
 
 async fn attach_acp_with_transport_route(
     app: &mut App,
-    model_transport_route: Option<peri_acp::provider::transport_route::ModelTransportRoute>,
+    model_transport_route: Option<ModelTransportRoute>,
+    spawn_host: impl AsyncFnOnce(HostAssemblyInput, Option<ModelTransportRoute>) -> TuiHostResult,
 ) -> Result<(AcpTuiClient, mpsc::Receiver<AcpNotification>)> {
     if app.acp_client.is_some() || app.acp_deployment.is_some() {
         anyhow::bail!("ACP deployment is already attached to this App");
@@ -176,9 +213,9 @@ async fn attach_acp_with_transport_route(
         };
 
         if let Some(provider) = provider {
-            let mut host_config = peri_acp::host::assemble::assemble_server_config(
-                peri_acp::host::assemble::HostAssemblyInput {
-                    provider: provider.clone(),
+            let (client_transport, host) = spawn_host(
+                HostAssemblyInput {
+                    provider,
                     peri_config: app.services.peri_config.clone(),
                     config_source: app.config_source.clone(),
                     permission_mode: app.services.permission_mode.clone(),
@@ -219,20 +256,11 @@ async fn attach_acp_with_transport_route(
                     // TUI/print 不是可信宿主：预留根会话 ID 保持关闭（默认 UUIDv7）。
                     reserved_root_session_id: false,
                 },
+                model_transport_route,
             )
-            .await;
-            host_config.model_transport_route = model_transport_route;
-
-            // (I17-D) app.services.acp_session_manager 字段已退役——
-            // 该句柄此前仅由 ServiceRegistry 持有但无任何消费者读取。
-
-            let (client_transport, server_transport) =
-                peri_acp::transport::mpsc::mpsc_transport_pair();
+            .await?;
             let (acp_client, notification_tx, notification_rx) =
                 AcpTuiClient::new_interactive(client_transport);
-            let server_transport = Arc::new(server_transport);
-            let host = peri_acp::host::spawn_acp_server(server_transport, host_config);
-
             acp_client.spawn_pump(notification_tx);
 
             app.acp_deployment = Some(crate::acp_client::AcpDeployment::new(
