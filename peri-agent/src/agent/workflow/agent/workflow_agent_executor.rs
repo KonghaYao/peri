@@ -391,12 +391,8 @@ impl WorkflowAgentExecutor {
         let event_handler = observation.handler();
 
         // ── compact 配置 ──
-        // 与主 agent builder 模式一致。必须在 model_factory 调用前构建 context_budget。
+        // 与主 agent builder 模式一致；窗口在模型解析后按实际模型读取。
         let compact_config = self.ctx.compact_config.clone();
-        let context_budget = compact_config.as_ref().map(|cc| {
-            ContextBudget::new(ContextBudget::DEFAULT_CONTEXT_WINDOW)
-                .with_async_compact_threshold(cc.async_compact_threshold)
-        });
         // 本 run 的 retry observer：重试观测直接翻译为 LlmRetrying 交给本地 handler。
         let retry_observer =
             crate::session::retry_events::retry_observer_for(Arc::clone(&event_handler));
@@ -418,6 +414,14 @@ impl WorkflowAgentExecutor {
         let built_model =
             (self.ctx.model_factory)(requested_model, params.max_tokens, retry_observer);
         let base_model = built_model.model;
+        let context_budget = compact_config.as_ref().map(|cc| {
+            ContextBudget::new(
+                base_model
+                    .context_window()
+                    .unwrap_or(ContextBudget::DEFAULT_CONTEXT_WINDOW),
+            )
+            .with_async_compact_threshold(cc.async_compact_threshold)
+        });
         // 有效模型名（alias 解析后；GitAttribution 装配用）。
         let model_name = built_model.model_name;
         // 请求的模型档位（alias 解析成功才有值）；TUI 面板显示档位而非模型名。

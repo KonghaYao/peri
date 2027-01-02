@@ -321,3 +321,120 @@ async fn execute_with_tools_stops_after_successful_protocol_tool_call() {
         "SubmitReport must reach the model tool list: {seen_tools:?}"
     );
 }
+
+/// [回归测试] workflow compact 预算必须来自解析后的模型窗口，而不是硬编码 200k。
+#[tokio::test]
+async fn workflow_context_budget_uses_resolved_model_window() {
+    use std::sync::Mutex;
+
+    use peri_acp_types::compact::CompactConfig;
+    use peri_acp_types::workflow::AgentExecutor;
+
+    use crate::agent::workflow::agent::settlement_tests::NoopFactory;
+
+    struct WindowedDoneModel;
+
+    #[async_trait::async_trait]
+    impl peri_model::Model for WindowedDoneModel {
+        fn capabilities(&self) -> peri_model::ModelCapabilities {
+            peri_model::ModelCapabilities {
+                supports_streaming: true,
+                ..Default::default()
+            }
+        }
+
+        fn context_window(&self) -> Option<u32> {
+            Some(4_096)
+        }
+
+        async fn stream(
+            &self,
+            _request: peri_model::ModelRequest,
+            cancellation: tokio_util::sync::CancellationToken,
+        ) -> peri_model::ModelResult<peri_model::ModelStream> {
+            let response = peri_model::ModelResponse::try_new(
+                peri_model::ModelMessage::assistant_text("done"),
+                peri_model::StopReason::EndTurn,
+                None,
+                None,
+            )?;
+            Ok(peri_model::ModelStream::with_parent_cancellation(
+                futures::stream::iter(vec![Ok(peri_model::ModelStreamEvent::Completed(response))]),
+                cancellation,
+            ))
+        }
+    }
+
+    struct CapturingBudgetBuilder {
+        budget: Mutex<Option<(u32, f64)>>,
+        compact_llm: Mutex<bool>,
+    }
+
+    impl crate::session::subagent::SubagentV2ContextBuilder for CapturingBudgetBuilder {
+        #[allow(clippy::too_many_arguments)]
+        fn build(
+            &self,
+            session: Option<Arc<crate::session::Session>>,
+            llm: Box<dyn crate::agent::react::ReactLLM + Send + Sync>,
+            chain: Arc<crate::middleware::chain::MiddlewareChain>,
+            tools: Vec<Arc<dyn crate::tools::BaseTool>>,
+            cwd: &str,
+            cancel_token: tokio_util::sync::CancellationToken,
+            tool_invocation_resolver: Option<Arc<dyn crate::tools::ToolInvocationResolver>>,
+            compact_config: Option<peri_acp_types::compact::CompactConfig>,
+            context_budget: Option<crate::agent::token::ContextBudget>,
+            compact_llm: Option<Arc<dyn peri_model::Model>>,
+            agent_id: Option<peri_acp_types::identity::AgentId>,
+        ) -> crate::session::subagent::V2SubagentContext {
+            *self.budget.lock().unwrap() = context_budget
+                .as_ref()
+                .map(|budget| (budget.context_window, budget.async_compact_threshold));
+            *self.compact_llm.lock().unwrap() = compact_llm.is_some();
+            crate::session::subagent::DefaultSubagentV2ContextBuilder.build(
+                session,
+                llm,
+                chain,
+                tools,
+                cwd,
+                cancel_token,
+                tool_invocation_resolver,
+                compact_config,
+                context_budget,
+                compact_llm,
+                agent_id,
+            )
+        }
+    }
+
+    let resources = crate::session::test_resources::mock::MockSessionResources::new();
+    resources.register_bound_session(PARENT, CWD);
+    let captured = Arc::new(CapturingBudgetBuilder {
+        budget: Mutex::new(None),
+        compact_llm: Mutex::new(false),
+    });
+    let mut ctx = workflow_context(
+        CWD.into(),
+        resources.clone() as Arc<dyn SessionResources>,
+        Arc::new(WindowedDoneModel),
+    );
+    ctx.compact_config = Some(CompactConfig {
+        async_compact_threshold: 0.42,
+        ..Default::default()
+    });
+    ctx.middleware_factory = Arc::new(NoopFactory(None));
+    ctx.subagent_ctx_builder =
+        Some(Arc::clone(&captured)
+            as Arc<
+                dyn crate::session::subagent::SubagentV2ContextBuilder,
+            >);
+    let result = crate::agent::workflow::WorkflowAgentExecutor::new(ctx)
+        .execute_with_tools(params(), vec![])
+        .await;
+    assert!(matches!(result, AgentRunResult::Ok { .. }), "{result:?}");
+    assert_eq!(
+        *captured.budget.lock().unwrap(),
+        Some((4_096, 0.42)),
+        "workflow compact 预算必须使用模型实际窗口与配置阈值"
+    );
+    assert!(*captured.compact_llm.lock().unwrap());
+}

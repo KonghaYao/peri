@@ -1,12 +1,43 @@
 //! Lifecycle adapters and creation/resume intent for the Agent-owned factory.
 use crate::tool_search::ExecuteExtraToolResolver;
 use peri_acp_types::session_resources::SessionResources;
+use peri_agent::agent::{CompactConfig, ContextBudget};
 use peri_agent::messages::BaseMessage;
 use peri_agent::session::subagent::{
-    SessionFactory, SubagentLlmSource, SubagentResumeConfig, SubagentSpawnConfig, SubagentSpawned,
+    SessionFactory, SubagentHost, SubagentLlmSource, SubagentResumeConfig, SubagentSpawnConfig,
+    SubagentSpawned,
 };
 use peri_agent::tools::BaseTool;
 use std::sync::Arc;
+
+/// 从父/宿主继承 compact 策略：子模型窗口优先，未知时回退宿主窗口；
+/// 预算阈值与主路径同源（配置阈值，不在此处另设常量）。
+fn inherited_compact(
+    host: &SubagentHost,
+    llm: &SubagentLlmSource,
+) -> (
+    Option<CompactConfig>,
+    Option<ContextBudget>,
+    Option<Arc<dyn peri_model::Model>>,
+) {
+    let compact_config = host.compact_config.clone();
+    let context_budget = llm
+        .context_window()
+        .or(host.context_window)
+        .filter(|window| *window > 0)
+        .map(|window| {
+            let budget = ContextBudget::new(window);
+            match &compact_config {
+                Some(config) => budget.with_async_compact_threshold(config.async_compact_threshold),
+                None => budget,
+            }
+        });
+    let compact_llm = host
+        .compact_llm
+        .clone()
+        .or_else(|| compact_config.as_ref().map(|_| llm.model_handle()));
+    (compact_config, context_budget, compact_llm)
+}
 
 impl super::SubAgentTool {
     /// 组装 [`SubagentSpawnConfig`](peri_agent::session::subagent::SubagentSpawnConfig) 的公共部分（父侧通道 + 意图骨架）。
@@ -28,6 +59,7 @@ impl super::SubAgentTool {
         parent_tool_call_id: Option<String>,
     ) -> SubagentSpawnConfig {
         let host = self.host();
+        let (compact_config, context_budget, compact_llm) = inherited_compact(&host, &llm);
         let inherited_filter = Arc::clone(&self.inherited_tool_filter);
         let tool_filter =
             Arc::new(move |tool: &dyn BaseTool| inherited_filter(tool) && tool_filter(tool));
@@ -45,9 +77,9 @@ impl super::SubAgentTool {
             tool_filter,
             system_prompt,
             tool_invocation_resolver: Some(Arc::new(ExecuteExtraToolResolver::default())),
-            compact_config: None,
-            context_budget: None,
-            compact_llm: None,
+            compact_config,
+            context_budget,
+            compact_llm,
             session_resources: host.session_resources.clone(),
             event_handler: self.event_handler.clone(),
             bg_event_sender: host.bg_event_sender.clone(),
@@ -81,7 +113,7 @@ impl super::SubAgentTool {
         SessionFactory::spawn_subagent(parent.as_ref(), config).await
     }
     /// 组装 [`SubagentResumeConfig`](peri_agent::session::subagent::SubagentResumeConfig) 公共部分（通道段逐字段对照
-    /// [`Self::spawn_config_base`]：compact_config / context_budget / compact_llm 恒 None 与 spawn 一致；
+    /// [`Self::spawn_config_base`]：compact 配置同样从宿主继承，子模型窗口优先；
     /// `tool_invocation_resolver: Some(ExecuteExtraToolResolver::default())`
     /// 显式设置保持包装层语义，R2 补充）。
     ///
@@ -101,6 +133,7 @@ impl super::SubAgentTool {
         parent_tool_call_id: Option<String>,
     ) -> SubagentResumeConfig {
         let host = self.host();
+        let (compact_config, context_budget, compact_llm) = inherited_compact(&host, &llm);
         let inherited_filter = Arc::clone(&self.inherited_tool_filter);
         let tool_filter =
             Arc::new(move |tool: &dyn BaseTool| inherited_filter(tool) && tool_filter(tool));
@@ -114,9 +147,9 @@ impl super::SubAgentTool {
             tools,
             tool_filter,
             tool_invocation_resolver: Some(Arc::new(ExecuteExtraToolResolver::default())),
-            compact_config: None,
-            context_budget: None,
-            compact_llm: None,
+            compact_config,
+            context_budget,
+            compact_llm,
             session_resources,
             event_handler: self.event_handler.clone(),
             bg_event_sender: host.bg_event_sender.clone(),

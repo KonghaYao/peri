@@ -923,6 +923,10 @@ mod sections_parity_test;
 mod session_isolation_test;
 #[path = "tool_test/subagent_approval_scope_test.rs"]
 mod subagent_approval_scope_test;
+#[path = "tool_test/subagent_compact_fixture.rs"]
+mod subagent_compact_fixture;
+#[path = "tool_test/subagent_compact_test.rs"]
+mod subagent_compact_test;
 
 #[path = "tool_test/mcp_activation_owner_test.rs"]
 mod mcp_activation_owner_test;
