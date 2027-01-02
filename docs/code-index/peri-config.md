@@ -37,9 +37,9 @@ fallback。纯 resolver 只使用输入值；system 管发布和更新。模块�
 | MCP 基础配置 | `mcp.rs`：`global_mcp_path`、`parse_project`、`resolve_from_files`、`validate_config`、`server_config_hash` | 全局 `.mcp.json` 与 `{cwd}/.mcp.json` 同用 `.mcp.json` schema；global/plugin/project 合并、插件手动去重、typed 准入与 cache 关闭优先；全局文件路径为 settings sibling |
 | Builtin 环境策略 | `mcp.rs`：`builtin_enabled` | `PERI_MCP_BUILTIN` 解释规则归 core；builtin adapter 只采集 env，不复制规则 |
 | 快照中的插件/普通/bare 投影 | `system.rs`：`mcp_with_plugins`、`bare_mcp`、`cache_policy`、`builtin_mcp_enabled` | 从冻结原始输入派生；插件发现和执行展开留在 middleware |
-| Langfuse 基础键 | `observability/langfuse_config.rs`：`LangfuseConfig`、`resolve`、`ENVIRONMENT_KEYS`、`LangfuseCompression`、`ConfigValueSource` | 旧键保持 clamp/忽略非法值语义，`batch_max_event_bytes` 默认 4 MiB；Debug 保留原始配置；`ENVIRONMENT_KEYS` 由本模块与 `observability_spool` 的常量拼入，不在别处维护第二份清单；trace 级 `metadata`/`tags` 只有 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 两个环境入口（settings 无同名键）：metadata 须为 JSON 对象，非法即整体拒绝且不回显原值，tags 逗号分隔、去空白、丢空段 |
-| Langfuse spool/编码/预算键 | `observability_spool.rs`：`SPOOL_ENABLED`…`SHUTDOWN_GRACE_SECS`、逐键解析与 `resolve` | spool 键逐键选胜出来源（env > `langfuse.*` settings > default），布尔/压缩/非零十进制规则见[环境变量表](../standards/environment-variables.md)；胜出值非法返回 `LangfuseConfigError`，不回退默认；跨键约束（阈值、块大小与预算）归客户端构造期校验 |
-| Langfuse 配置错误 | `observability/langfuse_config.rs`：`LangfuseConfigError::Invalid { key, origin, reason }`；`assembly.rs::resolve` | 错误只带键名、来源与原因，不带原值；按来源映射为 `ConfigurationError::InvalidInput`（settings→GlobalFile，env→Environment），拒绝整份快照的发布 |
+| Langfuse 基础键 | `observability/langfuse_config.rs`：`LangfuseConfig`、`resolve`、`ENVIRONMENT_KEYS`、`LangfuseCompression`、`ConfigValueSource` | 旧键保持 clamp/忽略非法值语义，`batch_max_event_bytes` 默认 4 MiB；Debug 保留原始配置；`ENVIRONMENT_KEYS` 由本模块与 `observability_spool` 的常量拼入，不在别处维护第二份清单；trace 级 `metadata`/`tags` 只有 `LANGFUSE_METADATA`/`LANGFUSE_TAGS` 两个环境入口（settings 无同名键）：metadata 须为 JSON 对象，非法时回退空 metadata 并记录含键名/来源/原因且不回显原值的结构化 warn，不使快照失败，tags 逗号分隔、去空白、丢空段 |
+| Langfuse spool/编码/预算键 | `observability_spool.rs`：`SPOOL_ENABLED`…`SHUTDOWN_GRACE_SECS`、逐键解析与 `resolve` | spool 键逐键选胜出来源（env > `langfuse.*` settings > default），布尔/压缩/非零十进制规则见[环境变量表](../standards/environment-variables.md)；胜出值非法记录键名/来源/静态原因且不回显原值的结构化 warn，并回退默认值（不使快照失败）；跨键约束（阈值、块大小与预算）归客户端构造期校验 |
+| Langfuse 配置错误 | `observability/langfuse_config.rs`：`LangfuseConfigError::Invalid { key, origin, reason }`；`assembly.rs::resolve` | 错误只带键名、来源与原因，不带原值；按来源映射为 `ConfigurationError::InvalidInput`（settings→GlobalFile，env→Environment）。类型与映射保留（注释说明当前恒为 `Ok`），langfuse 单键非法值改为告警并回退默认，不再拒绝整份快照 |
 | TUI | `ui/tui_config.rs`：`TuiConfig::{from_extra,sync_to_extra}` | UI 默认值、typed 字段和 extra 保存规则；视图状态留在 TUI |
 
 ## 更新接纳边界
@@ -89,7 +89,7 @@ fallback。纯 resolver 只使用输入值；system 管发布和更新。模块�
   `mcp_test.rs` 覆盖 `global_mcp_path` 与 settings 旧字段忽略。
 - `mcp_global_write_test.rs`：全局 `.mcp.json` 单项安装/更新/卸载、未知键与 `x-registry` 保留、重复/缺失/损坏/保留名校验；`system_test/mcp_global_write.rs` 覆盖 CAS 与 `mcpRegistries` 事务隔离。
 - `mcp_redact_test.rs`：配置环境变量/header/URL userinfo/Bearer 脱敏与文本截断。
-- `observability_spool_test.rs`、`assembly_test.rs`：全部键逐项与默认、新键胜出来源与归一化、非法胜出值拒绝快照并保留来源定位、禁用 spool 不改动既有文件。
+- `observability_spool_test.rs`、`assembly_test.rs`：全部键逐项与默认、新键胜出来源与归一化、非法胜出值回退默认并记录键名/来源/原因且不回显原值、禁用 spool 不改动既有文件。
 - `mcp-packages/config/src/cas_test.rs`：missing/empty 区分、冲突、并发 CAS 与 wire。
 
 典型命令：`cargo test -p peri-config --lib -- mcp`、`cargo test -p peri-config --lib -- system::tests`。

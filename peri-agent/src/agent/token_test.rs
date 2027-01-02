@@ -914,17 +914,6 @@ fn test_reset_keeps_suffix_estimate_and_consumed_pressure_sample() {
 }
 
 #[test]
-fn test_resident_budget_hysteresis_requires_growth_above_previous_high_water() {
-    let mut tracker = TokenTracker::default();
-    assert!(tracker.should_trigger_resident_budget(1_000, 100));
-    assert!(!tracker.should_trigger_resident_budget(300, 100));
-    assert!(!tracker.should_trigger_resident_budget(1_000, 100));
-    assert!(tracker.should_trigger_resident_budget(1_001, 100));
-    assert!(!tracker.should_trigger_resident_budget(50, 100));
-    assert!(tracker.should_trigger_resident_budget(101, 100));
-}
-
-#[test]
 fn test_pressure_sample_generations_and_reset_are_monotonic() {
     let mut tracker = TokenTracker::default();
     tracker.accumulate(&make_usage(196_000, 100, None, None));

@@ -183,6 +183,9 @@ pub struct BridgeState {
     /// observation assigns `None`, preventing a stale earlier sample from
     /// surviving to `TurnDone`.
     pub pending_cache_usage: Option<CacheUsageSample>,
+    /// Low cache-coverage warning is emitted at most once per session.
+    /// In-memory only; cleared on session switch/load reset, not on turn boundaries.
+    pub(crate) cache_coverage_warned: bool,
     pub(crate) publication_intent: PublicationIntent,
     pub(crate) folded_history: fold::FoldedHistory,
 }

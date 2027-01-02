@@ -559,11 +559,10 @@ pub(crate) fn validate_rivet_endpoint(
 
 /// Accept a literal service address only when it cannot be a public host.
 ///
-/// Shared by the Rivet engine endpoint and the opted-in non-loopback sandbox
-/// service (`label` names the service in the error). A domain is accepted without
-/// resolution: refusing it would either require DNS at parse time or reject
-/// every deployment using an internal name. The documented contract puts that
-/// guarantee on the deployment.
+/// Used by the Rivet engine endpoint (`label` names the service in the error).
+/// A domain is accepted without resolution: refusing it would either require
+/// DNS at parse time or reject every deployment using an internal name. The
+/// documented contract puts that guarantee on the deployment.
 fn ensure_private_service_host(
     url: &Url,
     variable: &'static str,
@@ -677,12 +676,10 @@ pub(crate) fn is_loopback_endpoint(url: &Url) -> bool {
 /// Loopback HTTP (`127.0.0.0/8`, `::1`, `localhost`) with an explicit port is
 /// the default shape and needs no opt-in. A non-loopback host is only accepted
 /// with [`SANDBOX_ALLOW_NON_LOOPBACK_ENV`] (the compose network addresses the
-/// sandbox service by name); it must still be plaintext `http` with an explicit
-/// port, no userinfo/query/fragment, and a loopback, RFC1918, ULA or link-local
-/// literal or a DNS name. `0.0.0.0`, `::` and public literals are rejected: the
-/// outer Bearer token rides on every request. A non-loopback URL additionally
-/// requires that token, which `bootstrap` enforces because the value is resolved
-/// there.
+/// sandbox service by name); the operator owns host validation there, while the
+/// shape rules still apply: plaintext `http`, explicit port, and no
+/// userinfo/query/fragment. A non-loopback URL additionally requires the outer
+/// Bearer token, which `bootstrap` enforces because the value is resolved there.
 pub(crate) fn validate_sandbox_url(
     value: &str,
     variable: &'static str,
@@ -708,22 +705,16 @@ pub(crate) fn validate_sandbox_url(
             "query and fragment are not allowed",
         ));
     }
-    if !is_loopback_endpoint(&url) {
-        if !allow_non_loopback {
-            return Err(ConfigError::invalid(
-                variable,
-                format!(
-                    "host must be loopback (127.0.0.0/8, ::1 or localhost); set \
-                     {SANDBOX_ALLOW_NON_LOOPBACK_ENV}=1 only on a trusted internal network, \
-                     because the outer Bearer token is the only authentication the sandbox \
-                     service verifies"
-                ),
-            ));
-        }
-        // An opted-in deployment still cannot name an address that nothing can
-        // dial (`0.0.0.0`, `::`) or a public host: the outer token travels on
-        // every request.
-        ensure_private_service_host(&url, variable, "sandbox service")?;
+    if !is_loopback_endpoint(&url) && !allow_non_loopback {
+        return Err(ConfigError::invalid(
+            variable,
+            format!(
+                "host must be loopback (127.0.0.0/8, ::1 or localhost); set \
+                 {SANDBOX_ALLOW_NON_LOOPBACK_ENV}=1 only on a trusted internal network, \
+                 because the outer Bearer token is the only authentication the sandbox \
+                 service verifies"
+            ),
+        ));
     }
     // `Url::port()` reports `None` for a written default port (`:80`), so ask
     // the raw authority the same way the engine endpoint does.

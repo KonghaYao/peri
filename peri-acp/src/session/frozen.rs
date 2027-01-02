@@ -35,12 +35,10 @@ impl SessionManager {
             .map(|(key, body)| (key, Arc::from(body)))
             .collect();
         let collected = build_collected_sections(state, None, language.as_deref());
+        // 非法覆盖仅移除自身并回落内置段，单个工作区段落被拒不得使整份刷新失败。
         let rejected =
             crate::prompt::section_validation::sanitize_section_overrides(state, &collected);
-        if !rejected.is_empty() {
-            crate::prompt::section_validation::log_rejections(&rejected);
-            return Err("workspace section rejected".into());
-        }
+        crate::prompt::section_validation::log_rejections(&rejected);
         let template = crate::prompt::PromptTemplate::new(state, &collected);
         context.date = Arc::from(
             peri_time::calendar_date(

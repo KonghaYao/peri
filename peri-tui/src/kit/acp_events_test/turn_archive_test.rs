@@ -35,6 +35,7 @@ fn test_two_turn_done_accumulates_committed() {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -107,6 +108,7 @@ fn test_turndone_archives_assistant_to_committed() {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -170,6 +172,7 @@ fn test_turn_interrupted_empty_skips_archive() {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -224,6 +227,7 @@ fn test_turn_done_clears_last_submitted_text() {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -297,7 +301,7 @@ fn test_turn_done_archives_orphan_tool_not_running() {
 
 #[test]
 #[serial]
-fn test_cache_coverage_uses_latest_sample_once_and_commits_with_turn() {
+fn test_cache_coverage_warns_once_per_session_and_commits_with_turn() {
     let mut state = super::make_fold_test_state();
     super::dispatch_and_notify(
         &mut state,
@@ -334,15 +338,36 @@ fn test_cache_coverage_uses_latest_sample_once_and_commits_with_turn() {
         .collect();
     assert_eq!(
         notes.len(),
-        4,
-        "each root usage_update should warn when coverage < 80%"
+        1,
+        "low coverage should warn at most once per session"
     );
-    assert!(notes[3].contains("70000"));
-    assert!(notes[3].contains("104478"));
-    assert!(notes[3].contains("34478"));
-    assert!(notes[3].contains("chatcmpl-cache"));
+    assert!(notes[0].contains("70000"));
+    assert!(notes[0].contains("100000"));
+    assert!(notes[0].contains("30000"));
+    assert!(notes[0].contains("chatcmpl-cache"));
     assert!(state.current_turn.is_empty());
     assert!(state.pending_cache_usage.is_none());
+    assert!(state.cache_coverage_warned);
+
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CacheUsageUpdated(Some(CacheUsageSample {
+            input_tokens: 100_000,
+            cached_tokens: 10_000,
+            request_id: Some("second-turn".into()),
+        })),
+    );
+    turn::handle_turn_done(&mut state);
+    assert_eq!(
+        state
+            .committed
+            .iter()
+            .filter(|vm| matches!(vm, TuiRenderUnit::TuiSystemNote(_)))
+            .count(),
+        1,
+        "TurnDone must not re-arm the once-per-session warning"
+    );
+    assert!(state.cache_coverage_warned);
 }
 
 #[test]

@@ -290,7 +290,7 @@ re-export，`persistence.rs` 维护 revision 保存；`tui_config.rs` 只 re-exp
 | 通知消费与状态发布 | kit/acp_notifier/notifier.rs | `spawn_kit_notifier_with_client` / `forward_notification` / `handle_session_update` / `convert_agent_event`；commands/plan/spinner/context 保持同步发布后送 bridge，reverse 投递失败按 owner 结算；notifier→bridge 通道有界（4096），发送 `await` 承受背压，receiver 关闭即停止；transport 关闭复位 loading + 断连提示 |
 | 通知契约测试 | `kit/acp_notifier_test.rs`、`acp_notifier_agent_test.rs`、`acp_notifier_lifecycle_test.rs`、`acp_notifier_projection_test.rs`、`acp_notifier_interaction_test.rs` | 分离标准流式消息、Agent DTO、transport 生命周期、commands/usage/plan 投影与交互 envelope；统一过滤 `kit::acp_notifier::`，忽略事件以有序 barrier 证明已消费，不以短暂无消息或通道关闭作通过证据 |
 | 标准 session/update 解码 | kit/acp_notifier/session_update.rs | `decode_commands` / `decode_stream_update` / `StreamUpdate`；纯解析返回事件及可选 spinner 计数；root 缺省 cacheReadTokens 只更新进度并保留旧 sample，显式零值在 input>0 时替换为零样本，字段可用但 input=0 或 cached>input 时清空；auxiliary/replay 不更新父 sample |
-| Cache coverage 提示 | kit/acp_events/turn.rs | `handle_cache_usage_updated` / `inject_cache_coverage_warning_if_needed` / `handle_turn_done`；配置开启时每次 root sample 在 0<cached/input<0.8 时即时注入提示，TurnDone 清 pending，不补发或撤销提示；wire 契约在 acp_notifier_projection_test.rs，逐次提示在 acp_events_test/turn_archive_test.rs |
+| Cache coverage 提示 | kit/acp_events/turn.rs | `handle_cache_usage_updated` / `inject_cache_coverage_warning_if_needed` / `handle_turn_done`；配置开启时每会话最多一次：首个有效 root sample 在 0<cached/input<0.8 时即时注入提示，会话切换/加载重置换位清空，TurnDone/TurnSuspended 保留标记；TurnDone 仍清 pending，不补发或撤销提示；wire 契约在 acp_notifier_projection_test.rs，单次提示测试在 acp_events_test/turn_archive_test.rs（test_cache_coverage_warns_once_per_session_and_commits_with_turn） |
 | Agent DTO 与 reverse wire | kit/acp_notifier/{agent_event,interaction}.rs | `decode_agent_event`；`handle_elicitation` / `handle_request_permission` / `parse_elicitation_questions`；reverse 将 owner、request ID、payload 封装为同一 envelope 后投递；线缆解码消费 `step_committed` / `attempt_suspended`（`StepCommitted`、`AttemptSuspended`，后者映射到视图事件 `TurnSuspended`），`suspendedTurnId` 的值取真实 AttemptId；视图名保留 |
 | 状态桥 | kit/acp_bridge.rs | `spawn_acp_bridge`：interaction 经 `AcpTuiClient::publish_if_owned` 后才同步写 UI；普通事件维护 `BridgeState` 并检测 BRIDGE_RESET_COUNTER |
 | 事件分派 | kit/acp_events/bridge_state.rs | `dispatch_and_notify`；`SessionPhase`/`BridgeState`；`BridgeState.window` 与 `HISTORY_WINDOW_*` atoms |
@@ -387,7 +387,7 @@ TUI 生产时间入口统一经 `peri-time`：`kit/entry.rs` 的每日主题以�
 
 - ARC-BOUNDARY-001：TUI 交互主路径经 ACP transport；不得从 TUI 直驱 Agent/Middleware 运行时
 - ARC-EVENT-001：事件链路单事实源 Agent →(ACP 映射) → TUI；新增事件须覆盖发射、映射与消费；终止事件必须使客户端离开 loading
-- Cache coverage 用户现场验收仍在进行（对应 GitHub #114）；当前 wire 与逐样本提示契约见 ARC-EVENT-001。
+- Cache coverage 用户现场验收仍在进行（对应 GitHub #114）；当前 wire 与每会话最多一次提示契约见 ARC-EVENT-001。
 - ARC-KEEPGOING-001：空白 user prompt（`MessageContent::is_empty()` 判空）是「继续跑 loop」指令，唯一生产者是 TUI keepgoing 按钮；空历史 + 空白 prompt 时服务端短路且必须 push_done
 - ARC-CANCEL-001：cancel 按 (session_id, turn_id, attempt_id) 三元组定位；TUI 只经 ACP 发送 cancel，幂等判定与终态归 Agent 层
 - ARC-HITL-001：Permission 与 AskUser 独立能力；TUI reverse interaction 由 semantic owner registry、operation gate、prompt/transition leases 与 token-aware UI terminalization 共同 first-claim

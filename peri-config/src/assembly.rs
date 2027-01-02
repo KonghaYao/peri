@@ -222,8 +222,7 @@ pub(crate) fn resolve(
                 domain: "provider",
             }
         })?;
-    // 新观测键的胜出值非法时拒绝整个快照，并按实际来源定位：settings 来自 global 文档，
-    // 环境来自具名变量本身。
+    // 观测键逐键降级、当前不会返回错误；保留来源映射以防未来可失败的观测解析。
     let observability = observability::resolve(&global, &inputs.environment).map_err(|error| {
         let source_identity = match &error {
             observability::LangfuseConfigError::Invalid { key, origin, .. } => match origin {

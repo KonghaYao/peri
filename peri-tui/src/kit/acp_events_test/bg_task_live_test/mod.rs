@@ -79,6 +79,7 @@ fn make_state() -> BridgeState {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),

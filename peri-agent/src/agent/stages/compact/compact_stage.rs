@@ -59,10 +59,10 @@ pub(super) fn current_over_budget(ctx: &StageContext) -> bool {
     tokens > available
 }
 
-/// 比例阈值触发：固定请求前缀本身已越过阈值（常见于小窗口冻结 system +
-/// 工具定义）时压不回阈值以下，交由硬顶预算触发。压缩后估算仍高于阈值
-/// 不暂停比例触发，同一个压力样本由 settled/样本去重保证只调度一次；新的
-/// 正增长会再次触发并在 65% 继续压缩，直到真实估算回落。
+/// 比例阈值触发：估算达到阈值即触发，不因固定请求前缀（含小窗口冻结 system +
+/// 工具定义）已越过阈值而推迟到硬顶。压缩后估算仍高于阈值不暂停比例触发，
+/// 同一个压力样本由 settled/样本去重保证只调度一次；新的正增长会再次触发并
+/// 在 65% 继续压缩，直到真实估算回落。
 fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> bool {
     let Some(threshold) = threshold_tokens(ctx, config) else {
         return false;
@@ -71,7 +71,7 @@ fn threshold_due(ctx: &StageContext, config: &CompactConfig, tokens: u64) -> boo
         // 显式 0 阈值保留「有压力即触发」的强制语义。
         return tokens > 0;
     }
-    tokens >= threshold && context_pressure::fixed_prefix_tokens(ctx) < threshold
+    tokens >= threshold
 }
 
 /// Recovery annotations are rebuilt after tool permissions are pinned. They
@@ -211,18 +211,10 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
         };
     }
     let due = threshold_due(ctx, config, tokens);
-    let resident = !due && !over && config.max_resident_history_bytes > 0 && {
-        let active_own_bytes = ctx.session.transcript.read().active_own_reserved_bytes() as u64;
-        ctx.compact
-            .token_tracker
-            .write()
-            .should_trigger_resident_budget(active_own_bytes, config.max_resident_history_bytes)
-    };
+    let resident = !due && !over && resident_over_budget(ctx, config);
     // 背压：已有在途摘要且当前上下文仍触发压缩时，让出等待发布，避免摘要
     // 生成期间继续发起新请求把新增内容带入发布后的尾部。
-    if ctx.compact.pending_compact.has_job()
-        && (over || due || resident || resident_over_budget(ctx, config))
-    {
+    if ctx.compact.pending_compact.has_job() && (over || due || resident) {
         let reason = if over {
             CompactReason::Over
         } else if due {

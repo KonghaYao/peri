@@ -214,6 +214,7 @@ fn synthetic_scheduler_state() -> BridgeState {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -415,6 +416,7 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     state.last_prompt_generation = 0;
     state.current_request_id = None;
     state.pending_cache_usage = None;
+    state.cache_coverage_warned = false;
     state.phase = SessionPhase::Idle;
     state.popup_kind = None;
     state.last_submitted_text = None;
@@ -526,6 +528,7 @@ fn spawn_acp_bridge_inner(
             last_prompt_generation: 0,
             current_request_id: None,
             pending_cache_usage: None,
+            cache_coverage_warned: false,
             publication_intent: Default::default(),
             folded_history: Default::default(),
             window: crate::kit::history_window::HistoryWindow::new(

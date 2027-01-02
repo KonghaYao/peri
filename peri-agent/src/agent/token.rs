@@ -59,9 +59,6 @@ pub struct TokenTracker {
     pending_input_estimate: Option<u64>,
     #[serde(skip)]
     view_growth_generation: u64,
-    /// 上次驻留预算触发时的活跃 own 字节水位；用于避免在只读增长下空转触发。
-    #[serde(skip)]
-    resident_high_water_bytes: Option<u64>,
 }
 
 impl TokenTracker {
@@ -228,30 +225,6 @@ impl TokenTracker {
         self.settled_compaction_sample == Some(self.pressure_generations())
     }
 
-    /// 驻留预算门控：只应由调用方传入可回收的活跃 own 字节。
-    /// 超限触发并记录水位；之后必须超过上次触发水位才会再次触发（滞后），
-    /// 落到预算以内则清空水位。
-    pub(crate) fn should_trigger_resident_budget(
-        &mut self,
-        active_own_bytes: u64,
-        limit: u64,
-    ) -> bool {
-        if limit == 0 {
-            return false;
-        }
-        if active_own_bytes <= limit {
-            self.resident_high_water_bytes = None;
-            return false;
-        }
-        match self.resident_high_water_bytes {
-            Some(previous) if active_own_bytes <= previous => false,
-            _ => {
-                self.resident_high_water_bytes = Some(active_own_bytes);
-                true
-            }
-        }
-    }
-
     /// 重置 usage 计数，但保留单调 generation、已消费样本身份、视图基线与提示词后缀口径。
     ///
     /// 保留 `current_input_estimate` 与 `prompt_suffix_tokens` 使压缩发布后的
@@ -265,7 +238,6 @@ impl TokenTracker {
         let view_growth_generation = self.view_growth_generation;
         let current_input_estimate = self.current_input_estimate;
         let prompt_suffix_tokens = self.prompt_suffix_tokens;
-        let resident_high_water_bytes = self.resident_high_water_bytes;
         *self = Self {
             usage_generation,
             tool_growth_generation,
@@ -274,7 +246,6 @@ impl TokenTracker {
             view_growth_generation,
             current_input_estimate,
             prompt_suffix_tokens,
-            resident_high_water_bytes,
             ..Self::default()
         };
     }

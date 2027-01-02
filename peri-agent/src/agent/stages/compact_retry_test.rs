@@ -2273,7 +2273,7 @@ async fn default_threshold_compacts_at_sixty_five_percent_and_rearms_only_after_
 }
 
 #[tokio::test]
-async fn small_window_fixed_prompt_above_threshold_compacts_only_at_hard_limit() {
+async fn small_window_fixed_prompt_above_threshold_compacts_at_ratio_threshold() {
     const WINDOW: u32 = 32_000;
     const FIXED_PROMPT: u64 = 22_000; // ~69% of 32k: frozen system prompt + tool definitions
     let (_bound, mut ctx, _main, worker, _events) =
@@ -2293,33 +2293,13 @@ async fn small_window_fixed_prompt_above_threshold_compacts_only_at_hard_limit()
         .append(BaseMessage::ai("work ".repeat(400)));
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
-        0,
-        "fixed prompt already exceeds the 65% threshold; ratio trigger must not fire"
+        1,
+        "fixed prompt already exceeds the 65% threshold; ratio trigger must still fire"
     );
-    for index in 0..5 {
-        ctx.session
-            .transcript
-            .write()
-            .append(BaseMessage::human(format!(
-                "step {index} {}",
-                "y".repeat(1_000)
-            )));
-        assert!(!step(&ctx).await.unwrap());
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 0);
-    }
-
-    // Hard input budget: 32_000 - 32_000/25 = 30_720.
-    ctx.session
-        .transcript
-        .write()
-        .append(BaseMessage::ai("z".repeat(40_000)));
     assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
     let after = ctx
@@ -2336,29 +2316,49 @@ async fn small_window_fixed_prompt_above_threshold_compacts_only_at_hard_limit()
         after < 25_000,
         "after={after} must leave headroom under the hard budget instead of keeping a 6.4k tail"
     );
-    assert_eq!(ctx.session.transcript.read().visible_messages().len(), 1);
-
-    for _ in 0..5 {
-        ctx.session
-            .transcript
-            .write()
-            .append(BaseMessage::human("small follow-up"));
-        assert!(!step(&ctx).await.unwrap());
-        assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 2, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
     }
+
+    // 新增正增长重新激活比例触发，并再次压回阈值以下。
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("small follow-up"));
+    assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < 25_000,
+        "after={after} must drop below the ratio budget"
+    );
+
+    // Hard input budget: 32_000 - 32_000/25 = 30_720.
     ctx.session
         .transcript
         .write()
         .append(BaseMessage::ai("w".repeat(40_000)));
     assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
-        .await
-        .unwrap();
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
 }
 
 #[tokio::test]
-async fn small_window_fixed_prompt_main_turn_completes_without_compaction() {
+async fn small_window_fixed_prompt_main_turn_compacts_and_completes() {
     let (_bound, mut ctx, main, worker, _events) =
         make_scenario_with_fixed_prompt(0, false, 22_000).await;
     ctx.compact.context_budget = Some(ContextBudget::new(32_000));
@@ -2371,14 +2371,14 @@ async fn small_window_fixed_prompt_main_turn_completes_without_compaction() {
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
-        0,
-        "ratio compaction stays disabled while the fixed prompt exceeds the threshold"
+        2,
+        "fixed prompt above the threshold compacts once before each request"
     );
     assert_eq!(main.requests.lock().len(), 2);
 }
 
 #[tokio::test]
-async fn parallel_tool_batch_on_32k_with_fixed_prompt_compacts_once_and_resumes() {
+async fn parallel_tool_batch_on_32k_with_fixed_prompt_compacts_and_resumes() {
     let (_bound, mut ctx, main, worker, _events) =
         make_scenario_with_fixed_prompt(0, false, 22_000).await;
     ctx.compact.context_budget = Some(ContextBudget::new(32_000));
@@ -2394,7 +2394,11 @@ async fn parallel_tool_batch_on_32k_with_fixed_prompt_compacts_once_and_resumes(
     .await
     .expect("32k fixed-prompt compaction must converge without rescheduling forever");
     assert!(matches!(result, LoopResult::Completed), "{result:?}");
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        2,
+        "hard-cap compaction plus one ratio re-trigger from the new usage and tool growth"
+    );
     let after = ctx
         .compact
         .token_tracker
@@ -3116,7 +3120,7 @@ fn summary_request_target(request: &ModelRequest) -> u32 {
 }
 
 #[tokio::test]
-async fn first_reason_check_counts_pinned_prompt_suffix_in_fixed_prefix() {
+async fn pinned_prompt_suffix_above_threshold_still_triggers_ratio_compaction() {
     const WINDOW: u32 = 32_000;
     const FIXED_BASE: u64 = 19_000;
     const PINNED_SUFFIX: u64 = 2_000;
@@ -3144,14 +3148,19 @@ async fn first_reason_check_counts_pinned_prompt_suffix_in_fixed_prefix() {
         fixed >= threshold,
         "fixed prefix {fixed} must include base {FIXED_BASE} + pinned suffix {PINNED_SUFFIX}"
     );
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("original task"));
     worker.paused.store(true, Ordering::SeqCst);
     assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
     assert_eq!(
         worker.calls.load(Ordering::SeqCst),
-        0,
-        "fixed prefix 19k + pinned suffix 2k >= 20,800 must not trigger proportional compaction"
+        1,
+        "fixed prefix 19k + pinned suffix 2k >= 20,800 must trigger proportional compaction"
     );
-    assert!(!ctx.compact.pending_compact.has_job());
+    assert!(ctx.compact.pending_compact.has_job());
 
     // 硬顶仍触发压缩：超过 30,720 的输入不会被比例暂停挡掉。
     ctx.session
@@ -3159,7 +3168,6 @@ async fn first_reason_check_counts_pinned_prompt_suffix_in_fixed_prefix() {
         .write()
         .append(BaseMessage::ai("z".repeat(40_000)));
     assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
-    wait_entered(&worker).await;
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
 }
 
@@ -3263,16 +3271,17 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
     }
     assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
 
-    // 一批 4.5k 工具增长后仍低于硬顶，可进入下一次请求。
+    // 新增 4.5k 工具增长仍低于硬顶，但越过 65% 比例阈值，会调度比例压缩。
     ctx.session
         .transcript
         .write()
         .append(BaseMessage::human("tool growth ".repeat(1_500)));
     assert!(
         !step(&ctx).await.unwrap(),
-        "4.5k growth under hard cap must not schedule another compact"
+        "growth above the ratio threshold must schedule proportional compaction"
     );
-    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 4);
     let grown = ctx
         .compact
         .token_tracker
@@ -3280,7 +3289,27 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
         .estimated_context_tokens()
         .unwrap();
     assert!(grown < HARD_CAP, "grown={grown} must stay below {HARD_CAP}");
-    super::admit_final_request(&ctx, grown).expect("grown request must fit without yielding");
+    assert!(
+        matches!(
+            super::admit_final_request(&ctx, grown),
+            Err(AgentError::CompactPending)
+        ),
+        "pending proportional compaction must yield the grown request"
+    );
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let settled = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        settled <= 25_000,
+        "settled={settled} must return to <= ~78% of 32k"
+    );
+    super::admit_final_request(&ctx, settled)
+        .expect("settled request below the hard cap must be admitted");
 }
 
 #[tokio::test]
@@ -3970,6 +3999,12 @@ async fn small_window_32k_parallel_read_batch_survives_hard_cap_compaction_and_a
     let (_bound, mut ctx, _main, worker, _events) =
         make_scenario_with_fixed_prompt(0, false, FIXED).await;
     ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    // 固定前缀已超过 65% 阈值；关闭比例重触发，只验证硬顶压缩后的尾部保留与 Edit 恢复。
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .async_compact_threshold = 1.0;
     worker.output_limit.store(32_000, Ordering::SeqCst);
     // e2e 量级摘要：5,270 chars ≈ 1,318 tokens。
     worker.summary_chars.store(5_270, Ordering::SeqCst);
@@ -3982,7 +4017,7 @@ async fn small_window_32k_parallel_read_batch_survives_hard_cap_compaction_and_a
         .transcript
         .write()
         .append(BaseMessage::ai("o".repeat(32_000)));
-    // 4 个并行 Read 结果共 9,200 chars ≈ 2,300 tokens，整段交换落在 4,540 尾部预算内。
+    // 4 个并行 Read 结果共 9,200 chars ≈ 2,300 tokens，整段交换应留在尾部预算内。
     let payloads: Vec<String> = (0..4)
         .map(|index| read_payload("t40", index, 2_300))
         .collect();
@@ -4095,6 +4130,12 @@ async fn small_window_32k_read_compact_rounds_keep_recent_tail_under_hard_cap() 
     let (_bound, mut ctx, _main, worker, _events) =
         make_scenario_with_fixed_prompt(0, false, FIXED).await;
     ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    // 固定前缀已超过 65% 阈值；关闭比例重触发，只验证逐轮硬顶压缩保留最近读取尾部。
+    ctx.compact
+        .compact_config
+        .as_mut()
+        .unwrap()
+        .async_compact_threshold = 1.0;
     worker.output_limit.store(32_000, Ordering::SeqCst);
     worker.summary_chars.store(5_270, Ordering::SeqCst);
     worker.paused.store(true, Ordering::SeqCst);

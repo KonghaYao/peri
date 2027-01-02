@@ -1,9 +1,9 @@
 //! 遥测 spool、内容编码与内存预算新键的解析与校验（契约 §6）。
 //!
 //! 新键逐键选择胜出来源：具名环境变量优先于 `langfuse.*` settings，两者都缺省时保留
-//! [`LangfuseConfig`] 的默认值。胜出值非法即返回结构化 [`LangfuseConfigError`]，既不
-//! 隐退回退到默认值，也不发布新配置快照；旧键的忽略/clamp 语义仍由
-//! [`super::resolve`] 保持，不经过本模块。
+//! [`LangfuseConfig`] 的默认值。胜出值非法时只记录一条含键名、来源与原因的结构化告警
+//! （不回显原值），该键回落到默认值，不阻断其余键与配置快照的发布；旧键的忽略/clamp
+//! 语义仍由 [`super::resolve`] 保持，不经过本模块。
 //!
 //! 跨键约束（阈值/块大小与预算的关系、并发上限）由 `langfuse-client` 的
 //! `TelemetryConfig::validate` 在构造期一次校验，本模块只做逐键规则。
@@ -106,6 +106,24 @@ fn invalid(
     }
 }
 
+/// 逐键非法值只告警并回退默认值；告警字段仅含键名、来源与静态原因。
+pub(super) fn warn_invalid(error: LangfuseConfigError) {
+    match error {
+        LangfuseConfigError::Invalid {
+            key,
+            origin,
+            reason,
+        } => {
+            tracing::warn!(
+                key,
+                origin = ?origin,
+                reason,
+                "config.observability: invalid langfuse value ignored; using default"
+            );
+        }
+    }
+}
+
 fn parse_bool(
     key: &'static str,
     origin: ConfigValueSource,
@@ -176,16 +194,19 @@ fn parse_usize(
     usize::try_from(value).map_err(|_| invalid(key, origin, REASON_RANGE))
 }
 
-/// 新键的默认值由 [`LangfuseConfig::default`] 提供；仅在胜出来源存在时改写。
+/// 新键的默认值由 [`LangfuseConfig::default`] 提供；仅在胜出来源存在且合法时改写。
 fn resolve_bool(
     environment: &BTreeMap<String, String>,
     settings: Option<&Value>,
     key: Key,
     default: bool,
-) -> Result<bool, LangfuseConfigError> {
+) -> bool {
     match winning(environment, settings, key) {
-        Some((origin, name, raw)) => parse_bool(name, origin, raw),
-        None => Ok(default),
+        Some((origin, name, raw)) => parse_bool(name, origin, raw).unwrap_or_else(|error| {
+            warn_invalid(error);
+            default
+        }),
+        None => default,
     }
 }
 
@@ -194,10 +215,13 @@ fn resolve_compression(
     settings: Option<&Value>,
     key: Key,
     default: LangfuseCompression,
-) -> Result<LangfuseCompression, LangfuseConfigError> {
+) -> LangfuseCompression {
     match winning(environment, settings, key) {
-        Some((origin, name, raw)) => parse_compression(name, origin, raw),
-        None => Ok(default),
+        Some((origin, name, raw)) => parse_compression(name, origin, raw).unwrap_or_else(|error| {
+            warn_invalid(error);
+            default
+        }),
+        None => default,
     }
 }
 
@@ -206,10 +230,13 @@ fn resolve_usize(
     settings: Option<&Value>,
     key: Key,
     default: usize,
-) -> Result<usize, LangfuseConfigError> {
+) -> usize {
     match winning(environment, settings, key) {
-        Some((origin, name, raw)) => parse_usize(name, origin, raw),
-        None => Ok(default),
+        Some((origin, name, raw)) => parse_usize(name, origin, raw).unwrap_or_else(|error| {
+            warn_invalid(error);
+            default
+        }),
+        None => default,
     }
 }
 
@@ -218,73 +245,74 @@ fn resolve_u64(
     settings: Option<&Value>,
     key: Key,
     default: u64,
-) -> Result<u64, LangfuseConfigError> {
+) -> u64 {
     match winning(environment, settings, key) {
-        Some((origin, name, raw)) => parse_u64(name, origin, raw),
-        None => Ok(default),
+        Some((origin, name, raw)) => parse_u64(name, origin, raw).unwrap_or_else(|error| {
+            warn_invalid(error);
+            default
+        }),
+        None => default,
     }
 }
 
 /// 解析 §6 的 11 个新键并写入 `config`。
 ///
-/// `settings` 是 `langfuse` 子对象（缺省或不是 JSON 对象时按缺省处理）。任一胜出值
-/// 非法时整个解析失败，调用方按来源拒绝该配置快照，不保留部分结果。
+/// `settings` 是 `langfuse` 子对象（缺省或不是 JSON 对象时按缺省处理）。每个键独立
+/// 解析：非法胜出值告警后保留该键默认值，其余键与快照发布不受影响。
 pub(super) fn resolve_into(
     config: &mut LangfuseConfig,
     settings: Option<&Value>,
     environment: &BTreeMap<String, String>,
-) -> Result<(), LangfuseConfigError> {
-    config.spool_enabled =
-        resolve_bool(environment, settings, SPOOL_ENABLED, config.spool_enabled)?;
+) {
+    config.spool_enabled = resolve_bool(environment, settings, SPOOL_ENABLED, config.spool_enabled);
     config.compression =
-        resolve_compression(environment, settings, COMPRESSION, config.compression)?;
+        resolve_compression(environment, settings, COMPRESSION, config.compression);
     config.input_spool_threshold_bytes = resolve_usize(
         environment,
         settings,
         INPUT_SPOOL_THRESHOLD_BYTES,
         config.input_spool_threshold_bytes,
-    )?;
+    );
     config.payload_memory_threshold_bytes = resolve_usize(
         environment,
         settings,
         PAYLOAD_MEMORY_THRESHOLD_BYTES,
         config.payload_memory_threshold_bytes,
-    )?;
+    );
     config.memory_budget_bytes = resolve_usize(
         environment,
         settings,
         MEMORY_BUDGET_BYTES,
         config.memory_budget_bytes,
-    )?;
+    );
     config.prepare_max_in_flight = resolve_usize(
         environment,
         settings,
         PREPARE_MAX_IN_FLIGHT,
         config.prepare_max_in_flight,
-    )?;
+    );
     config.stream_chunk_bytes = resolve_usize(
         environment,
         settings,
         STREAM_CHUNK_BYTES,
         config.stream_chunk_bytes,
-    )?;
+    );
     config.spool_quota_bytes = resolve_u64(
         environment,
         settings,
         SPOOL_QUOTA_BYTES,
         config.spool_quota_bytes,
-    )?;
+    );
     config.spool_ttl_secs =
-        resolve_u64(environment, settings, SPOOL_TTL_SECS, config.spool_ttl_secs)?;
+        resolve_u64(environment, settings, SPOOL_TTL_SECS, config.spool_ttl_secs);
     config.max_wire_bytes =
-        resolve_usize(environment, settings, MAX_WIRE_BYTES, config.max_wire_bytes)?;
+        resolve_usize(environment, settings, MAX_WIRE_BYTES, config.max_wire_bytes);
     config.shutdown_grace_secs = resolve_u64(
         environment,
         settings,
         SHUTDOWN_GRACE_SECS,
         config.shutdown_grace_secs,
-    )?;
-    Ok(())
+    );
 }
 
 #[cfg(test)]

@@ -112,6 +112,9 @@ fn inject_cache_coverage_warning_if_needed(
     sample: &crate::kit::acp_types::CacheUsageSample,
     show_warning: bool,
 ) {
+    if !show_warning || state.cache_coverage_warned {
+        return;
+    }
     if sample.input_tokens == 0
         || sample.cached_tokens == 0
         || sample.cached_tokens > sample.input_tokens
@@ -119,7 +122,8 @@ fn inject_cache_coverage_warning_if_needed(
         return;
     }
     let coverage = sample.cached_tokens as f64 / sample.input_tokens as f64;
-    if show_warning && coverage < 0.8 {
+    if coverage < 0.8 {
+        state.cache_coverage_warned = true;
         use fluent_bundle::FluentValue;
         let pct = (coverage * 100.0) as u64;
         let uncached = sample.input_tokens.saturating_sub(sample.cached_tokens);

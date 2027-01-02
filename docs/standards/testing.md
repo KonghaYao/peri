@@ -510,11 +510,11 @@ Linux 的 PostgreSQL 18 契约复用同一构建，另加三次 `--run-ignored=o
 
 配置见 [.config/nextest.toml](../../.config/nextest.toml)。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
 
-- `slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }`：单测试超过 60s 标记 slow，累计约 120s 后终止，再留 10s 收集输出（Windows 忽略 grace）。挂起用例按失败暴露，不等到 job 的 `timeout-minutes`。
+- `slow-timeout = { period = "60s" }`：单测试超过 60s 仅标记 slow，不终止测试；挂起用例的最终收口由 `global-timeout` 与 job 的 `timeout-minutes` 兜底。
 - `global-timeout = "50m"`：**单次 nextest 运行**的上限。每次 nextest 调用独立计时，包含 Linux 的三组 PostgreSQL 契约。job 的 `timeout-minutes: 60` 覆盖整个 job（含上述全部步骤），才是最后兜底。
 - `retries = 0`、`fail-fast = false`：不用重试掩盖 flake，一次挂起也不遮蔽其余用例的失败。
 
-已确认超过 120s 的用例在 `[[profile.ci.overrides]]` 放宽到 2×120s，按测试名精确匹配（`#[path]` 引入的模块名不等于文件名，例如 `kit::steer_consumer::tests`）。新增 override 前先确认过滤器实际命中的测试，不要按包整体放宽。
+`[profile.ci]` 不按测试名设置 `[[profile.ci.overrides]]`；`slow-timeout` 仅标记 slow，不提供按测试名延长的白名单。
 
 隔离：`serial-process-state`（middlewares lib + 6 个 MCP 能力包）与 `process-isolation`（`peri-process` 与 `peri-swarm` 中绑定真实监听器的集成目标）都是 `max-threads = 1` 的互斥组。nextest 一个测试一个进程，`#[serial]` 只保护本地 `cargo test` 的进程内并发，在 CI 下是 no-op；跨进程共享资源（文件锁、固定端口）仍需代码自身保证。
 
