@@ -91,15 +91,16 @@ fn test_history_v2_beta_defaults_false_and_accepts_override() {
 }
 
 #[test]
-fn removed_quest_mode_key_is_unknown_and_dropped() {
+fn removed_quest_mode_key_is_retired_and_dropped() {
     assert!(!is_known("quest-mode"));
+    assert!(super::is_retired("quest-mode"));
     assert!(peri_acp_types::beta_flags::find("quest-mode").is_none());
     let mut cfg = PeriConfig::default();
     cfg.config.betas.set("quest-mode", true);
     cfg.config.betas.validate();
     assert!(
         cfg.config.betas.is_default(),
-        "残留 quest-mode 必须作为未知键被剔除"
+        "残留 quest-mode 必须作为退役键被剔除"
     );
     assert!(from_merged(&cfg).is_empty());
 }
@@ -107,6 +108,8 @@ fn removed_quest_mode_key_is_unknown_and_dropped() {
 #[test]
 fn from_merged_ignores_retired_keys() {
     let merged = config_with(&[("kanban-v1", true), ("coordinator-v1", true)]);
+    assert!(super::is_retired("kanban-v1"));
+    assert!(super::is_retired("coordinator-v1"));
     let flags = from_merged(&merged);
     assert!(flags.is_empty());
 }

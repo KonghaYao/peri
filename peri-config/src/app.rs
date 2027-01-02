@@ -165,9 +165,9 @@ impl Profiles {
 
 /// `config.betas`：flag id → bool 的稀疏覆盖表（序列化形状即 `{"<id>": true}`）。
 ///
-/// 键必须在 ACP 注册表或本 crate 的 TUI 本地 beta 白名单内；未知键在解析后由
-/// [`Self::validate`] 从内存剔除并 warn（不进入快照、投影与面板），磁盘残留键在
-/// 下一次经权威保存路径写回时清理。值必须是 bool：非 bool 使该来源解析失败，
+/// 键必须在 ACP 注册表或本 crate 的 TUI 本地 beta 白名单内；已退役历史键静默剔除，
+/// 未知键在解析后由 [`Self::validate`] 从内存剔除并 warn（不进入快照、投影与面板），
+/// 磁盘残留键在下一次经权威保存路径写回时清理。值必须是 bool：非 bool 使该来源解析失败，
 /// 不静默降级。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(transparent)]
@@ -193,7 +193,9 @@ impl BetasConfig {
     pub(crate) fn validate(&mut self) {
         self.overrides.retain(|id, _| {
             let known = crate::betas::is_known(id);
-            if !known {
+            if !known && crate::betas::is_retired(id) {
+                tracing::debug!(flag = %id, "config.betas: retired flag id ignored");
+            } else if !known {
                 tracing::warn!(flag = %id, "config.betas: unknown flag id ignored");
             }
             known
