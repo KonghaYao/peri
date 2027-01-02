@@ -42,6 +42,23 @@ fn threshold_tokens(ctx: &StageContext, config: &CompactConfig) -> Option<u64> {
     Some((window as f64 * config.effective_async_compact_threshold()).ceil() as u64)
 }
 
+fn resident_over_budget(ctx: &StageContext, config: &CompactConfig) -> bool {
+    config.max_resident_history_bytes > 0
+        && ctx.session.transcript.read().active_own_reserved_bytes() as u64
+            > config.max_resident_history_bytes
+}
+
+/// 摘要失败被丢弃后复核当前是否仍超输入预算（用于决定继续请求还是暴露错误）。
+pub(super) fn current_over_budget(ctx: &StageContext) -> bool {
+    if ctx.compact.context_budget.is_some() {
+        if let Err(error) = context_pressure::refresh(ctx) {
+            tracing::warn!(%error, "pressure refresh failed after compact discard");
+        }
+    }
+    let (tokens, available) = pressure(ctx);
+    tokens > available
+}
+
 /// 比例阈值触发：固定请求前缀本身已越过阈值（常见于小窗口冻结 system +
 /// 工具定义）时压不回阈值以下，交由硬顶预算触发。压缩后估算仍高于阈值
 /// 不暂停比例触发，同一个压力样本由 settled/样本去重保证只调度一次；新的
@@ -74,20 +91,45 @@ pub(crate) fn admit_final_request(ctx: &StageContext, estimate: u64) -> AgentRes
             .unwrap_or(estimate)
             .max(estimate)
     };
-    if input_tokens <= available {
+    let over = input_tokens > available;
+    let config = ctx
+        .compact
+        .compact_config
+        .as_ref()
+        .filter(|c| c.async_compact_enabled);
+    let (due, resident) = config.map_or((false, false), |config| {
+        (
+            threshold_due(ctx, config, input_tokens),
+            resident_over_budget(ctx, config),
+        )
+    });
+    let pending_yield = ctx.compact.pending_compact.has_job() && (over || due || resident);
+    if !over && !pending_yield {
         return Ok(());
     }
     if ctx.session.turn.is_cancelled() {
         return Err(AgentError::Interrupted);
     }
+    if pending_yield {
+        if let Some(config) = config {
+            let reason = if over {
+                CompactReason::Over
+            } else if due {
+                CompactReason::Proportional
+            } else {
+                CompactReason::Resident
+            };
+            if ctx.compact.pending_compact.start(ctx, config, reason)? {
+                return Err(AgentError::CompactPending);
+            }
+        }
+    }
+    if !over {
+        return Ok(());
+    }
     // Reuse the session job even if it completed during request preparation.
     // Only the Runtime may publish it and resume this request.
-    if let Some(config) = ctx
-        .compact
-        .compact_config
-        .as_ref()
-        .filter(|c| c.async_compact_enabled)
-    {
+    if let Some(config) = config {
         let settled = ctx
             .compact
             .token_tracker
@@ -176,6 +218,22 @@ pub(crate) async fn run_compact_core(input: CompactInput) -> AgentResult<Compact
             .write()
             .should_trigger_resident_budget(active_own_bytes, config.max_resident_history_bytes)
     };
+    // 背压：已有在途摘要且当前上下文仍触发压缩时，让出等待发布，避免摘要
+    // 生成期间继续发起新请求把新增内容带入发布后的尾部。
+    if ctx.compact.pending_compact.has_job()
+        && (over || due || resident || resident_over_budget(ctx, config))
+    {
+        let reason = if over {
+            CompactReason::Over
+        } else if due {
+            CompactReason::Proportional
+        } else {
+            CompactReason::Resident
+        };
+        if ctx.compact.pending_compact.start(ctx, config, reason)? {
+            return Err(AgentError::CompactPending);
+        }
+    }
     let settled = ctx
         .compact
         .token_tracker

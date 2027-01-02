@@ -34,6 +34,7 @@ pub(super) struct Job {
     epoch: u64,
     session: Option<ThreadId>,
     config: CompactConfig,
+    reason: CompactReason,
     pub(super) snapshot: HandoffSnapshot,
     ready: watch::Receiver<()>,
     task: JoinHandle<AgentResult<String>>,
@@ -50,6 +51,11 @@ impl Drop for Job {
 }
 
 impl Job {
+    /// 调度来源：受挫请求只在超窗触发时把摘要失败暴露为轮次错误。
+    pub(super) fn reason(&self) -> CompactReason {
+        self.reason
+    }
+
     pub(super) async fn result(&mut self, ctx: &StageContext) -> AgentResult<String> {
         let summary = (&mut self.task)
             .await
@@ -242,6 +248,7 @@ impl PendingCompact {
             epoch,
             snapshot,
             config: config.clone(),
+            reason,
             ready,
             task,
             publishing: None,
