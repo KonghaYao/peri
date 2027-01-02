@@ -294,3 +294,37 @@ fn async_result_notification_marks_cancelled_distinct_from_failure() {
     assert!(!subagent.contains("state: failed"));
     assert!(!subagent.contains("state: succeeded"));
 }
+
+#[test]
+fn successful_subagent_report_is_bounded_with_resume_reference() {
+    let output = format!(
+        "HEAD-MARKER {}{} TAIL-MARKER",
+        "h".repeat(80_000),
+        "m".repeat(120_000)
+    );
+    let result = BackgroundTaskResult {
+        task_id: "task-report".into(),
+        agent_name: "explorer".into(),
+        prompt_summary: "inspect repository".into(),
+        success: true,
+        output,
+        tool_calls_count: 3,
+        duration_ms: 10,
+        timed_out: false,
+        child_thread_id: Some("child-report".into()),
+        subagent_failure: None,
+        shell_output: None,
+    };
+    let notification = result.to_notification();
+    let report_tokens = notification.chars().count().div_ceil(4);
+    assert!(
+        report_tokens <= 4_200,
+        "report notification must stay near the 4k token cap: {report_tokens}"
+    );
+    assert!(notification.contains("HEAD-MARKER"));
+    assert!(notification.contains("TAIL-MARKER"));
+    assert!(notification.contains("Report truncated for the parent context budget"));
+    assert!(notification.contains("head and tail"));
+    assert!(notification.contains("child_thread_id: child-report"));
+    assert!(notification.contains("resume with Agent(resume_thread_id: child-report)"));
+}

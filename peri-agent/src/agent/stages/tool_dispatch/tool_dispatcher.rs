@@ -228,6 +228,40 @@ fn sanitize_tool_call_ids(
     ids
 }
 
+fn apply_step_tool_budget(ctx: &StageContext, results: &mut [SettledInvocation]) {
+    if results.is_empty() {
+        return;
+    }
+    let window = ctx
+        .compact
+        .context_budget
+        .as_ref()
+        .filter(|budget| budget.context_window > 0)
+        .map(|budget| budget.context_window);
+    let calls: Vec<(String, serde_json::Value)> = results
+        .iter()
+        .map(|settled| (settled.call.name.clone(), settled.call.input.clone()))
+        .collect();
+    let mut outputs: Vec<String> = results
+        .iter_mut()
+        .map(|settled| std::mem::take(&mut settled.result.output))
+        .collect();
+    let report =
+        super::tool_output_budget::apply_single_step_tool_budget(&calls, &mut outputs, window);
+    for (settled, output) in results.iter_mut().zip(outputs) {
+        settled.result.output = output;
+    }
+    if report.truncated_results > 0 {
+        tracing::debug!(
+            budget_tokens = report.budget_tokens,
+            original_tokens = report.original_tokens,
+            final_tokens = report.final_tokens,
+            truncated_results = report.truncated_results,
+            "tool results truncated to the single-step budget"
+        );
+    }
+}
+
 async fn settle_invalid_batch(
     ctx: &StageContext,
     reasoning: &Reasoning,
@@ -237,7 +271,7 @@ async fn settle_invalid_batch(
 ) -> AgentResult<DispatchOutcome> {
     let history_ids = active_history_tool_ids(ctx);
     let sanitized_ids = sanitize_tool_call_ids(reasoning, &history_ids);
-    let settled: Vec<_> = reasoning
+    let mut settled: Vec<_> = reasoning
         .tool_calls
         .iter()
         .zip(sanitized_ids)
@@ -276,6 +310,7 @@ async fn settle_invalid_batch(
         .filter(|_| settled_flag)
         .unwrap_or_default()
         .bind(&mut ai_msg);
+    apply_step_tool_budget(ctx, &mut settled);
     let mut exchange = Vec::with_capacity(1 + settled.len());
     exchange.push(ai_msg);
     for entry in &settled {
@@ -500,6 +535,7 @@ async fn dispatch_indexed(
             "tool results do not match the requested batch"
         );
     }
+    apply_step_tool_budget(ctx, &mut collect_outcome.results);
     let mut exchange = Vec::with_capacity(1 + collect_outcome.results.len());
     let settled = !cancel.is_cancelled()
         && !collect_outcome.was_cancelled

@@ -983,3 +983,95 @@ async fn test_dispatch_emits_fast_completion_before_atomic_batch_commit() {
     );
     assert_eq!(transcript.read().len(), 4);
 }
+
+#[tokio::test]
+async fn test_parallel_read_batch_is_truncated_before_transcript_commit() {
+    struct ReadLinesTool;
+    #[async_trait::async_trait]
+    impl BaseTool for ReadLinesTool {
+        fn name(&self) -> &str {
+            "Read"
+        }
+        fn description(&self) -> &str {
+            "numbered read fixture"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"}
+                },
+                "required": ["file_path"]
+            })
+        }
+        async fn invoke(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok((1..=90)
+                .map(|line| format!("{:>6}\t{}", line, "x".repeat(43)))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+    }
+    let mut ctx = make_test_ctx();
+    ctx.compact.context_budget = Some(crate::agent::token::ContextBudget::new(64_000));
+    ctx.runtime
+        .tools
+        .write()
+        .insert("Read".into(), Arc::new(ReadLinesTool) as Arc<dyn BaseTool>);
+    let reasoning = Reasoning::with_tools(
+        "",
+        (0..8)
+            .map(|index| {
+                ToolCall::new(
+                    format!("read-{index}"),
+                    "Read",
+                    json!({"file_path": format!("src/file-{index}.rs")}),
+                )
+            })
+            .collect(),
+    );
+    let catalog = ctx
+        .runtime
+        .tool_catalog
+        .pin_working_tools(&ctx.runtime.tools.read())
+        .expect("the pin working tools fixture result is required for this assertion");
+    let outcome = crate::agent::stages::tool_dispatch::dispatch_tools(
+        &ctx,
+        &reasoning,
+        &catalog,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("parallel read batch must settle");
+    assert_eq!(outcome.results.len(), 8);
+    assert!(outcome
+        .results
+        .iter()
+        .all(|(_, result)| !result.is_error && !result.output.is_empty()));
+    let transcript = ctx.session.transcript.read();
+    let visible = transcript.visible_messages();
+    assert_eq!(visible.len(), 9, "assistant exchange plus 8 paired results");
+    let results: Vec<_> = visible
+        .iter()
+        .filter(|message| matches!(message, BaseMessage::Tool { .. }))
+        .collect();
+    assert_eq!(results.len(), 8, "every call keeps its result message");
+    let total_tokens: u64 = results
+        .iter()
+        .map(|message| (message.content().chars().count() as u64).div_ceil(4))
+        .sum();
+    assert!(
+        total_tokens <= 6_400,
+        "committed tool outputs={total_tokens} must respect the 64k single-step budget"
+    );
+    let joined = results
+        .iter()
+        .map(|message| message.content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Read offset="), "{joined}");
+    assert!(joined.contains("tokens"));
+}
