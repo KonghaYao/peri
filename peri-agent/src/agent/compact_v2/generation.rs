@@ -9,12 +9,48 @@ use crate::agent::model_bridge::AgentModelBridge;
 use crate::error::{AgentError, AgentResult};
 use crate::messages::{BaseMessage, MessageId};
 
+/// 摘要预算所处窗口的固定边界。
+///
+/// `context_window` 与 `hard_cap_tokens` 来自会话上下文预算（硬顶即窗口扣除输出
+/// 预留后的输入上限），`fixed_prefix_tokens` 是本轮不可压缩的固定前缀估算
+/// （含 pin 阶段绑定的动态 system 补差）。无窗口信息时保持配置上限。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SummaryWindow {
+    pub(crate) context_window: Option<u32>,
+    pub(crate) hard_cap_tokens: Option<u64>,
+    pub(crate) fixed_prefix_tokens: u64,
+}
+
+/// 摘要长度目标的最小值：余量极小时仍给出可用的最小目标，避免被压成零。
+const MIN_SUMMARY_TARGET_TOKENS: u64 = 512;
+
+impl SummaryWindow {
+    /// 按硬顶余量收紧摘要长度目标。
+    ///
+    /// 目标取「硬顶 - 固定前缀」余量的四分之一：32k 窗口、固定前缀 22k 时目标
+    /// 约 2.2k，压后估算约 24k（≤78%）并保留 6k+ 工作余量；200k 窗口下余量
+    /// 远大于 16k 目标，保持 `summary_max_tokens` 不变。
+    fn summary_target_tokens(self, configured: u32) -> u32 {
+        let Some(window) = self.context_window.filter(|window| *window > 0) else {
+            return configured;
+        };
+        let window = u64::from(window);
+        let hard_cap = self
+            .hard_cap_tokens
+            .unwrap_or_else(|| window.saturating_sub(window / 25));
+        let headroom = hard_cap.saturating_sub(self.fixed_prefix_tokens);
+        let bound = (headroom / 4).max(MIN_SUMMARY_TARGET_TOKENS);
+        u32::try_from(u64::from(configured).min(bound).max(1)).unwrap_or(u32::MAX)
+    }
+}
+
 pub(crate) async fn generate(
     segment: Vec<BaseMessage>,
     llm: &dyn peri_model::Model,
     config: &CompactConfig,
+    window: SummaryWindow,
 ) -> AgentResult<String> {
-    let mut budget = SummaryBudget::resolve(llm, config)?;
+    let mut budget = SummaryBudget::resolve(llm, config, window)?;
     let active = summary::merged_skill_names(
         peri_acp_types::compact::extract_skill_names(&segment),
         peri_acp_types::compact::extract_skill_tool_names(&segment),
@@ -68,21 +104,24 @@ the instructions above and close the summary within the reduced target. Do not c
 ///
 /// 输出预算的单一来源是**当前模型已解析的单次输出上限**（`Model::output_token_limit`），
 /// 不是 `summary_max_tokens`：后者是长度目标上限，只影响提示词里的目标字数，
-/// 并受有效输出预算约束。恢复次数由 `summary_max_requests` 限定，首轮与所有
-/// 恢复共用同一个计数器。
+/// 并受有效输出预算与窗口硬顶余量约束。恢复次数由 `summary_max_requests` 限定，
+/// 首轮与所有恢复共用同一个计数器。
 pub(super) struct SummaryBudget {
     /// 模型已解析的单次输出上限；`None` = provider 未声明，请求沿用 provider 默认。
     pub(super) output_limit: Option<u32>,
-    /// 提示词中声明的长度目标（受有效输出预算约束）。
+    /// 提示词中声明的长度目标（受有效输出预算与窗口硬顶余量约束）。
     pub(super) target_tokens: u32,
     /// 单次压缩 内允许的逻辑摘要生成次数（首轮 + 恢复），恒 ≥ 1。
     pub(super) max_requests: u32,
+    /// 窗口余量是否收紧了长度目标；未声明输出上限的 provider 仅在收紧时写入请求上界。
+    window_limited: bool,
 }
 
 impl SummaryBudget {
     pub(super) fn resolve(
         llm: &dyn peri_model::Model,
         config: &CompactConfig,
+        window: SummaryWindow,
     ) -> AgentResult<Self> {
         if config.summary_max_tokens == 0 {
             // 零值不是「不限」：既不能成为长度目标，也不允许被代填成任意常量。
@@ -104,12 +143,15 @@ impl SummaryBudget {
             }
             limit => limit,
         };
+        let configured = output_limit.map_or(config.summary_max_tokens, |limit| {
+            config.summary_max_tokens.min(limit)
+        });
+        let target_tokens = window.summary_target_tokens(configured);
         Ok(Self {
             output_limit,
-            target_tokens: output_limit.map_or(config.summary_max_tokens, |limit| {
-                config.summary_max_tokens.min(limit)
-            }),
+            target_tokens,
             max_requests: config.summary_max_requests,
+            window_limited: target_tokens < configured,
         })
     }
 
@@ -123,9 +165,23 @@ impl SummaryBudget {
         (self.initial_target_tokens() / 2).max(1)
     }
 
-    /// 把有效预算应用到请求上：只沿用已解析上限，不写入 `summary_max_tokens`。
-    pub(super) fn apply(&self, request: ModelRequest) -> ModelRequest {
+    /// 单次摘要请求的输出上限：目标的两倍，并受 provider 已解析上限约束。
+    ///
+    /// 32k 窗口 target≈2.2k 时上界≈4.3k，避免仍按 provider 的 32k 上限发出请求；
+    /// 200k 窗口 target=16000、provider 上限 32000 时保持不变。未声明输出上限的
+    /// provider 只有在窗口余量收紧目标时才写入上界，其余沿用 provider 默认。
+    pub(super) fn request_max_tokens(&self) -> Option<u32> {
+        let ceiling = self.target_tokens.saturating_mul(2).max(1);
         match self.output_limit {
+            Some(limit) => Some(limit.min(ceiling)),
+            None if self.window_limited => Some(ceiling),
+            None => None,
+        }
+    }
+
+    /// 把有效预算应用到请求上：输出上限受目标与 provider 解析上限共同约束。
+    pub(super) fn apply(&self, request: ModelRequest) -> ModelRequest {
+        match self.request_max_tokens() {
             Some(limit) => request.with_max_tokens(limit),
             None => request,
         }

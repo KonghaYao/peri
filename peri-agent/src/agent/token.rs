@@ -157,6 +157,11 @@ impl TokenTracker {
         self.prompt_suffix_tokens = tokens;
     }
 
+    /// pin 阶段绑定的动态 system 贡献补差；preflight 与固定前缀估算共用同一口径。
+    pub(crate) fn prompt_suffix_tokens(&self) -> u64 {
+        self.prompt_suffix_tokens
+    }
+
     /// 在最终请求发出前绑定估算；零/缺失 usage 不会替换上一个有效基线。
     pub(crate) fn begin_request(&mut self, estimate: u64) {
         self.refresh_input_estimate(estimate);

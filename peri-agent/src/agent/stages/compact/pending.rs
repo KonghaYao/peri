@@ -145,11 +145,14 @@ impl PendingCompact {
             }
             state.epoch
         };
-        let context_window = ctx
+        let context_budget = ctx
             .compact
             .context_budget
             .as_ref()
-            .map(|budget| budget.context_window);
+            .filter(|budget| budget.context_window > 0);
+        let context_window = context_budget.map(|budget| budget.context_window);
+        let hard_cap_tokens = context_budget
+            .map(|budget| u64::from(budget.context_window.saturating_sub(budget.output_reserve)));
         let fixed_prefix_tokens = super::context_pressure::fixed_prefix_tokens(ctx);
         let (session, snapshot, messages) = {
             let transcript = ctx.session.transcript.read();
@@ -180,13 +183,18 @@ impl PendingCompact {
         let step = ctx.session.turn.current_step();
         let attribution = ctx.model_call_context("compact", format!("compact:{step}:{operation}"));
         let settings = config.clone();
+        let window = generation::SummaryWindow {
+            context_window,
+            hard_cap_tokens,
+            fixed_prefix_tokens,
+        };
         let (signal, ready) = watch::channel(());
         let task = tokio::spawn(async move {
             let _completion = signal;
             let model = ScopedModel::new(worker.as_ref(), attribution);
             tokio::time::timeout(
                 Duration::from_secs(180),
-                generation::generate(messages, &model, &settings),
+                generation::generate(messages, &model, &settings, window),
             )
             .await
             .map_err(|_| AgentError::LlmError("background compact timed out".into()))?

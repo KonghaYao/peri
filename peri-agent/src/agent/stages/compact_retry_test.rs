@@ -98,6 +98,10 @@ pub(super) struct SummaryModel {
     pub(super) calls: AtomicUsize,
     /// 非零时生成接近该字符数的摘要，用于覆盖小窗口摘要预留。
     pub(super) summary_chars: AtomicUsize,
+    /// 非零时声明对应的 provider 单次输出上限（0 = 未声明）。
+    pub(super) output_limit: AtomicUsize,
+    /// 非零时前 N 次摘要调用以 MaxTokens 截断返回未闭合草稿。
+    pub(super) truncated_calls: AtomicUsize,
     order: Arc<parking_lot::Mutex<Vec<&'static str>>>,
     cancel: Option<Arc<CancellationToken>>,
     requests: parking_lot::Mutex<Vec<ModelRequest>>,
@@ -120,6 +124,10 @@ impl peri_model::Model for SummaryModel {
     }
     fn context_window(&self) -> Option<u32> {
         self.window
+    }
+    fn output_token_limit(&self) -> Option<u32> {
+        let limit = self.output_limit.load(Ordering::SeqCst);
+        (limit > 0).then_some(u32::try_from(limit).unwrap_or(u32::MAX))
     }
     async fn stream(
         &self,
@@ -146,16 +154,25 @@ impl peri_model::Model for SummaryModel {
                 std::future::pending::<()>().await;
             }
         }
-        let response = ModelResponse::try_new(
-            ModelMessage::assistant_text(if call < self.failures {
-                "<analysis>no usable summary</analysis>".to_string()
-            } else {
-                recovered_summary(self.summary_chars.load(Ordering::SeqCst))
-            }),
-            peri_model::StopReason::EndTurn,
-            None,
-            None,
-        )?;
+        let truncated = self.truncated_calls.load(Ordering::SeqCst);
+        let (text, stop_reason) = if call < self.failures {
+            (
+                "<analysis>no usable summary</analysis>".to_string(),
+                peri_model::StopReason::EndTurn,
+            )
+        } else if call < truncated {
+            (
+                "<summary>PARTIAL draft without closing tag".to_string(),
+                peri_model::StopReason::MaxTokens,
+            )
+        } else {
+            (
+                recovered_summary(self.summary_chars.load(Ordering::SeqCst)),
+                peri_model::StopReason::EndTurn,
+            )
+        };
+        let response =
+            ModelResponse::try_new(ModelMessage::assistant_text(text), stop_reason, None, None)?;
         self.completed.notify_one();
         Ok(response)
     }
@@ -1722,10 +1739,14 @@ async fn summary_request_trims_oldest_history_until_it_fits() {
         BaseMessage::ai("middle message"),
         BaseMessage::human("newest message"),
     ];
-    let summary =
-        crate::agent::compact_v2::generation::generate(messages, &model, &CompactConfig::default())
-            .await
-            .expect("trimming must let the summary request fit");
+    let summary = crate::agent::compact_v2::generation::generate(
+        messages,
+        &model,
+        &CompactConfig::default(),
+        crate::agent::compact_v2::generation::SummaryWindow::default(),
+    )
+    .await
+    .expect("trimming must let the summary request fit");
     assert!(summary.contains("trimmed summary"));
     let lengths = model.seen_lengths.lock().clone();
     assert!(lengths.len() > 1, "{lengths:?}");
@@ -1755,6 +1776,7 @@ async fn summary_request_returns_provider_error_when_trimming_exhausts_history()
         vec![BaseMessage::human("only history")],
         &model,
         &CompactConfig::default(),
+        crate::agent::compact_v2::generation::SummaryWindow::default(),
     )
     .await
     .expect_err("no history remains after trimming");
@@ -2457,6 +2479,19 @@ async fn sixty_four_k_compaction_lands_below_threshold_with_margin_and_rearms() 
         .await
         .unwrap();
     assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = worker.requests.lock();
+        assert_eq!(
+            summary_request_target(&requests[0]),
+            4_930,
+            "64k 首轮目标 = target 9,860 / 2"
+        );
+        assert_eq!(
+            requests[0].max_tokens,
+            Some(19_720),
+            "64k summary request ceiling = target*2"
+        );
+    }
     let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
     assert!(summary_request.contains("pppppppp"));
     assert!(
@@ -2627,5 +2662,319 @@ async fn sixty_four_k_generation_growth_reports_refreshed_after_and_retriggers()
         worker.calls.load(Ordering::SeqCst),
         2,
         "growth above 41,600 must re-trigger proportional compaction instead of waiting for the hard limit"
+    );
+}
+
+async fn wait_entered(model: &SummaryModel) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), model.entered.notified())
+        .await
+        .expect("summary request must start");
+}
+
+fn summary_request_target(request: &ModelRequest) -> u32 {
+    let text: String = request
+        .messages
+        .iter()
+        .filter_map(|message| message.text_content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let marker = "Target at most ";
+    let start = text
+        .find(marker)
+        .expect("summary prompt declares a token target")
+        + marker.len();
+    let end = text[start..]
+        .find(' ')
+        .expect("target token count is followed by text");
+    text[start..start + end]
+        .parse()
+        .expect("summary target must be an integer")
+}
+
+#[tokio::test]
+async fn first_reason_check_counts_pinned_prompt_suffix_in_fixed_prefix() {
+    const WINDOW: u32 = 32_000;
+    const FIXED_BASE: u64 = 19_000;
+    const PINNED_SUFFIX: u64 = 2_000;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED_BASE).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    // 首次 reason 检查前上一轮 pin 已绑定动态 system 贡献补差。
+    ctx.compact
+        .token_tracker
+        .write()
+        .bind_prompt_suffix(PINNED_SUFFIX);
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 24_411,
+            output_tokens: 100,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    let threshold = (f64::from(WINDOW) * 0.65_f64).ceil() as u64;
+    assert_eq!(threshold, 20_800);
+    let fixed = super::context_pressure::fixed_prefix_tokens(&ctx);
+    assert!(
+        fixed >= threshold,
+        "fixed prefix {fixed} must include base {FIXED_BASE} + pinned suffix {PINNED_SUFFIX}"
+    );
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        0,
+        "fixed prefix 19k + pinned suffix 2k >= 20,800 must not trigger proportional compaction"
+    );
+    assert!(!ctx.compact.pending_compact.has_job());
+
+    // 硬顶仍触发压缩：超过 30,720 的输入不会被比例暂停挡掉。
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("z".repeat(40_000)));
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 22_000;
+    const HARD_CAP: u64 = 30_720;
+    // ~2.2k tokens（接近按余量推导出的 2.2k 目标）的真实量级摘要。
+    const SUMMARY_CHARS: usize = 8_800;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    worker.summary_chars.store(SUMMARY_CHARS, Ordering::SeqCst);
+
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(80_000)));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    {
+        let requests = worker.requests.lock();
+        let request = &requests[0];
+        assert_eq!(
+            summary_request_target(request),
+            1_090,
+            "首轮目标 = target 2,180 / 2"
+        );
+        assert_eq!(
+            request.max_tokens,
+            Some(4_360),
+            "max_tokens = min(32,000, target*2)"
+        );
+    }
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let first_after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        first_after <= 25_000 && f64::from(WINDOW) * 0.78 >= first_after as f64,
+        "after={first_after} must drop to <= ~78% of 32k"
+    );
+    assert!(
+        HARD_CAP - first_after >= 5_000,
+        "after={first_after} must leave >=5k headroom below hard cap {HARD_CAP}"
+    );
+
+    let mut last_after = first_after;
+    for round in 1..=2 {
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai("q".repeat(40_000)));
+        assert!(
+            matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+            "round {round} must schedule another over-window compact"
+        );
+        wait_entered(&worker).await;
+        {
+            let requests = worker.requests.lock();
+            let request = &requests[round];
+            assert_eq!(
+                summary_request_target(request),
+                1_090,
+                "round {round} target prompt must stay stable"
+            );
+            assert_eq!(
+                request.max_tokens,
+                Some(4_360),
+                "round {round} request ceiling must stay bounded"
+            );
+        }
+        complete(&ctx, &worker).await;
+        assert!(step(&ctx).await.unwrap());
+        let after = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap();
+        assert!(
+            after <= 25_000,
+            "round {round} after={after} must stay <= ~78% of 32k"
+        );
+        assert!(
+            after <= last_after + 64,
+            "round {round} after={after} must not creep back toward the hard cap (prev {last_after})"
+        );
+        last_after = after;
+    }
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+
+    // 一批 4.5k 工具增长后仍低于硬顶，可进入下一次请求。
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("tool growth ".repeat(1_500)));
+    assert!(
+        !step(&ctx).await.unwrap(),
+        "4.5k growth under hard cap must not schedule another compact"
+    );
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    let grown = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(grown < HARD_CAP, "grown={grown} must stay below {HARD_CAP}");
+    super::admit_final_request(&ctx, grown).expect("grown request must fit without yielding");
+}
+
+#[tokio::test]
+async fn small_window_32k_max_tokens_truncation_recovers_within_bounded_requests() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 22_000;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    worker.summary_chars.store(8_800, Ordering::SeqCst);
+    worker.truncated_calls.store(2, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("p".repeat(80_000)));
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    let mut ready = ctx
+        .compact
+        .pending_compact
+        .completion()
+        .expect("pending summary");
+
+    worker.release.notify_one();
+    wait_entered(&worker).await;
+    worker.release.notify_one();
+    wait_entered(&worker).await;
+    worker.release.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), ready.changed())
+        .await
+        .expect("summary job must finish within 3 attempts")
+        .expect_err("job completion closes the ready channel");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 3);
+    {
+        let requests = worker.requests.lock();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.max_tokens == Some(4_360)),
+            "every recovery request must keep the bounded output ceiling"
+        );
+        let second = serde_json::to_string(&requests[1]).unwrap();
+        assert!(second.contains("cut off"), "second request is a recovery");
+        let third = serde_json::to_string(&requests[2]).unwrap();
+        assert!(
+            third.contains("final response"),
+            "third request is the final recovery"
+        );
+    }
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after <= 25_000,
+        "after={after} must stay <= ~78% of 32k after MaxTokens recovery"
+    );
+}
+
+#[tokio::test]
+async fn two_hundred_k_summary_budget_keeps_target_and_provider_max_tokens() {
+    const WINDOW: u32 = 200_000;
+    let (_bound, mut ctx, _main, worker, _events) = make_scenario(0, false).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    for _ in 0..4 {
+        ctx.session
+            .transcript
+            .write()
+            .append(BaseMessage::ai("a".repeat(120_000)));
+    }
+    ctx.compact
+        .token_tracker
+        .write()
+        .accumulate(&peri_model::TokenUsage {
+            input_tokens: 130_000,
+            output_tokens: 0,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
+    {
+        let requests = worker.requests.lock();
+        let request = &requests[0];
+        assert_eq!(
+            summary_request_target(request),
+            8_000,
+            "200k first-round target stays 8,000"
+        );
+        assert_eq!(
+            request.max_tokens,
+            Some(32_000),
+            "200k provider max_tokens stays 32,000"
+        );
+    }
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < 65_000,
+        "after={after} must still drop well below the 200k 65% trigger"
     );
 }

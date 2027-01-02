@@ -59,3 +59,7 @@ mod projection_position_tests;
 #[cfg(test)]
 #[path = "prompt_contract_test.rs"]
 mod prompt_contract_tests;
+
+#[cfg(test)]
+#[path = "generation_test.rs"]
+mod generation_tests;
