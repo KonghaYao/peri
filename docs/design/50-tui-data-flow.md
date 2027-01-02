@@ -48,18 +48,9 @@ AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回
 
 后台任务栏按稳定身份路由点击。子 Agent 打开其执行详情，Workflow 打开对应 run 的阶段和 Agent 面板。会话切换时重置选择并重新读取快照。
 
-## 本章专题
-
-- [51 对话工作台](51-tui-chat-workbench.md)
-- [52 面板与交互](52-tui-panels.md)
-- [53 流式 Markdown](53-tui-streaming-markdown.md)
-- [54 子 Agent 活动](54-tui-subagent-activity.md)
-
-[返回设计目录](README.md)
-
 ## 后台终端与重新接入
 
-`peri-daemon` 的目标是让同一台机器、同一用户从不同目录或 SSH 终端看到同一个全屏工作台。首次启动固定工作目录和环境。后台进程持有伪终端，子进程在其中运行原版 Peri TUI 和 Swarm Mini 的进程内 ACP 宿主。交互入口与 Mini 共享宿主装配，保留 TUI 的本地会话库、审批、通知和历史协商。它不开放托管 HTTP 接口，也不需要启动网关双库。
+Unix 上的 `peri-daemon` 让同一台机器、同一用户从不同目录或 SSH 终端看到同一个全屏工作台。首次启动固定工作目录和环境。后台进程持有伪终端，子进程在其中运行原版 Peri TUI 和 Swarm Mini 的进程内 ACP 宿主。交互入口与 Mini 共享宿主装配，保留 TUI 的本地会话库、审批、通知和历史协商。它不开放托管 HTTP 接口，也不需要启动网关双库。
 
 | 操作 | 对工作台的影响 |
 | --- | --- |
@@ -71,3 +62,20 @@ AskUser 和权限请求的面板、弹窗与消息行共享同一个 owner。回
 | `peri-daemon stop` 或在 TUI 内退出 | 结束工作台和宿主。此后无法用 `resume` 接回已退出的进程 |
 
 同一时刻只允许一个终端输入。终端断开后不自动批准请求，也不补发用户输入。重连恢复当前字符屏幕，再转发实时输出。临时屏幕只保留在内存中，不能替代会话历史。跨主机直连、机器重启后继续原进程和恢复已显示的图形协议数据不在此契约内。
+
+### 构建与连接范围
+
+在仓库根目录执行 `./scripts/cargo-rmcp-patched.sh build --locked -p peri-daemon`。把 `target/debug/peri-daemon` 放到 PATH 后，在目标项目里首次启动。只需分发这一个可执行文件。普通 `peri` 命令仍使用原有的本地生命周期。Rust 调用方可以通过 [Daemon](../../peri-daemon/src/lib.rs) 启动、查询、接入和停止同一个工作台。
+
+后台进程持有用户目录下的独占锁。出现 TUI 首个全屏画面后，它才原子发布 `~/.peri/daemon/endpoint.v1`。目录仅限所有者访问，文件权限为 0600。连接固定走 `127.0.0.1` 的随机端口，双方用每次启动生成的密钥和新的随机数相互验证。不要转发该端口或复制连接文件。异地使用时，先用 SSH 登录同一主机，再运行 `peri-daemon resume`。
+
+重连会同步行列数，沿用启动时的终端能力和项目配置。等待输入期间保持原有权限模式。终端长时间无法读取时，后台断开该终端并继续处理输出。若后台进程已经退出，`status` 输出 `null`，重新运行 `peri-daemon` 会启动新的工作台。需要旧对话时，在 TUI 内选择已保存的会话。
+
+## 本章专题
+
+- [51 对话工作台](51-tui-chat-workbench.md)
+- [52 面板与交互](52-tui-panels.md)
+- [53 流式 Markdown](53-tui-streaming-markdown.md)
+- [54 子 Agent 活动](54-tui-subagent-activity.md)
+
+[返回设计目录](README.md)

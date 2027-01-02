@@ -1,0 +1,34 @@
+[package]
+name = "peri-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Persistent Peri TUI and native Swarm Mini host"
+
+[[bin]]
+name = "peri-daemon"
+path = "src/main.rs"
+test = false
+
+[target.'cfg(unix)'.dependencies]
+anyhow.workspace = true
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.29"
+dirs.workspace = true
+hmac = "0.13"
+sha2.workspace = true
+uuid.workspace = true
+nix = { version = "0.32", features = ["fs", "signal", "term", "user"] }
+peri-acp = { path = "../peri-acp" }
+peri-swarm = { path = "../peri-swarm", default-features = false }
+peri-tui = { path = "../peri-tui" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["full"] }
+vt100 = "0.18.1"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+tikv-jemallocator.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

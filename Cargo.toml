@@ -6,6 +6,7 @@ members = [
     "peri-acp-types",
     "peri-agent",
     "peri-controller",
+    "peri-daemon",
     "peri-middlewares",
     "mcp-packages/common",
     "peri-mcp-core",
