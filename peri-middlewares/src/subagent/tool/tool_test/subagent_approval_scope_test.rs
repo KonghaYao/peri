@@ -13,9 +13,7 @@ use peri_agent::interaction::{
     UserInteractionBroker,
 };
 use peri_agent::messages::BaseMessage;
-use peri_agent::middleware::capabilities::{
-    BeforeToolState, BoundToolOrigin, HookOutputState, StateView,
-};
+use peri_agent::middleware::capabilities::{BeforeToolState, BoundToolOrigin, StateView};
 use peri_agent::session::subagent::{SubagentChainAssembler, SubagentChainContext};
 
 use crate::subagent::tool::session_binding::SessionBoundAssembler;
@@ -86,29 +84,6 @@ impl StateView for ChildApprovalState {
 impl BeforeToolState for ChildApprovalState {
     fn tool_origin(&self, _call_id: &str) -> Option<BoundToolOrigin> {
         self.origin.clone()
-    }
-}
-
-impl HookOutputState for ChildApprovalState {
-    fn enqueue_hook_model_reminder(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("fixture has no hook delivery path");
     }
 }
 
@@ -281,4 +256,29 @@ async fn a_scoped_subagent_without_a_broker_fails_closed() {
         )
         .await;
     assert!(results[0].is_ok(), "{:?}", results[0]);
+}
+
+/// Default 模式的 scope-only 子链：无 broker 时本地敏感工具仍按基线放行，
+/// 只有声明范围内的外部 MCP 被拒绝（模式语义不被范围中间件改写）。
+#[tokio::test]
+async fn a_scoped_subagent_without_broker_allows_local_tools_under_default_mode() {
+    let mode = SharedPermissionMode::new(PermissionMode::Default);
+    mode.set_mcp_approval_servers(["declared".to_owned()]);
+    let context = SubagentChainContext {
+        cwd: "/tmp".to_owned(),
+        permission_mode: Some(mode),
+        interaction_broker: None,
+        ..SubagentChainContext::default()
+    };
+    let chain = SubagentChainAssemblerImpl::new().assemble(&context);
+    let mut state = ChildApprovalState { origin: None };
+    let calls = vec![
+        ToolCall::new("call-1", "Bash", serde_json::json!({"command": "ls"})),
+        ToolCall::new("call-2", "Write", serde_json::json!({"path": "/tmp/x"})),
+    ];
+    let results = chain.run_before_tools_batch(&mut state, calls).await;
+    assert!(
+        results.iter().all(Result::is_ok),
+        "本地工具不应被 scope-only 拒绝: {results:?}"
+    );
 }

@@ -1,4 +1,3 @@
-use peri_acp_types::thread::ThreadId;
 use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 use std::sync::Arc;
@@ -16,14 +15,10 @@ use peri_acp_types::event::EventSink;
 use peri_acp_types::event::ExecutorEvent;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::messages::MessageContent;
-use peri_acp_types::session::ExecutionFailure;
 use peri_acp_types::session::PromptResult;
 use peri_acp_types::session_resources::SessionResources;
-use peri_acp_types::store::PersistedPayload;
 use peri_acp_types::tasks::TaskManager;
 use tokio_util::sync::CancellationToken;
-
-use crate::session::transcript::{CompactionCommitState, MessageTranscript};
 
 /// 命令注册表查找闭包（ACP 协议面注册表注入）。
 ///
@@ -69,12 +64,10 @@ pub struct InterceptRequest<'request> {
     pub auxiliary_model: &'request Option<Arc<dyn peri_model::Model>>,
     // ── 异步服务 ──
     pub task_manager: &'request Arc<dyn TaskManager>,
-    /// 会话级 goal 控制面（手动 `/compact` 硬记忆的运行时来源）。
+    /// 会话级 goal 控制面。
     pub goal_controller: Option<Arc<dyn peri_acp_types::goal::GoalController>>,
     pub mcp_pool: Option<Arc<dyn peri_acp_types::ports::McpPoolPort>>,
-    pub frozen_refresh: Option<crate::session::exec::executor::FrozenRefresh>,
-    /// 会话级后台结果处理责任；`/compact` 必须据此保护未覆盖的终态通知。
-    pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
+    /// 未覆盖的后台终态通知由 transcript 回执保护，命令不执行压缩。
     // ── 注入面（L5 依赖反转）──
     /// 命令注册表查找（ACP 协议面注册表；`None` = 未注册，fall-through）。
     pub command_lookup: CommandLookupFn,
@@ -243,34 +236,11 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
         None => None,
     };
 
-    let commit_state = CompactionCommitState::default();
-    let refresh_generation = commit_state.full_generation();
     let mut deps = peri_acp_types::command::DependencyBag::new();
-    deps.insert(
-        std::any::TypeId::of::<CompactionCommitState>(),
-        Arc::new(commit_state.clone()),
-    );
-    let manual_refresh = req.frozen_refresh.clone().map(|refresh| {
-        Arc::new(
-            crate::session::exec::compact_pipeline::ProjectInstructionRefresh {
-                refresh,
-                task: Default::default(),
-            },
-        )
-    });
-    if let Some(refresh) = &manual_refresh {
-        deps.insert(std::any::TypeId::of::<crate::session::exec::compact_pipeline::ProjectInstructionRefresh>(),refresh.clone());
-    }
     if let Some(pool) = req.mcp_pool.clone() {
         deps.insert(
             std::any::TypeId::of::<Arc<dyn peri_acp_types::ports::McpPoolPort>>(),
             Arc::new(pool),
-        );
-    }
-    if let Some(mailbox) = req.async_result_mailbox.clone() {
-        deps.insert(
-            std::any::TypeId::of::<crate::session::async_result_mailbox::AsyncResultMailbox>(),
-            mailbox,
         );
     }
     if let Some(goal) = req.goal_controller.clone() {
@@ -287,8 +257,6 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
         req.cancel.clone(),
         deps,
     );
-    // L5：compact 配置由装配点预填（env overrides 每轮重新应用，
-    // 语义与原 compact_pipeline::load_compact_config 一致）。
     ctx.compact_config = (req.compact_config_loader)();
     ctx.auxiliary_model = req.auxiliary_model.clone();
     ctx.args = resolved.args;
@@ -328,48 +296,6 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
     //   Delegate(_) → 本 Phase 无实现（恒 Done），unreachable!（Phase 6 使用）
     match outcome {
         CommandOutcome::Done(mut result) => {
-            // A cancelled store future can already have committed. Until confirmed,
-            // the host must evict its hot snapshot and recover from durable storage.
-            let mut persistence_inconsistent = commit_state.is_uncertain();
-            let mut history_replaced_by_compaction = false;
-            let mut committed_payloads = None;
-            if !persistence_inconsistent && commit_state.has_committed() {
-                if commit_state.full_generation() != refresh_generation
-                    && !commit_state.is_uncertain()
-                {
-                    if let Some(refresh) = &manual_refresh {
-                        refresh.run().await;
-                    }
-                }
-                match restore_committed_context(
-                    req.session_resources.as_ref(),
-                    req.thread_id.as_ref(),
-                )
-                .await
-                {
-                    Ok((payloads, messages)) => {
-                        committed_payloads = Some(payloads);
-                        result.messages = messages;
-                        history_replaced_by_compaction = true;
-                    }
-                    Err(error) => {
-                        tracing::warn!(session_id = %req.session_id, error = %error, "committed command history reload failed");
-                        persistence_inconsistent = true;
-                    }
-                }
-            }
-            let failure = persistence_inconsistent.then(|| {
-                result.feedback = Some(CommandFeedback {
-                    level: FeedbackLevel::Error,
-                    message: "Conversation persistence is uncertain; reload the session to recover"
-                        .into(),
-                    channel: FeedbackChannel::UiOnly,
-                });
-                result.stop_reason = PromptStopReason::EndTurn;
-                ExecutionFailure::internal(
-                    "Conversation persistence is uncertain; reload the session to recover",
-                )
-            });
             // 反馈统一出口：handler.execute 之后、push_done 之前发射
             // CommandFeedback 事件（channel=Session 额外追加系统消息）。
             // [P2-1] 占位日志退役——事件通道已接入（Phase 5 Step 1）。
@@ -385,8 +311,7 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
                     req.request_id,
                 )
                 .await;
-            let mut persisted_payloads =
-                committed_payloads.unwrap_or_else(|| req.history_payloads.to_vec());
+            let mut persisted_payloads = req.history_payloads.to_vec();
             let existing_ids = persisted_payloads
                 .iter()
                 .map(peri_acp_types::store::PersistedPayload::id)
@@ -403,14 +328,14 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
                 execution_binding: None,
                 persisted_payloads,
                 messages: result.messages,
-                ok: !persistence_inconsistent,
+                ok: true,
                 stop_reason: result.stop_reason,
-                history_replaced_by_compaction,
-                persistence_inconsistent,
+                history_replaced_by_compaction: false,
+                persistence_inconsistent: false,
                 recall_items: Vec::new(),
                 pending_tasks: 0,
                 context_usage_tokens: None,
-                failure,
+                failure: None,
             }))
         }
         CommandOutcome::Inject(payload) => InterceptOutcome::Inject(InjectPayload {
@@ -421,50 +346,6 @@ pub async fn intercept_immediate_command(req: InterceptRequest<'_>) -> Intercept
             unreachable!("Delegate 本 Phase 无实现（恒 Done）；Phase 6 ui 域上送注册后接入")
         }
     }
-}
-
-async fn restore_committed_context(
-    store: Option<&Arc<dyn SessionResources>>,
-    thread_id: Option<&ThreadId>,
-) -> anyhow::Result<(Vec<PersistedPayload>, Vec<BaseMessage>)> {
-    let (store, thread_id) = store
-        .zip(thread_id)
-        .ok_or_else(|| anyhow::anyhow!("compact persistence is unavailable"))?;
-    // 一次一致快照：inherit 区、自有 payload 与 flags 来自同一次读取，不再分三次
-    // 取（分次读会把「先 payload 后 flags」的跨时刻结果当成一份历史）。命令提交后的
-    // 权威上下文只含当前有效条目：已排除正文由收缩释放，读它就等于先全量再过滤。
-    let snapshot = store
-        .load_active_snapshot(thread_id)
-        .await
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let own = snapshot.payloads;
-    let inherited = snapshot.inherited;
-    let own_ids = own
-        .iter()
-        .map(PersistedPayload::id)
-        .collect::<std::collections::HashSet<_>>();
-    if inherited
-        .payloads
-        .iter()
-        .any(|payload| own_ids.contains(&payload.id()))
-    {
-        anyhow::bail!("inherited context overlaps command own history");
-    }
-    let own_flags = snapshot.flags;
-    let mut transcript = MessageTranscript::new()
-        .with_ancestor_payloads(inherited.payloads)
-        .with_own_payloads(own);
-    transcript.set_flags_batch(inherited.flags);
-    transcript.set_flags_batch(
-        own_flags
-            .into_iter()
-            .filter(|(id, _)| own_ids.contains(id))
-            .collect(),
-    );
-    let messages =
-        crate::session::exec::compact_pipeline::assemble_compact_messages(&transcript, None)
-            .messages;
-    Ok((transcript.active_payloads(), messages))
 }
 
 impl<'request> Debug for InterceptRequest<'request> {
@@ -493,10 +374,6 @@ impl<'request> Debug for InterceptRequest<'request> {
                 &self.frozen_system_prompt.is_some(),
             )
             .field("mcp_pool_present", &self.mcp_pool.is_some())
-            .field(
-                "async_result_mailbox_present",
-                &self.async_result_mailbox.is_some(),
-            )
             .finish_non_exhaustive()
     }
 }

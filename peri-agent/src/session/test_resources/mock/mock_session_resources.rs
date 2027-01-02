@@ -312,6 +312,17 @@ impl MockSessionResources {
         self.terminal_status_failures.store(count, Ordering::SeqCst);
     }
 
+    pub(crate) fn fail_next_finalizations(&self, count: usize) {
+        self.finalize_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn finalized_message_ids(&self) -> Vec<MessageId> {
+        self.finalize_message_ids
+            .lock()
+            .expect("finalize IDs")
+            .clone()
+    }
+
     pub(crate) fn status_writes(&self) -> usize {
         self.status_writes.load(Ordering::SeqCst)
     }
@@ -360,6 +371,32 @@ impl MockSessionResources {
     ) -> Result<(), anyhow::Error> {
         self.with_region(id, |region| region.inherited = context.clone());
         Ok(())
+    }
+
+    /// 关闭结算由上层写入整理后的提醒，MQ 只需删除水位仍一致的原行。
+    pub(super) fn retained_selection(
+        rows: &[peri_acp_types::session::MqEntry],
+    ) -> peri_acp_types::session::MqReceiveSelection {
+        use peri_acp_types::session::{
+            ExecutionBinding, MqReceiveDisposition, MqReceiveItem, MqReceivePurpose,
+            MqReceiveSelection,
+        };
+
+        MqReceiveSelection {
+            items: rows
+                .iter()
+                .cloned()
+                .map(|entry| MqReceiveItem {
+                    entry,
+                    disposition: MqReceiveDisposition::Suppress,
+                })
+                .collect(),
+            purpose: MqReceivePurpose::NonModelSettlement,
+            execution: ExecutionBinding {
+                turn_id: Default::default(),
+                attempt_id: Default::default(),
+            },
+        }
     }
 
     /// 写侧数据区入口（写入即登记：替身不区分「先建 thread 再写」与直接写）。

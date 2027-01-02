@@ -8,6 +8,55 @@ use super::*;
 use crate::actor::runtime::ChildError;
 use crate::observability::LifecycleCounters;
 
+/// 宿主后台任务探测的确认租约：成功确认空闲后在租约内不再重复 RPC。
+const BACKGROUND_PROBE_LEASE: Duration = Duration::from_secs(15);
+/// 连续探测失败达到该次数后升级处理，不把未知当作有后台工作。
+const BACKGROUND_PROBE_MAX_FAILURES: u32 = 3;
+/// 失败退避基数与上限。
+const BACKGROUND_PROBE_BACKOFF_BASE: Duration = Duration::from_secs(5);
+const BACKGROUND_PROBE_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// 一次宿主后台工作探测的结论。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BackgroundProbe {
+    /// 宿主已确认（或租约内复用）的后台工作数。
+    Confirmed(u32),
+    /// 探测失败且仍在有界重试预算内；未知不等于有工作。
+    Unconfirmed { attempts: u32 },
+    /// 连续失败达到上限；调用方按最终升级处理。
+    Exhausted,
+}
+
+#[derive(Default)]
+struct BackgroundProbeState {
+    /// 最近一次成功确认：(确认时刻, pending 计数, 对应快照代次)。
+    confirmed: Option<(tokio::time::Instant, u32, u64)>,
+    /// 连续失败次数。
+    failures: u32,
+    /// 退避截止时刻；在此时刻前不重复发起探测。
+    retry_after: Option<tokio::time::Instant>,
+}
+
+impl BackgroundProbeState {
+    fn outcome(&self) -> BackgroundProbe {
+        if self.failures >= BACKGROUND_PROBE_MAX_FAILURES {
+            BackgroundProbe::Exhausted
+        } else {
+            BackgroundProbe::Unconfirmed {
+                attempts: self.failures,
+            }
+        }
+    }
+}
+
+fn background_probe_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    BACKGROUND_PROBE_BACKOFF_BASE
+        .checked_mul(1u32 << shift)
+        .unwrap_or(BACKGROUND_PROBE_BACKOFF_CAP)
+        .min(BACKGROUND_PROBE_BACKOFF_CAP)
+}
+
 /// One live root session: child host, item log, turn slot and SSE channel.
 pub(crate) struct SessionRuntime {
     pub(super) child: Arc<AcpChild>,
@@ -22,6 +71,8 @@ pub(crate) struct SessionRuntime {
     /// 未变才写回；新 turn 的 `0` 或 prompt 回复会递增代次，旧探测因此不能把更晚
     /// 的 `1` 覆盖成 `0`（仅比较计数无法识别 `1 → 0 → 1`）。
     pub(super) pending_background: AtomicU64,
+    /// 后台探测的租约/退避/失败计数；随宿主代次替换，不持久化。
+    background_probe: parking_lot::Mutex<BackgroundProbeState>,
     /// Test-only stand-in for [`Self::vault`]: the real Vault host needs a full
     /// bridge, and retirement routing is what the lib test exercises.
     #[cfg(test)]
@@ -56,6 +107,7 @@ impl SessionRuntime {
             vault: None,
             artifact_expires_at: None,
             pending_background: AtomicU64::new(0),
+            background_probe: parking_lot::Mutex::new(BackgroundProbeState::default()),
             #[cfg(test)]
             vault_marker: false,
             gate,
@@ -79,17 +131,113 @@ impl SessionRuntime {
         {
             return false;
         }
-        if self.pending_background() == 0 {
+        if self.pending_background() == 0 && !self.child.owns_host().await {
             return true;
         }
-        match peri_time::timeout(Duration::from_secs(2), self.refresh_pending_background()).await {
-            Ok(Ok(pending)) => pending == 0,
-            _ => {
-                tracing::warn!(
+        match self
+            .probe_background(tokio::time::Instant::now(), Duration::from_secs(2))
+            .await
+        {
+            BackgroundProbe::Confirmed(pending) => pending == 0,
+            BackgroundProbe::Unconfirmed { attempts } => {
+                tracing::debug!(
                     logical_id = id.as_str(),
+                    attempts,
                     "delaying artifact token renewal until background work is confirmed idle"
                 );
                 false
+            }
+            BackgroundProbe::Exhausted => {
+                tracing::warn!(
+                    logical_id = id.as_str(),
+                    "background probe retries exhausted; escalating artifact renewal"
+                );
+                true
+            }
+        }
+    }
+
+    /// 读取宿主后台工作：成功确认后授予短期租约，失败按指数退避并累计有界失败；
+    /// 达到上限后返回 [`BackgroundProbe::Exhausted`] 供调用方最终升级。
+    /// 未知结果不会更改已报告的 `pending_background` 快照。
+    pub(super) async fn probe_background(
+        &self,
+        now: tokio::time::Instant,
+        timeout: Duration,
+    ) -> BackgroundProbe {
+        let generation = self.pending_background.load(Ordering::SeqCst) >> 32;
+        {
+            let state = self.background_probe.lock();
+            if let Some((at, pending, confirmed_generation)) = state.confirmed {
+                if confirmed_generation == generation
+                    && now.saturating_duration_since(at) < BACKGROUND_PROBE_LEASE
+                {
+                    return BackgroundProbe::Confirmed(pending);
+                }
+            }
+            if let Some(retry_after) = state.retry_after {
+                if now < retry_after {
+                    return state.outcome();
+                }
+            }
+        }
+        let result = peri_time::timeout(timeout, self.refresh_pending_background()).await;
+        let current_generation = self.pending_background.load(Ordering::SeqCst) >> 32;
+        match result {
+            Ok(Ok(pending)) => {
+                if current_generation == generation {
+                    let mut state = self.background_probe.lock();
+                    state.failures = 0;
+                    state.retry_after = None;
+                    state.confirmed = (pending == 0).then_some((now, pending, current_generation));
+                }
+                BackgroundProbe::Confirmed(pending)
+            }
+            Ok(Err(error)) => {
+                self.record_probe_failure(now, generation, current_generation, &error.to_string())
+            }
+            Err(_) => self.record_probe_failure(
+                now,
+                generation,
+                current_generation,
+                "host background probe timed out",
+            ),
+        }
+    }
+
+    fn record_probe_failure(
+        &self,
+        now: tokio::time::Instant,
+        generation: u64,
+        current_generation: u64,
+        reason: &str,
+    ) -> BackgroundProbe {
+        if current_generation != generation {
+            // 探测期间已有新 turn 写入更快照：本次失败不污染新代次预算。
+            return BackgroundProbe::Unconfirmed { attempts: 1 };
+        }
+        let mut state = self.background_probe.lock();
+        state.confirmed = None;
+        state.failures = state.failures.saturating_add(1);
+        if state.failures >= BACKGROUND_PROBE_MAX_FAILURES {
+            state.retry_after = None;
+            tracing::warn!(
+                failures = state.failures,
+                reason,
+                "host background probe exhausted retries; caller may escalate"
+            );
+            BackgroundProbe::Exhausted
+        } else {
+            let backoff = background_probe_backoff(state.failures);
+            state.retry_after = Some(now + backoff);
+            tracing::warn!(
+                failures = state.failures,
+                backoff_ms = u64::try_from(backoff.as_millis()).unwrap_or(u64::MAX),
+                reason,
+                "host background probe failed; backing off without treating it as pending work"
+            );
+            BackgroundProbe::Unconfirmed {
+                attempts: state.failures,
             }
         }
     }
@@ -103,6 +251,8 @@ impl SessionRuntime {
     ///
     /// 递增代次让探测期间已发起的结果失效（见 `pending_background` 字段）。
     pub(super) fn set_pending_background(&self, pending: u32) {
+        // 新 turn/回复推进快照代次，旧租约与退避预算一并作废。
+        *self.background_probe.lock() = BackgroundProbeState::default();
         let mut current = self.pending_background.load(Ordering::SeqCst);
         loop {
             let generation = current >> 32;

@@ -2,11 +2,6 @@ use peri_agent::middleware::capabilities as hook_state;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-#[cfg(unix)]
-use std::collections::HashMap;
-#[cfg(unix)]
-use std::path::PathBuf;
-
 use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use peri_agent::agent::react::Reasoning;
@@ -22,8 +17,6 @@ use peri_agent::session::FrozenContext;
 use peri_agent::session::Session;
 use peri_agent::tools::BaseTool;
 use peri_agent::tools::ToolContext;
-#[cfg(unix)]
-use peri_middlewares::hooks::{HookEvent, HookMiddleware, HookType, RegisteredHook};
 use peri_middlewares::permission::default_requires_approval;
 use peri_middlewares::permission::PermissionMiddleware;
 use peri_middlewares::permission::PermissionMode;
@@ -227,8 +220,14 @@ async fn grep_path_parameter_is_preserved_not_renamed_to_file_path() {
             json!({"tool_name": "Grep", "params": {"pattern": "tokio|serde", "path": "/tmp/a"}}),
         ),
     ] {
-        let reasoning =
-            Reasoning::with_tools("", vec![ToolCall::new("call-grep-1", wrapper_name, input)]);
+        let reasoning = Reasoning::with_tools(
+            "",
+            vec![ToolCall::new(
+                format!("grep-{wrapper_name}"),
+                wrapper_name,
+                input,
+            )],
+        );
         let outcome = tool_dispatch::dispatch_tools(
             &context,
             &reasoning,
@@ -369,64 +368,6 @@ fn duplicate_alias_fixture_is_rejected_by_catalog() {
     assert!(matches!(error, CatalogRefreshError::AliasConflict));
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn hook_receives_canonical_alias_identity() {
-    let invoked = Arc::new(Mutex::new(Vec::new()));
-    let bash: Arc<dyn BaseTool> = Arc::new(RecordingTool {
-        name: "Bash",
-        aliases: &["Shell"],
-        calls: Arc::clone(&invoked),
-        schema: json!({}),
-    });
-    let hook = RegisteredHook {
-        hook: serde_json::from_value::<HookType>(json!({
-            "type": "command",
-            "command": "exit 2"
-        }))
-        .unwrap(),
-        event: HookEvent::PreToolUse,
-        matcher: Some("Bash".to_string()),
-        plugin_name: "contract".to_string(),
-        plugin_id: "contract".to_string(),
-        plugin_source: None,
-        plugin_root: PathBuf::from("/tmp"),
-        plugin_data_dir: PathBuf::from("/tmp"),
-        plugin_options: HashMap::new(),
-    };
-    let mode = SharedPermissionMode::new(PermissionMode::Bypass);
-    let hook_middleware = HookMiddleware::new(
-        vec![hook],
-        Arc::new(|| unreachable!("command hook needs no LLM")),
-        "/tmp",
-        "contract",
-        "/tmp/transcript",
-        mode,
-        "test",
-    );
-    let mut tools = BTreeMap::new();
-    tools.insert("Bash".to_string(), bash);
-    let mut chain = MiddlewareChain::new();
-    chain.add(Box::new(hook_middleware));
-    let (context, _) = make_context(tools, chain);
-    let reasoning = Reasoning::with_tools(
-        "",
-        vec![ToolCall::new("shell", "SHELL", json!({"command": "true"}))],
-    );
-
-    let outcome = tool_dispatch::dispatch_tools(
-        &context,
-        &reasoning,
-        &context.runtime.tool_catalog.snapshot(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-
-    assert!(outcome.results[0].1.is_error);
-    assert!(invoked.lock().is_empty());
-}
-
 #[tokio::test]
 async fn accept_edit_applies_to_wrapper_write_and_edit_but_not_bash_or_mcp() {
     let policy = Arc::new(Mutex::new(Vec::new()));
@@ -482,14 +423,14 @@ async fn accept_edit_applies_to_wrapper_write_and_edit_but_not_bash_or_mcp() {
             ],
         ),
     ] {
+        // The two aliases share a session, but each batch is a new model response.
+        let ids = ["write", "edit", "bash", "mcp"].map(|name| format!("{wrapper_name}-{name}"));
         let reasoning = Reasoning::with_tools(
             "",
-            vec![
-                ToolCall::new("write", wrapper_name, inputs[0].clone()),
-                ToolCall::new("edit", wrapper_name, inputs[1].clone()),
-                ToolCall::new("bash", wrapper_name, inputs[2].clone()),
-                ToolCall::new("mcp", wrapper_name, inputs[3].clone()),
-            ],
+            ids.iter()
+                .zip(inputs)
+                .map(|(id, input)| ToolCall::new(id, wrapper_name, input))
+                .collect(),
         );
 
         let outcome = tool_dispatch::dispatch_tools(
@@ -501,13 +442,16 @@ async fn accept_edit_applies_to_wrapper_write_and_edit_but_not_bash_or_mcp() {
         .await
         .unwrap();
 
-        let result_by_id: std::collections::HashMap<_, _> = outcome
+        assert_eq!(outcome.results.len(), ids.len());
+        for ((call, result), (id, expected_error)) in outcome
             .results
             .iter()
-            .map(|(_, result)| (result.tool_call_id.as_str(), result))
-            .collect();
-        assert!(!result_by_id["write"].is_error && !result_by_id["edit"].is_error);
-        assert!(result_by_id["bash"].is_error && result_by_id["mcp"].is_error);
+            .zip(ids.iter().zip([false, false, true, true]))
+        {
+            assert_eq!(&call.id, id);
+            assert_eq!(&result.tool_call_id, id);
+            assert_eq!(result.is_error, expected_error, "{id}: {result:?}");
+        }
     }
 
     assert_eq!(

@@ -91,62 +91,33 @@ async fn remote_enqueue_dropped_batch_is_not_accepted() {
     assert_eq!(super::work_state(&fixture, &thread).await, WorkState::Idle);
 }
 
-/// Existing 路径的提升失败必须 fail-closed：返回可重试错误，调用方用同一 ID 重试后变
-/// `working`，不把「已接纳、意图未落地」伪装成成功。
+/// 既有事实不能让 Stop 失效，首次接纳的 B 不受迟到的旧 Stop 影响。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_enqueue_existing_promotion_failure_returns_error_then_retry_promotes() {
+async fn remote_work_is_scoped_to_the_admitted_input() {
     let fixture = super::fixture().await;
     let thread = super::thread("mq-thread");
     let id = MessageId::new();
-    fixture
-        .data
-        .set_work_state(&thread, WorkState::Idle)
+    let store = &fixture.data;
+    store
+        .mq_enqueue(&thread, super::input(id, "A"))
         .await
         .unwrap();
-    fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
+    store.stop_work_for_inputs(&thread, &[id]).await.unwrap();
+    let replay = store
+        .mq_enqueue(&thread, super::input(id, "A"))
         .await
         .unwrap();
-    fixture
-        .data
-        .set_work_state(&thread, WorkState::Idle)
-        .await
-        .unwrap();
-    fixture
-        .data
-        .inject_faults(FaultPlan {
-            drop_before_send: Some("work_state_promote".to_owned()),
-            ..Default::default()
-        })
-        .await;
-
-    let error = fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(
-            error.kind(),
-            SessionResourceErrorKind::PersistenceUncertain { .. }
-        ),
-        "提升失败必须是可重试错误，而不是接纳成功: {error:?}"
-    );
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
-        super::mq_rows(&fixture, &thread).await,
-        1,
-        "同 ID 不产生第二行"
+        super::work_state(&fixture, &thread).await,
+        WorkState::Stopped
     );
-    assert_eq!(super::work_state(&fixture, &thread).await, WorkState::Idle);
-
-    let retry = fixture
-        .data
-        .mq_enqueue(&thread, super::input(id, "wake"))
+    store
+        .mq_enqueue(&thread, super::input(MessageId::new(), "B"))
         .await
         .unwrap();
-    assert_eq!(retry.disposition, MqEnqueueDisposition::Existing);
+    store.stop_work_for_inputs(&thread, &[id]).await.unwrap();
     assert_eq!(
         super::work_state(&fixture, &thread).await,
         WorkState::Working
@@ -304,7 +275,7 @@ async fn remote_finalize_unknown_reply_is_retryable() {
     );
 }
 
-/// 结算维护接收方工作意图：EnsureProcessing 提升、passive 不提升、stopped 不解除。
+/// 结算维护接收方工作意图：新到独立结果可在 Stop 后重新取得资格，passive 不提升。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn remote_finalize_maintains_receiver_work_intent() {
@@ -356,13 +327,13 @@ async fn remote_finalize_maintains_receiver_work_intent() {
             AgentStatus::Done,
             WorkState::Idle,
             &target,
-            super::terminal_input(MessageId::new(), "stopped stays"),
+            super::terminal_input(MessageId::new(), "fresh delivery after stop"),
         )
         .await
         .unwrap();
     assert_eq!(
         super::work_state(&fixture, &target).await,
-        WorkState::Stopped
+        WorkState::Working
     );
 }
 
@@ -442,7 +413,7 @@ async fn remote_finalize_later_terminal_does_not_overwrite_the_first() {
         .await
         .unwrap();
 
-    let error = fixture
+    let late = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -452,11 +423,8 @@ async fn remote_finalize_later_terminal_does_not_overwrite_the_first() {
             super::terminal_input(MessageId::new(), "child failed"),
         )
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error.kind(), SessionResourceErrorKind::Conflict { .. }),
-        "先提交的终态已生效且新结果未落地: {error:?}"
-    );
+        .expect("已终态 child 的迟到结算成功 no-op");
+    assert_eq!(late.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
         ("done".to_owned(), "idle".to_owned()),
@@ -532,6 +500,51 @@ async fn remote_finalize_does_not_overwrite_a_settlement_committed_after_the_rea
     assert_eq!(super::work_state(&fixture, &target).await, WorkState::Idle);
 }
 
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn remote_retried_result_cannot_terminate_a_resumed_child() {
+    let fixture = super::fixture().await;
+    let child = super::thread("other-thread");
+    let target = super::thread("mq-thread");
+    let message = super::terminal_input(MessageId::new(), "original result");
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
+        MqEnqueueDisposition::AlreadyHandedOff,
+    ] {
+        let outcome = fixture
+            .data
+            .finalize_child_terminal(
+                &child,
+                AgentStatus::Done,
+                WorkState::Idle,
+                &target,
+                message.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.disposition, expected);
+        if expected == MqEnqueueDisposition::Inserted {
+            reset_child_active(&fixture, &child).await;
+        } else if expected == MqEnqueueDisposition::Existing {
+            assert_eq!(super::mq_rows(&fixture, &target).await, 1);
+            fixture
+                .data
+                .mq_receive(
+                    &target,
+                    super::selection(&outcome.entry, super::MqReceiveDisposition::Commit),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        super::terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), "working".to_owned())
+    );
+    assert_eq!(super::mq_rows(&fixture, &target).await, 0);
+}
+
 /// 结果投递回 child 自己（恢复期）不构成新的接收方，不得把刚写的终态重新提升为 `working`。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
@@ -563,7 +576,7 @@ async fn remote_finalize_target_equals_child_keeps_work_state() {
     );
 }
 
-/// 同 ID 结果已落地：重复结算（甚至状态与正文不同）必须成功 no-op，不改写任何事实。
+/// 已终态 child 的重复/变化结果（含 panic 兜底）是成功 no-op，不改写任何事实。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn remote_finalize_is_idempotent_once_landed() {
@@ -598,7 +611,7 @@ async fn remote_finalize_is_idempotent_once_landed() {
             super::terminal_input(id, "panic B"),
         )
         .await
-        .unwrap();
+        .expect("结果 ID 已落地时重复结算必须成功 no-op");
     assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         super::terminal_facts(&fixture, &child).await,
@@ -662,6 +675,42 @@ async fn remote_finalize_conflict_does_not_write_terminal_state() {
         ("active".to_owned(), "working".to_owned())
     );
     assert_eq!(super::mq_rows(&fixture, &target).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn remote_finalize_same_target_history_after_read_keeps_child_active() {
+    let fixture = super::fixture().await;
+    let child = super::thread("other-thread");
+    let target = super::thread("mq-thread");
+    reset_child_active(&fixture, &child).await;
+    let id = MessageId::new();
+    *fixture.transport.before_batch.lock().unwrap() = Some(format!(
+        "INSERT INTO messages (message_id, thread_id, role, content)
+         VALUES ('{}', '{}', 'user', 'different body')",
+        id.as_uuid(),
+        target.as_str()
+    ));
+    let outcome = fixture
+        .data
+        .finalize_child_terminal(
+            &child,
+            AgentStatus::Done,
+            WorkState::Idle,
+            &target,
+            super::terminal_input(id, "child done"),
+        )
+        .await
+        .expect("非严格来源的同 ID 复用按已移交忽略");
+    assert_eq!(
+        outcome.disposition,
+        MqEnqueueDisposition::AlreadyHandedOff,
+        "历史已存在同 ID 时不得追加结果"
+    );
+    assert_eq!(
+        super::terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), "working".to_owned())
+    );
 }
 
 /// 批前读取与提交之间的冲突由批内守卫拦下：终态不得越过守卫提交。

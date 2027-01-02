@@ -43,6 +43,7 @@ fn assistant_blocks(id: u128, text: &str, calls: &[(&str, &str)]) -> BaseMessage
         ));
     }
     BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: message_id(id),
         content: MessageContent::Blocks(blocks),
         tool_calls: calls
@@ -352,6 +353,7 @@ fn root_after_full_follows_the_summary_that_carries_it() {
     let call = assistant_blocks(0x10, "old step", &[("call-a", "Read")]);
     let result = tool_text(0x11, "call-a", "old result");
     let summary = BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: message_id(0x12),
         tool_calls: Vec::new(),
         content: MessageContent::text("[Summary of earlier work]"),

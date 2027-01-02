@@ -69,6 +69,7 @@ async fn test_agent_done_forwards_turn_done_to_bridges() {
 
     notif_tx
         .send(AcpNotification::AgentDone {
+            pending_continuation: false,
             session_id: "s1".into(),
             stop_reason: "end_turn".into(),
             request_id: None,
@@ -90,6 +91,7 @@ async fn test_agent_done_cancelled_forwards_request_id_to_turn_interrupted() {
 
     notif_tx
         .send(AcpNotification::AgentDone {
+            pending_continuation: false,
             session_id: "s1".into(),
             stop_reason: "cancelled".into(),
             request_id: Some("rid-1".into()),

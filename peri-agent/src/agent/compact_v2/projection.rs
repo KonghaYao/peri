@@ -2,7 +2,7 @@
 //!
 //! ## render_llm_view 纯函数
 //!
-//! 根据 `MicroCompactPlan` + `ProviderCapabilities` 渲染 LLM 可见消息列表：
+//! 根据 历史投影 + `ProviderCapabilities` 渲染 LLM 可见消息列表：
 //! - 不修改 Transcript，不写 flags，不调数据库
 //! - 正确处理所有 ContentBlock 类型（Text/Image/Document/ToolUse/ToolResult/Reasoning）
 //! - Tool input 投影后保持 JSON object 根类型
@@ -30,7 +30,8 @@ pub use projection_plan::ProviderProtocol;
 
 pub use projection_plan::ProviderCapabilities;
 
-pub use projection_plan::MicroCompactPlan;
+#[cfg(test)]
+pub(crate) use projection_plan::FixturePlan;
 
 pub use projection_plan::NO_PERSISTED_DIRECTIVES;
 
@@ -65,13 +66,12 @@ pub(crate) use projection_plan::estimate_projection_chars;
 
 use projection_plan::effective_tool_result_action;
 
-pub(crate) use projection_plan::render_persisted_llm_view_with_protected;
-
 pub use projection_plan::render_persisted_llm_view;
 
 pub use projection_plan::render_llm_view;
 
-pub use projection_plan::render_micro_plan;
+#[cfg(test)]
+pub(crate) use projection_plan::render_fixture_plan;
 
 use projection_plan::head_tail_geometry;
 

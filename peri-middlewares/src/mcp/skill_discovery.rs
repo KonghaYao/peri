@@ -4,7 +4,7 @@
 //!
 //! 异步语义（spec B.1）：不阻塞连接初始化与首 turn；发现完成静默（不注入
 //! agent 上下文）；失败仅告警日志，不影响连接。任务由 McpMiddleware 的
-//! `before_agent` 投影 spawn，持 session cancel token。
+//! `before_reason_catalog` 投影 spawn，持 session cancel token。
 //!
 //! 规范要点（SEP-2640 v1，2026-08-05 定稿）：
 //! - host MUST NOT 仅凭 URI scheme 断定资源是技能——发现走 `skills/list`

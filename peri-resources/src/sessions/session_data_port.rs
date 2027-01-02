@@ -53,10 +53,6 @@ pub(crate) trait SessionDataPort: Send + Sync {
         None
     }
 
-    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
-        None
-    }
-
     async fn finish_close(&self, id: &ThreadId) -> SessionResourceResult<()>;
     async fn close_settlement(
         &self,
@@ -681,6 +677,14 @@ pub(crate) trait SessionDataPort: Send + Sync {
     ///
     /// 默认实现返回 `Unsupported`：工作意图要么如实持久化，要么显式拒绝。
     async fn set_work_state(&self, _id: &ThreadId, _state: WorkState) -> SessionResourceResult<()> {
+        Err(super::failure::unsupported())
+    }
+
+    async fn stop_work_for_inputs(
+        &self,
+        _id: &ThreadId,
+        _inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
         Err(super::failure::unsupported())
     }
 

@@ -8,7 +8,7 @@
 //! 1. 从投影型 [`peri_agent::session::exec::executor::SessionContext`]（`peri-agent::session::exec::executor`）投影
 //!    构造 [`StageBuildInput`]（会话数据逐字段对应；注入面按原 ACP 语义构造）；
 //! 2. 经注入参数接入装配器（`MiddlewareChainAssembler`，宿主传
-//!    `ProductionChainAssembler`）与 compact hook 闭包，调用 peri_agent 正式
+//!    `ProductionChainAssembler`），调用 peri_agent 正式
 //!    `build_stage_context`，**透传**其 `V2AgentOutput`（本地不再定义同名类型）。
 //!
 //! 注入面（原 ACP 特有构造）在此构造：
@@ -16,15 +16,13 @@
 //!   feature 与 WorkflowTool 条件注册同源——`workflow_executor.is_some()`）；
 //! - `system_builder`：SubAgent system prompt 构建器（无 workflow feature +
 //!   frozen date）；
-//! - `compact_pre_hook` / `compact_post_hook`：经注入参数接入（宿主
-//!   host/prompt.rs `build_compact_hooks` 构造，本模块不再承载）；
 //! - `langfuse_bridge_factory`：由宿主 turn 级 Langfuse hooks 捕获后传入；
-//! - `shared_queue` / `idle_inbox` / `launch_cron_bridge`：经
+//! - `shared_queue` / `launch_cron_bridge`：经
 //!   [`peri_acp_types::session::SessionAccessPort`] 定位（原 `SessionManager` 路径；None = print mode /
 //!   无 session，走 turn 级 CronOwner 路径）。
 //!
 //! 依赖方向（§0）：本模块只依赖 peri-acp-types / peri-agent（执行面）/
-//! crate 内部（prompt 渲染）。装配器与 compact hook fire 动作经注入参数接入，
+//! crate 内部（prompt 渲染）。装配器经注入参数接入，
 //! 本模块不再引用 middlewares。
 
 use std::sync::Arc;
@@ -36,7 +34,6 @@ use peri_acp_types::frozen::ChildHandlerFactory;
 use peri_acp_types::frozen::ThreadPersistence;
 use peri_acp_types::goal::GoalController;
 use peri_acp_types::mcp_skills::McpSkillRegistry;
-use peri_acp_types::session::SessionInbox;
 use peri_agent::agent::async_tasks::TaskManager;
 use peri_agent::agent::LangfuseBridgeLike;
 use peri_agent::session::exec::executor::FrozenSessionData;
@@ -58,12 +55,7 @@ use crate::session;
 /// 从投影型 [`peri_agent::session::exec::executor::SessionContext`] 构造 [`StageBuildInput`] 并调用 peri_agent 正式
 /// `build_stage_context`（stage 装配本体，`peri-agent/src/session/exec/stage_builder.rs`）。
 ///
-/// 签名保持 ACP 装配面形态（18 参数）：前 17 个与正式签名一一对应
-/// （`assembler` 为链装配器注入——宿主传 `ProductionChainAssembler`；
-/// `compact_pre_hook` / `compact_post_hook` 为 compact hook 闭包注入——宿主
-/// `host/prompt.rs build_compact_hooks` 构造），第 18 个 `langfuse_bridge_factory`
-/// 为 ACP 特有注入面（宿主 turn 级 Langfuse hooks 构造的闭包工厂；正式实现的
-/// Langfuse bridge 经 `StageBuildInput::langfuse_bridge_factory` 消费）。
+/// 宿主注入生产链装配器与 Langfuse bridge 工厂。
 ///
 /// 返回 peri_agent 的 [`V2AgentOutput`]（透传；`StageBuildFn` 契约类型）。
 ///
@@ -76,8 +68,6 @@ use crate::session;
 pub(crate) fn build_stage_context(
     ctx: &crate::session::executor::SessionContext,
     assembler: &dyn MiddlewareChainAssembler<Context = AssemblyContext, Output = ChainAssembly>,
-    compact_pre_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    compact_post_hook: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
     cached_llm: Option<&CachedLlmInstances>,
     frozen_session: FrozenSessionData,
     event_handler: Arc<dyn AgentEventHandler>,
@@ -116,24 +106,6 @@ pub(crate) fn build_stage_context(
             ),
             _ => peri_acp_types::session::MessageQueue::new(),
         });
-    // 会话级 SessionInbox（await-wake 路径；allow_await_wake 由宿主装配面判定）
-    let idle_inbox: Option<Arc<SessionInbox>> = if ctx.allow_await_wake {
-        session_access
-            .as_ref()
-            .and_then(|sa| sa.session_inbox(&ctx.session_id))
-    } else {
-        None
-    };
-    // 会话级 idle-suspended 标志（与 idle_inbox 同源注入；await_wake 挂起期间
-    // executor 置 true，宿主 dispatch_prompt_turn 据此把挂起期间到达的用户
-    // prompt 注入 inbox 唤醒 loop，而非在 prompt lock 上阻塞）。
-    let idle_suspended_flag: Option<Arc<std::sync::atomic::AtomicBool>> = if ctx.allow_await_wake {
-        session_access
-            .as_ref()
-            .and_then(|sa| sa.idle_suspended_flag(&ctx.session_id))
-    } else {
-        None
-    };
     // session 级 cron bridge 惰性启动器（SessionManager 路径；无则走
     // print 模式 turn 级 CronOwner——正式实现内部处理）
     let launch_cron_bridge: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>> =
@@ -230,8 +202,6 @@ pub(crate) fn build_stage_context(
         )
     };
 
-    // ── 注入面：compact plugin hook 回调（宿主 host/prompt.rs
-    //    build_compact_hooks 构造，经参数接入；语义同迁移前 stage_builder：
     //    tokio::spawn 转发 fire_pre_compact / fire_post_compact，不阻塞管线）──
 
     // ── StageBuildInput 投影（会话数据逐字段对应 + 注入面）──
@@ -246,7 +216,6 @@ pub(crate) fn build_stage_context(
         plugin_skill_roots: ctx.plugin_skill_roots.clone(),
         agent_catalog: Arc::clone(&ctx.agent_catalog),
         plugin_loaded: ctx.plugin_loaded.clone(),
-        hook_groups: ctx.hook_groups.clone(),
         session_start_source: ctx.session_start_source.clone(),
         cron_scheduler: ctx.cron_scheduler.clone(),
         mcp_pool: ctx.mcp_pool.clone(),
@@ -255,9 +224,7 @@ pub(crate) fn build_stage_context(
         shared_tools: Arc::clone(&ctx.shared_tools),
         session_resources: ctx.session_resources.clone(),
         thread_id: ctx.thread_id.clone(),
-        async_result_mailbox: ctx.async_result_mailbox.clone(),
         pending_compact: ctx.pending_compact.clone(),
-        compact_exposure: Arc::clone(&ctx.compact_exposure),
         // 注入面
         model_name: ctx.provider_model_name.clone(),
         provider_name: ctx.provider_name.clone(),
@@ -288,15 +255,11 @@ pub(crate) fn build_stage_context(
         system_builder,
         langfuse_bridge_factory,
         shared_queue,
-        idle_inbox,
-        idle_suspended_flag,
         launch_cron_bridge,
         launch_mcp_subscription,
         mcp_skill_registry,
         command_registry,
         tool_invocation_resolver: Arc::clone(&ctx.tool_invocation_resolver),
-        compact_pre_hook,
-        compact_post_hook,
         // MetaHarness：装配期关闭集合与段落覆盖均从同一 frozen snapshot
         // 派生，禁止回退当轮 SessionContext/config（设计 §2.5）。
         meta_harness_disabled: frozen.meta_harness.disabled_middlewares.clone(),

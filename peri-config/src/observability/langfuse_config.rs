@@ -258,9 +258,9 @@ pub fn resolve(
         }
     }
 
-    // 新键的胜出值非法时整体失败：不隐退回退，也不发布部分结果。
-    spool::resolve_into(&mut config, langfuse, environment)?;
-    resolve_trace_attrs(environment, &mut config)?;
+    // 新键逐键解析：非法胜出值告警并回落该键默认值，不阻断快照发布。
+    spool::resolve_into(&mut config, langfuse, environment);
+    resolve_trace_attrs(environment, &mut config);
 
     Ok(config)
 }
@@ -280,26 +280,25 @@ fn parse_trace_tags_text(text: &str) -> Vec<String> {
 ///
 /// metadata 原样透传，Peri 不推断键或值，也不与任何内部字段做键级合并（合并语义由
 /// tracer 决定）。`LANGFUSE_METADATA` 要求可解析为 JSON 对象的文本，`LANGFUSE_TAGS`
-/// 为逗号分隔文本（空串得到空列表）。非法值只报键名、来源与原因，不回显原值。
-fn resolve_trace_attrs(
-    environment: &BTreeMap<String, String>,
-    config: &mut LangfuseConfig,
-) -> Result<(), LangfuseConfigError> {
+/// 为逗号分隔文本（空串得到空列表）。非法 metadata 只告警键名、来源与原因，不回显原值，
+/// 并保持空默认值。
+fn resolve_trace_attrs(environment: &BTreeMap<String, String>, config: &mut LangfuseConfig) {
     if let Some(text) = environment.get("LANGFUSE_METADATA") {
-        let fields = serde_json::from_str::<serde_json::Value>(text)
+        match serde_json::from_str::<serde_json::Value>(text)
             .ok()
             .and_then(|value| value.as_object().cloned())
-            .ok_or(LangfuseConfigError::Invalid {
+        {
+            Some(fields) => config.metadata = fields.into_iter().collect(),
+            None => spool::warn_invalid(LangfuseConfigError::Invalid {
                 key: "LANGFUSE_METADATA",
                 origin: ConfigValueSource::Environment,
                 reason: TRACE_METADATA_REASON,
-            })?;
-        config.metadata = fields.into_iter().collect();
+            }),
+        }
     }
     if let Some(text) = environment.get("LANGFUSE_TAGS") {
         config.tags = parse_trace_tags_text(text);
     }
-    Ok(())
 }
 
 pub(super) fn collect_environment() -> BTreeMap<String, String> {

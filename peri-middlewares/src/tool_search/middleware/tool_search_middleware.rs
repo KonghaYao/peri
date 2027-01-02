@@ -8,11 +8,11 @@ use super::{
 ///
 /// 职责：
 /// 1. 注册 ToolSearch 和 ToolInvoke 两个元工具
-/// 2. 在 before_agent 时注入延迟工具列表到 system prompt
+/// 2. 在 before_reason_catalog 时注入延迟工具列表到 system prompt
 pub struct ToolSearchMiddleware {
     pub(super) tool_search_index: Arc<ToolSearchIndex>,
     pub(super) shared_tools: Arc<RwLock<BTreeMap<String, Arc<dyn BaseTool>>>>,
-    /// Cached prompt contribution (populated in before_agent, returned by prompt_contribution).
+    /// Cached prompt contribution (populated in before_reason_catalog, returned by prompt_contribution).
     pub(super) cached_contribution: Arc<StdRwLock<Option<String>>>,
     /// 当前索引绑定的 deferred snapshot 指纹。
     pub(super) deferred_fingerprint: Arc<StdRwLock<Option<String>>>,
@@ -50,6 +50,40 @@ impl ToolSearchMiddleware {
         .expect("tool snapshot fingerprint must serialize")
     }
 
+    fn describe_meta_tools(
+        guard: &mut BTreeMap<String, Arc<dyn BaseTool>>,
+        request_index: Arc<ToolSearchIndex>,
+    ) {
+        let direct_names: Vec<String> = guard
+            .iter()
+            .filter(|(_, tool)| tool.is_direct() && tool.visible_to_model())
+            .map(|(name, _)| name.clone())
+            .collect();
+        if guard.get(TOOL_SEARCH_NAME).is_some_and(|tool| {
+            tool.mcp_server_name().is_none() && tool.namespace() == Some("meta")
+        }) {
+            guard.insert(
+                TOOL_SEARCH_NAME.to_string(),
+                Arc::new(SearchExtraTools::with_direct_tools(
+                    Arc::clone(&request_index),
+                    direct_names.iter().map(String::as_str),
+                )),
+            );
+        }
+        let request_resolver = Arc::new(RwLock::new(guard.clone()));
+        if guard.get(TOOL_INVOKE_NAME).is_some_and(|tool| {
+            tool.mcp_server_name().is_none() && tool.namespace() == Some("meta")
+        }) {
+            guard.insert(
+                TOOL_INVOKE_NAME.to_string(),
+                Arc::new(ExecuteExtraTool::with_direct_tools(
+                    request_resolver,
+                    direct_names.iter().map(String::as_str),
+                )),
+            );
+        }
+    }
+
     pub(super) async fn rebind_catalog(
         &self,
         state: &mut dyn hook_state::CatalogState,
@@ -70,40 +104,13 @@ impl ToolSearchMiddleware {
                 Some(tools) => tools.write(),
                 None => self.shared_tools.write(),
             };
-            let direct_names: Vec<String> = guard
-                .iter()
-                .filter(|(_, tool)| tool.is_direct() && tool.visible_to_model())
-                .map(|(name, _)| name.clone())
-                .collect();
             deferred_arcs = guard
                 .iter()
                 .filter(|(_, tool)| !tool.is_direct() && tool.visible_to_model())
                 .map(|(_, tool)| Arc::clone(tool))
                 .collect();
             request_index.build(deferred_arcs.clone());
-            if guard.get(TOOL_SEARCH_NAME).is_some_and(|tool| {
-                tool.mcp_server_name().is_none() && tool.namespace() == Some("meta")
-            }) {
-                guard.insert(
-                    TOOL_SEARCH_NAME.to_string(),
-                    Arc::new(SearchExtraTools::with_direct_tools(
-                        Arc::clone(&request_index),
-                        direct_names.iter().map(String::as_str),
-                    )),
-                );
-            }
-            let request_resolver = Arc::new(RwLock::new(guard.clone()));
-            if guard.get(TOOL_INVOKE_NAME).is_some_and(|tool| {
-                tool.mcp_server_name().is_none() && tool.namespace() == Some("meta")
-            }) {
-                guard.insert(
-                    TOOL_INVOKE_NAME.to_string(),
-                    Arc::new(ExecuteExtraTool::with_direct_tools(
-                        request_resolver,
-                        direct_names.iter().map(String::as_str),
-                    )),
-                );
-            }
+            Self::describe_meta_tools(&mut guard, Arc::clone(&request_index));
             direct_arcs = guard
                 .iter()
                 .filter(|(_, tool)| tool.is_direct() && tool.visible_to_model())
@@ -170,8 +177,9 @@ impl Middleware for ToolSearchMiddleware {
             .clone()
     }
 
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        self.rebind_catalog(state).await
+    fn initial_tool_descriptions(&self, tools: &peri_agent::agent::stages::SharedToolMap) {
+        let mut guard = tools.write();
+        Self::describe_meta_tools(&mut guard, Arc::clone(&self.tool_search_index));
     }
 
     async fn before_reason_catalog(

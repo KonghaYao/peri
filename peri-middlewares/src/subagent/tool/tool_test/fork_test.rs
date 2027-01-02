@@ -2,7 +2,6 @@ use super::Arc;
 use super::BaseMessage;
 use super::BaseTool;
 use super::HostFixture;
-use super::RwLock;
 use super::SubAgentTool;
 use super::SubagentLlmSource;
 
@@ -11,9 +10,7 @@ use super::SubagentLlmSource;
 /// Fork inherits parent messages
 #[tokio::test]
 async fn test_fork_inherits_parent_messages() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-    parent_messages.write().push(BaseMessage::human("Hello"));
-    parent_messages.write().push(BaseMessage::ai("Hi there"));
+    let parent_messages = vec![BaseMessage::human("Hello"), BaseMessage::ai("Hi there")];
 
     let msg_capture: Arc<std::sync::Mutex<usize>> = Arc::new(std::sync::Mutex::new(0));
     let msg_capture_clone = Arc::clone(&msg_capture);
@@ -41,22 +38,19 @@ async fn test_fork_inherits_parent_messages() {
     crate::subagent::test_support::fixture_model_impl!(ForkTestLLM);
 
     let host = HostFixture::open("fixture-fork-inherit").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(ForkTestLLM {
-                        msg_count: Arc::clone(&msg_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(Arc::clone(&parent_messages)),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(ForkTestLLM {
+                    msg_count: Arc::clone(&msg_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     let result = host
         .invoke_and_wait(
@@ -65,7 +59,7 @@ async fn test_fork_inherits_parent_messages() {
                 "fork": true,
                 "prompt": "do the thing"
             }),
-            host.context(&[]),
+            host.context(&parent_messages),
         )
         .await
         .unwrap();
@@ -87,8 +81,6 @@ async fn test_fork_inherits_parent_messages() {
 /// Fork registers all tools including Agent (no hard-coded exclusion)
 #[tokio::test]
 async fn test_fork_tool_surface_excludes_child_absent_capabilities() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let tools_capture: Arc<std::sync::Mutex<Vec<String>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
     let tools_capture_clone = Arc::clone(&tools_capture);
@@ -132,22 +124,19 @@ async fn test_fork_tool_surface_excludes_child_absent_capabilities() {
     ];
 
     let host = HostFixture::open("fixture-fork-tools").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(parent_tools),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(ToolsCheckLLM {
-                        captured: Arc::clone(&tools_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(parent_tools),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(ToolsCheckLLM {
+                    captured: Arc::clone(&tools_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     host.invoke_and_wait(
         &t,
@@ -217,8 +206,6 @@ async fn test_fork_without_parent_messages_returns_error() {
 /// bridge base system 捕获最终请求面）
 #[tokio::test]
 async fn test_fork_system_prompt_consistent() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let model = super::mock_model::RecordingModel::new("sys-check");
     let host = HostFixture::open("fixture-fork-system").await;
     let t = host.bind(
@@ -236,7 +223,6 @@ async fn test_fork_system_prompt_consistent() {
             }),
             host.cwd.clone(),
         )
-        .with_parent_messages(parent_messages)
         .with_system_builder(Arc::new(|_ov, _cwd, _skill_access, _projection| {
             "FORK-TEST-SYSTEM".to_string()
         })),
@@ -270,8 +256,6 @@ async fn test_fork_system_prompt_consistent() {
 /// 身份恰一次（base system），且不含父字节。
 #[tokio::test]
 async fn test_fork_identity_is_projected_not_parent_bytes() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let model = super::mock_model::RecordingModel::new("frozen-check");
     let host = HostFixture::open("fixture-fork-identity").await;
     let t = host.bind(
@@ -289,7 +273,6 @@ async fn test_fork_identity_is_projected_not_parent_bytes() {
             }),
             host.cwd.clone(),
         )
-        .with_parent_messages(parent_messages)
         .with_system_builder(Arc::new(|_ov, _cwd, _skill_access, _projection| {
             "BUILDER-SYSTEM-PROMPT".to_string()
         })),
@@ -333,8 +316,6 @@ async fn test_fork_identity_is_projected_not_parent_bytes() {
 /// Fork directive includes RULES
 #[tokio::test]
 async fn test_fork_directive_includes_rules() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
     let last_capture: Arc<std::sync::Mutex<String>> =
         Arc::new(std::sync::Mutex::new(String::new()));
     let last_capture_clone = Arc::clone(&last_capture);
@@ -363,22 +344,19 @@ async fn test_fork_directive_includes_rules() {
     crate::subagent::test_support::fixture_model_impl!(DirectiveCheckLLM);
 
     let host = HostFixture::open("fixture-fork-directive").await;
-    let t = host.bind(
-        SubAgentTool::new(
-            Arc::new(vec![]),
-            None,
-            Arc::new(move |_: Option<&str>| {
-                crate::subagent::test_support::fixture_source(
-                    std::sync::Arc::new(DirectiveCheckLLM {
-                        last: Arc::clone(&last_capture_clone),
-                    }),
-                    "fixture-scripted",
-                )
-            }),
-            host.cwd.clone(),
-        )
-        .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(move |_: Option<&str>| {
+            crate::subagent::test_support::fixture_source(
+                std::sync::Arc::new(DirectiveCheckLLM {
+                    last: Arc::clone(&last_capture_clone),
+                }),
+                "fixture-scripted",
+            )
+        }),
+        host.cwd.clone(),
+    ));
 
     host.invoke_and_wait(
         &t,
@@ -612,9 +590,9 @@ fn child_inheritance_filter_closes_deferred_catalog_view() {
     assert!(names.iter().any(|name| name == "Read"), "{names:?}");
 }
 
-// ─── Fork 上下文门（启动前） ────────────────────────────────────────────────
+// ─── Fork 父上下文压力（不再硬拒绝） ────────────────────────────────────────
 
-/// 不得被执行到的假模型：被上下文门拒绝的 fork 不会装配子执行。
+/// 不得被执行到的假模型：用于确认参数错误在进入子执行前返回。
 #[derive(Clone)]
 struct UnreachableForkModel;
 
@@ -624,72 +602,54 @@ impl UnreachableForkModel {
         _request: peri_model::ModelRequest,
         _cancellation: tokio_util::sync::CancellationToken,
     ) -> Vec<peri_model::ModelResult<peri_model::ModelStreamEvent>> {
-        panic!("fork 应在上下文门被拒绝，不得进入子执行")
+        panic!("缺少 subagent_type 应在进入子执行前报参数错误")
     }
 }
 crate::subagent::test_support::fixture_model_impl!(UnreachableForkModel);
 
-/// 父上下文使用率 > 75% 时同步与后台 fork 均拒绝：不进入子执行装配
-/// （LLM 工厂零调用），反馈包含实际使用率与改用非 fork 子 agent 的引导。
+/// 父上下文使用率 > 75% 时 fork 仍可启动（长会话最需要 fork），不设硬门。
 #[tokio::test]
-async fn test_fork_rejected_when_parent_context_above_limit() {
-    let host = HostFixture::open("fixture-fork-context-gate").await;
-    let llm_factory_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls = Arc::clone(&llm_factory_calls);
-
+async fn test_fork_allowed_when_parent_context_above_limit() {
+    let host = HostFixture::open("fixture-fork-high-context").await;
     let tool = host.bind(SubAgentTool::new(
         Arc::new(vec![]),
         None,
-        Arc::new(move |_: Option<&str>| {
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Arc::new(|_: Option<&str>| {
             crate::subagent::test_support::fixture_source(
-                Arc::new(UnreachableForkModel),
+                Arc::new(super::EchoLLM),
                 "fixture-scripted",
             )
         }),
         host.cwd.clone(),
     ));
 
-    for (label, extra) in [
-        ("sync", serde_json::json!({})),
-        (
-            "background",
-            serde_json::json!({ "run_in_background": true }),
-        ),
-    ] {
-        let mut ctx = host.context(&[]);
-        ctx.context_usage = Some(peri_agent::tools::ContextUsage {
-            used_tokens: 80_000,
-            context_window: 100_000,
-        });
-        let mut input = serde_json::json!({ "fork": true, "prompt": "do the thing" });
-        for (key, value) in extra.as_object().expect("fixture object") {
-            input[key] = value.clone();
-        }
-
-        let error = host
-            .invoke_and_wait(&tool, input, ctx)
-            .await
-            .expect_err(&format!("{label} fork 在使用率 80% 时应被拒绝"));
-        let message = error.to_string();
-        assert!(message.contains("fork mode is unavailable"), "{message}");
-        assert!(message.contains("80.0%"), "应给出实际使用率: {message}");
-        assert!(
-            message.contains("subagent_type"),
-            "应引导改用非 fork 子 agent: {message}"
-        );
-    }
-
-    assert_eq!(
-        llm_factory_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "被拒绝的 fork 不得进入子执行装配"
+    let foreign = tempfile::tempdir().unwrap();
+    let mut ctx = host.context(&[]);
+    ctx.context_usage = Some(peri_agent::tools::ContextUsage {
+        used_tokens: 80_000,
+        context_window: 100_000,
+    });
+    let result = host
+        .invoke_and_wait(
+            &tool,
+            serde_json::json!({
+                "fork": true,
+                "prompt": "do the thing",
+                "cwd": foreign.path().to_str().unwrap(),
+            }),
+            ctx,
+        )
+        .await
+        .expect("父上下文高使用率不得拒绝 fork");
+    assert!(
+        result.contains("do the thing") || result.contains("echo"),
+        "fork 必须实际执行（显式 cwd 被忽略）: {result}"
     );
 }
 
-/// 上下文门只在 fork 启动前生效：非 fork 子 agent 调用不受父上下文压力影响。
+/// 非 fork 子 agent 调用不受父上下文压力影响。
 #[tokio::test]
-async fn test_non_fork_invocation_ignores_fork_context_gate() {
+async fn test_non_fork_invocation_ignores_parent_context_pressure() {
     let host = HostFixture::open("fixture-fork-context-gate-non-fork").await;
     let tool = host.bind(SubAgentTool::new(
         Arc::new(vec![]),

@@ -1,7 +1,7 @@
 //! Session rewind 命令 handler：rewind-candidates / rewind-preview / rewind
 //! 与 rewind cap 校验（自 requests.rs 拆出，请求分发见 `host/requests.rs`）。
 //!
-//! **历史事实源是存储，不是 Host 内存快照**：Full Compact 会把退出有效上下文的原文
+//! **历史事实源是存储，不是 Host 内存快照**：异步压缩会把退出有效上下文的原文
 //! 归档（`excluded`），热态只保留有效集合，用热态回答「目标是否存在」会把归档目标
 //! 判成不存在。候选、预览与执行一律在存储的完整历史上定位目标（REQ-T04 明确允许
 //! 显式历史操作读取归档正文）；Host 快照只在提交成功后按同一结果重建，仍是展示投影。
@@ -63,7 +63,7 @@ pub(super) async fn handle_rewind_candidates(
         .ok_or_else(|| AcpError::new(-32602, "missing sessionId"))?;
     require_rewind_cap(&cfg.session_manager.get_caps(session_id))?;
     require_registered_session(sessions, session_id)?;
-    // 候选来自存储的完整历史：被 Full 归档的 user 消息仍是合法回退目标。
+    // 候选来自存储的完整历史：被旧版压缩归档的 user 消息仍是合法回退目标。
     // 读取在存储层有界完成（role 过滤 + keyset 分批），不物化 Ai/Tool 正文。
     let candidates = cfg
         .controller
@@ -140,7 +140,7 @@ fn message_projection(payloads: &[PersistedPayload]) -> Vec<BaseMessage> {
         .collect()
 }
 
-/// rewind 的权威读取：完整逻辑上下文（继承区在前、自有 payload 在后，**含被 Full
+/// rewind 的权威读取：完整逻辑上下文（继承区在前、自有 payload 在后，**含被旧版压缩
 /// 归档的正文**）与自有区在其中的起点、自有区 flags，全部来自**同一次一致读取**。
 ///
 /// 为什么不是 `load_session_history`：那条读取只给 payload，既给不出自有区起点
@@ -237,11 +237,17 @@ impl RewindPlan {
     /// 保留前缀的**有效视图**（payload 口径）：本计划的唯一重建结果，提交成功后的热态、
     /// `RewindCompleted` 事件载荷与 wire `history` 都取这一份。
     fn effective_payloads(&self, canonical: &CanonicalRewind) -> Vec<PersistedPayload> {
-        effective_view(
+        let mut active = effective_view(
             &canonical.payloads[..self.keep_len],
             &self.clear_excluded,
             &canonical.flags,
-        )
+        );
+        history::restore_compact_order_read(
+            &mut active[canonical.own_start..],
+            &canonical.flags,
+            PersistedPayload::id,
+        );
+        active
     }
 }
 

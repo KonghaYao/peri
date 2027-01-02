@@ -31,7 +31,7 @@ ACP 让客户端提交意图、观察 Agent 和回答交互。Host 管理连接�
 
 自动标题失败或写入兜底时，日志只带 `session_id`、`attempt` 与失败分类，不记录用户正文；手工 `session/rename` 始终优先并取消在途自动命名。
 
-**现行**（D4 / Q1 方案 A）：宿主自动续跑（后台结果、pending result、崩溃恢复）归入开启它的原 Turn，不新建 Turn，不向宿主传 TurnId（D7）。会话级信号只用 `_meta.peri.pendingContinuation: bool`（在宿主 Attempt 清理后、发布带 `stopReason` 的 idle `state_update` 前由同一探针求值并携带；初次附着与回放快照不得携带；查询失败保守上报 `true`；Swarm 收到缺失/非布尔值时按 `false` 处理并告警）与 `_meta.peri.runKind`（取值固定 `execution | queued | continuation`，不单列 `recovery`）。Swarm 托管侧等待期 Turn 为 `waiting`、不产生新的官方 Turn 事件且终态延后；取消立即关闭原 Turn；迟到后台结果按无 Turn 的独立 Attempt；见 [61 Swarm 托管 API](61-swarm-managed-api.md) 与 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)。
+**现行**（D4 / Q1 方案 A）：宿主自动续跑（后台结果、pending result、崩溃恢复）归入开启它的原 Turn，不新建 Turn，不向宿主传 TurnId（D7）。会话级信号只用 `_meta.peri.pendingContinuation: bool`（在宿主 Attempt 清理后、发布带 `stopReason` 的 idle `state_update` 前由同一探针求值并携带；初次附着与回放快照不得携带；查询失败是未知、不折算为 `true`（保留内部重查）；Swarm 收到缺失/非布尔值时按 `false` 处理并告警）与 `_meta.peri.runKind`（取值固定 `execution | queued | continuation`，不单列 `recovery`）。Swarm 托管侧等待期 Turn 为 `waiting`、不产生新的官方 Turn 事件且终态延后；取消立即关闭原 Turn；迟到后台结果按无 Turn 的独立 Attempt；见 [61 Swarm 托管 API](61-swarm-managed-api.md) 与 [ARC-TURN-001](../standards/architecture-contracts.md#arc-turn-001)。
 
 stdio 同时管理多个会话。进程内宿主按客户端的会话切换约束，同时只绑定一个 setup 会话。已绑定 A 时，客户端先成功关闭 A 再切换 B；同一 ID 可以再次 resume。并发 setup、未完成关闭及切换冲突均显式返回错误。若宿主已经留下未清理的会话，其错误回执携带 `session_cleanup_incomplete` 和 owner 的 `sessionId`。客户端需用该 id 排空资源。迟到操作只能清理自己创建的 generation。
 

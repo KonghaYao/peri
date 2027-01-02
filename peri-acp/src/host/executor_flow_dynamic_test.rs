@@ -46,7 +46,7 @@ impl BaseTool for FixtureDeferredTool {
 }
 
 /// [回归测试] production 首个 Reason 必须看到同一 middleware chain 在
-/// before_agent 后生成的 ToolSearch dynamic prompt contribution。
+/// before_reason_catalog 后生成的 ToolSearch dynamic prompt contribution。
 #[cfg(not(windows))]
 #[tokio::test]
 async fn test_production_first_reason_sees_after_before_agent_dynamic_contributions() {
@@ -295,8 +295,6 @@ async fn test_production_stage_propagates_frozen_snapshot_to_main_and_child() {
             task_manager: Some(Arc::new(peri_agent::agent::async_tasks::TaskManager::new())),
             on_bg_complete: None,
             langfuse_bridge: None,
-            on_subagent_start: None,
-            on_subagent_stop: None,
             register_runtime: None,
             deregister_runtime: None,
             parent_agent_id: None,
@@ -312,6 +310,10 @@ async fn test_production_stage_propagates_frozen_snapshot_to_main_and_child() {
     )
     .await
     .expect("child spawn 必须成功");
+    // 已交接的任务不再属于本轮 Stop，即使恢复了旧的 Cascade 策略。
+    ctx.cancel.cancel();
+    assert!(out.context.session.turn.is_cancelled());
+    assert!(!child.cancel_token.is_cancelled());
     let child_frozen = &child.session.store().frozen;
     // M3：子 FrozenContext.system_prompt = 子身份投影；父冻结字节不得复制。
     assert_eq!(
@@ -426,7 +428,7 @@ async fn test_production_stage_uses_frozen_language_and_keeps_override_out_of_ba
 }
 
 /// [回归测试] 空 CLAUDE/skills 是冻结的“缺席”而非 legacy None。即使文件在
-/// snapshot 后出现，真实 before_agent lifecycle 也不得把 marker 注入贡献。
+/// snapshot 后出现，真实 before_reason_catalog lifecycle 也不得把 marker 注入贡献。
 #[cfg(not(windows))]
 #[tokio::test]
 #[serial]
@@ -533,8 +535,6 @@ async fn test_production_stage_keeps_empty_frozen_prompt_inputs_after_late_files
             task_manager: Some(Arc::new(peri_agent::agent::async_tasks::TaskManager::new())),
             on_bg_complete: None,
             langfuse_bridge: None,
-            on_subagent_start: None,
-            on_subagent_stop: None,
             register_runtime: None,
             deregister_runtime: None,
             parent_agent_id: None,
@@ -614,8 +614,6 @@ async fn spawn_captured_child(
             task_manager: Some(Arc::clone(&task_manager)),
             on_bg_complete: None,
             langfuse_bridge: None,
-            on_subagent_start: None,
-            on_subagent_stop: None,
             register_runtime: None,
             deregister_runtime: None,
             parent_agent_id: None,
@@ -721,7 +719,7 @@ async fn same_turn_refresh_new_child_matches_persisted_and_old_child_keeps_old()
     out.context
         .runtime
         .middleware_chain
-        .run_after_applied_full_compact()
+        .refresh_frozen_snapshot()
         .await;
     assert_eq!(
         out.session.effective_frozen().claude_md.as_ref(),

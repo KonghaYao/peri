@@ -29,6 +29,8 @@ pub use message_transcript::CompactionCommitState;
 
 pub use message_transcript::PersistOp;
 
+mod coverage;
+pub use coverage::RequestReceipt;
 mod atomic_batch;
 pub use atomic_batch::AtomicBatchCommit;
 mod entry;

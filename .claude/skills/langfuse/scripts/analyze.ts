@@ -15,9 +15,8 @@
  */
 
 import {
-  api, clampTraceLimit, fetchObservations, fetchTracesFiltered,
-  parseFilterArgs, summarizeLatency, summarizeObservationLatency, fmtLatency,
-  fmt, pct, bar, genTokens, totalInputTraffic, LatencySummary,
+  clampTraceLimit, fetchObservations, fetchTracesFiltered, parseFilterArgs, summarizeLatency, summarizeObservationLatency,
+  fmtLatency, fmt, pct, bar, genTokens, totalInputTraffic, traceFromObservations, LatencySummary,
 } from "./lib.ts";
 
 // Backward-compat aliases for existing section code
@@ -33,7 +32,7 @@ async function fetchAllObservations(traces: any[]) {
     const batch = traces.slice(i, i + 5);
     const results = await Promise.all(batch.map((t: any) => fetchObservations(t.id)));
     for (let j = 0; j < batch.length; j++) {
-      map.set(batch[j].id, results[j]);
+      map.set(batch[j].id, results[j].observations);
     }
   }
   return map;
@@ -113,10 +112,12 @@ function analyzeTrace(trace: any, observations: any[]): TraceAnalysis {
       if (t.startTime >= gens[idx].startTime) return idx;
       return best;
     }, -1);
+    const level = String(t.level || t.metadata?.level || "").toUpperCase();
+    const explicitStatus = typeof t.status === "string" ? t.status : "";
     return {
       name: t.name || t.metadata?.toolName || "unknown",
       latency: summarizeObservationLatency(t),
-      status: t.status || "success",
+      status: explicitStatus || (level === "ERROR" ? "error" : "success"),
       parentGenIdx: parentIdx,
     };
   });
@@ -379,11 +380,8 @@ async function run(mode: Mode, limit: number, singleTraceId?: string, filters?: 
   let traces: TraceAnalysis[];
 
   if (singleTraceId) {
-    const [trace, obs] = await Promise.all([
-      api(`/api/public/traces/${singleTraceId}`),
-      fetchObservations(singleTraceId),
-    ]);
-    traces = [analyzeTrace(trace, obs)];
+    const { observations: obs } = await fetchObservations(singleTraceId);
+    traces = [analyzeTrace(traceFromObservations(obs, singleTraceId), obs)];
   } else {
     const { traces: raw } = await fetchTracesFiltered({
       limit,

@@ -222,20 +222,30 @@ async fn finalize_child_terminal_maintains_receiver_work_intent() {
         "EnsureProcessing 结果必须在同一事务内提升接收方工作意图"
     );
 
-    fixture
-        .data
-        .set_work_state(&target, WorkState::Idle)
-        .await
-        .unwrap();
+    // 已结算的 child 只能重投同一结果。用另一对会话验证被动结果的首次接纳。
+    let passive_child = fixture.thread("passive-child").await;
+    let passive_target = fixture.thread("passive-parent").await;
     let mut passive = terminal_input(MessageId::new(), "passive result");
     passive.policy = MessagePolicy::passive();
-    fixture
+    let outcome = fixture
         .data
-        .finalize_child_terminal(&child, AgentStatus::Done, WorkState::Idle, &target, passive)
+        .finalize_child_terminal(
+            &passive_child,
+            AgentStatus::Done,
+            WorkState::Idle,
+            &passive_target,
+            passive,
+        )
         .await
         .unwrap();
+    assert_eq!(outcome.disposition, MqEnqueueDisposition::Inserted);
     assert_eq!(
-        fixture.data.load_meta(&target).await.unwrap().work_state,
+        fixture
+            .data
+            .load_meta(&passive_target)
+            .await
+            .unwrap()
+            .work_state,
         WorkState::Idle,
         "passive 结果不得授予执行资格"
     );
@@ -314,8 +324,7 @@ async fn terminal_settlement_is_final_for_a_child() {
         .await
         .unwrap();
 
-    // 旧实现：同 ID 不同正文在 `mq_enqueue_fact` 判 Conflict，整次结算回滚后无限重试。
-    fixture
+    let replay = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -326,6 +335,7 @@ async fn terminal_settlement_is_final_for_a_child() {
         )
         .await
         .expect("已写下的终态必须让重复结算成为成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
 
     assert_eq!(
         terminal_facts(&fixture, &child).await,
@@ -346,10 +356,9 @@ async fn terminal_settlement_is_final_for_a_child() {
     }
 }
 
-/// [回归] 同状态、不同正文的重复结算（panic 兜底）也必须被吞掉：判据是结果 ID
-/// 已落地，而不是「状态是否相同」。
+/// 同一状态、变化正文的重复结算（panic 兜底）也必须成功 no-op。
 #[tokio::test]
-async fn terminal_settlement_ignores_a_repeat_with_the_same_status() {
+async fn terminal_settlement_ignores_changed_content_with_the_same_status() {
     use peri_acp_types::thread::{AgentStatus, WorkState};
 
     let fixture = Fixture::new().await;
@@ -368,8 +377,7 @@ async fn terminal_settlement_ignores_a_repeat_with_the_same_status() {
         .await
         .unwrap();
 
-    // 旧判据只看状态：同状态不早退，继续入队时同 ID 不同正文判 Conflict。
-    fixture
+    let replay = fixture
         .data
         .finalize_child_terminal(
             &child,
@@ -380,6 +388,7 @@ async fn terminal_settlement_ignores_a_repeat_with_the_same_status() {
         )
         .await
         .expect("结果 ID 已落地时重复结算必须成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
 
     assert_eq!(
         terminal_facts(&fixture, &child).await,

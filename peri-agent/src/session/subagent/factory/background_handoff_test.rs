@@ -567,7 +567,7 @@ async fn background_stop_panic_retains_active_until_terminal_and_persists_error(
     );
 }
 
-fn blocked_child(
+async fn child_with_result(
     store: Arc<ClaimResources>,
     manager: Arc<crate::agent::async_tasks::TaskManager>,
 ) -> (
@@ -597,15 +597,10 @@ fn blocked_child(
         None,
         serde_json::json!({"task_id": "blocked-task"}),
     );
-    owner
-        .mailbox
-        .accept(id, &reminder, MessageSource::ShellComplete)
-        .expect("the accept fixture result is required for this assertion");
-    owner
-        .mailbox
-        .mark_canonical_ready(id, &reminder, MessageSource::ShellComplete, None)
-        .expect("the mark canonical ready fixture result is required for this assertion");
-    owner.mailbox.block_uncovered("reason", "模型失败");
+    crate::session::bg_complete::queue_terminal_delivery(owner.queue.clone())
+        .deliver(id, &reminder, MessageSource::ShellComplete)
+        .await
+        .unwrap();
     manager
         .register_child_owner(owner.clone())
         .expect("the register child owner fixture result is required for this assertion");
@@ -621,14 +616,13 @@ fn blocked_child(
     (parent, owner, id)
 }
 
-/// [回归测试] 注册放行不能在认领接收及启动确认前恢复 mailbox。
+/// [回归测试] 注册放行不能在认领接收及启动确认前领取结果。
 #[tokio::test]
 async fn background_registration_waits_for_handoff_confirmation_before_resume() {
-    use crate::session::async_result_mailbox::AsyncResultState;
     use crate::session::subagent::background::BackgroundStartGate;
 
     let (store, _handoff_gate, manager) = fixture(false).await;
-    let (_parent, owner, id) = blocked_child(store, manager);
+    let (_parent, owner, id) = child_with_result(store, manager).await;
     let alive = Arc::new(parking_lot::Mutex::new(true));
     let (confirmed_tx, confirmed_rx) = tokio::sync::oneshot::channel();
     let mut gate = BackgroundStartGate {
@@ -637,7 +631,7 @@ async fn background_registration_waits_for_handoff_confirmation_before_resume() 
     };
     let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel();
-    let mailbox = owner.mailbox.clone();
+    let queue = owner.queue.clone();
     let execution = tokio::spawn(async move {
         registered_rx.await.expect("the registered rx fixture result is required for this assertion").expect("background registration waits for handoff confirmation before resume: the completed fixture operation must provide its result payload");
         waiting_tx
@@ -646,7 +640,7 @@ async fn background_registration_waits_for_handoff_confirmation_before_resume() 
         gate.wait()
             .await
             .expect("the wait fixture result is required for this assertion");
-        mailbox.resume_scope();
+        assert_eq!(queue.drain_all_sync().len(), 1);
     });
     let (accept_tx, accept_rx) = tokio::sync::oneshot::channel();
     let handoff = crate::session::subagent::factory::claim::BackgroundHandoff(accept_tx);
@@ -675,7 +669,11 @@ async fn background_registration_waits_for_handoff_confirmation_before_resume() 
     waiting_rx
         .await
         .expect("the waiting rx fixture result is required for this assertion");
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
     release_tx
         .send(())
         .expect("release tx send test receiver must remain available for this delivery");
@@ -689,18 +687,17 @@ async fn background_registration_waits_for_handoff_confirmation_before_resume() 
     execution
         .await
         .expect("the execution fixture result is required for this assertion");
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Ready));
+    assert!(owner.queue.is_empty_sync());
     assert!(!*alive.lock(), "后台启动门退出后必须撤销存活标记");
 }
 
-/// [回归测试] 已注册但 handoff 接收失败时，后台门必须失败且 mailbox 保持 Blocked。
+/// [回归测试] 已注册但 handoff 接收失败时，后台门必须失败且 保留队列原结果。
 #[tokio::test]
-async fn background_handoff_accept_failure_keeps_mailbox_blocked() {
-    use crate::session::async_result_mailbox::AsyncResultState;
+async fn background_handoff_accept_failure_retains_queued_result() {
     use crate::session::subagent::background::BackgroundStartGate;
 
     let (store, _handoff_gate, manager) = fixture(false).await;
-    let (_parent, owner, id) = blocked_child(store, manager);
+    let (_parent, owner, id) = child_with_result(store, manager).await;
     let alive = Arc::new(parking_lot::Mutex::new(true));
     let (confirmed_tx, confirmed_rx) = tokio::sync::oneshot::channel();
     let mut gate = BackgroundStartGate {
@@ -708,12 +705,12 @@ async fn background_handoff_accept_failure_keeps_mailbox_blocked() {
         confirmed: confirmed_rx,
     };
     let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
-    let mailbox = owner.mailbox.clone();
+    let queue = owner.queue.clone();
     let execution = tokio::spawn(async move {
         registered_rx.await.expect("the registered rx fixture result is required for this assertion").expect("background handoff accept failure keeps mailbox blocked: the completed fixture operation must provide its result payload");
         let result = gate.wait().await;
         if result.is_ok() {
-            mailbox.resume_scope();
+            assert_eq!(queue.drain_all_sync().len(), 1);
         }
         result
     });
@@ -733,7 +730,11 @@ async fn background_handoff_accept_failure_keeps_mailbox_blocked() {
         .expect("the execution fixture result is required for this assertion")
         .unwrap_err()
         .contains("hand-off worker stopped"));
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
 }
 
 /// [回归测试] 后台接收方已退出时，不得调用 handoff.accept 消费 claim。
@@ -771,13 +772,11 @@ impl SubagentChainAssembler for CloseScopeDuringAssembly {
     }
 }
 
-/// [回归测试] owner acquire 后 spawn 注册失败，claim 回滚且 mailbox 不解阻塞。
+/// [回归测试] owner acquire 后 spawn 注册失败，claim 回滚且 不消费队列原结果。
 #[tokio::test]
-async fn background_registration_failure_after_acquire_preserves_claim_and_mailbox() {
-    use crate::session::async_result_mailbox::AsyncResultState;
-
+async fn background_registration_failure_after_acquire_preserves_claim_and_result() {
     let (store, gate, manager) = fixture(false).await;
-    let (parent, owner, id) = blocked_child(store.clone(), manager.clone());
+    let (parent, owner, id) = child_with_result(store.clone(), manager.clone()).await;
     let mut config = config(store.clone(), manager.clone());
     config.chain_assembler = Arc::new(CloseScopeDuringAssembly(manager.clone()));
     let error = match SessionFactory::resume_subagent(Some(&parent), config).await {
@@ -786,7 +785,11 @@ async fn background_registration_failure_after_acquire_preserves_claim_and_mailb
     };
     assert!(error.to_string().contains("closing"), "{error}");
     assert_eq!(gate.compensations.load(Ordering::SeqCst), 0);
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
     assert!(owner.check_resume().is_ok(), "未启动时必须释放执行 permit");
     assert_eq!(
         store
@@ -801,11 +804,9 @@ async fn background_registration_failure_after_acquire_preserves_claim_and_mailb
 
 /// [回归测试] owner 已 acquire、后台已注册但 handoff 写入失败时，准备回滚不能毒化 owner。
 #[tokio::test]
-async fn background_handoff_failure_after_acquire_keeps_blocked_mailbox() {
-    use crate::session::async_result_mailbox::AsyncResultState;
-
+async fn background_handoff_failure_after_acquire_retains_queued_result() {
     let (store, gate, manager) = fixture(true).await;
-    let (parent, owner, id) = blocked_child(store.clone(), manager.clone());
+    let (parent, owner, id) = child_with_result(store.clone(), manager.clone()).await;
     let config = config(store.clone(), manager.clone());
     let mut resume =
         tokio::spawn(async move { SessionFactory::resume_subagent(Some(&parent), config).await });
@@ -821,7 +822,11 @@ async fn background_handoff_failure_after_acquire_keeps_blocked_mailbox() {
         }
     }
     assert!(owner.check_resume().unwrap_err().contains("active"));
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
     gate.release.add_permits(1);
     let error = match resume
         .await
@@ -833,7 +838,11 @@ async fn background_handoff_failure_after_acquire_keeps_blocked_mailbox() {
     assert!(error.to_string().contains("handoff offline"));
     idle(&manager).await;
     assert_eq!(gate.compensations.load(Ordering::SeqCst), 1);
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
     assert!(
         owner.check_resume().is_ok(),
         "未启动且回滚成功不得毒化 owner"
@@ -852,10 +861,8 @@ async fn background_handoff_failure_after_acquire_keeps_blocked_mailbox() {
 /// [回归测试] 认领移交等待时强制取消，claim 回滚但资源未确认仍须拒绝恢复。
 #[tokio::test(start_paused = true)]
 async fn background_cancel_during_handoff_after_acquire_rolls_back_claim() {
-    use crate::session::async_result_mailbox::AsyncResultState;
-
     let (store, gate, manager) = fixture(false).await;
-    let (parent, owner, id) = blocked_child(store.clone(), manager.clone());
+    let (parent, owner, id) = child_with_result(store.clone(), manager.clone()).await;
     let config = config(store.clone(), manager.clone());
     let mut resume =
         tokio::spawn(async move { SessionFactory::resume_subagent(Some(&parent), config).await });
@@ -897,7 +904,11 @@ async fn background_cancel_during_handoff_after_acquire_rolls_back_claim() {
             .agent_status,
         AgentStatus::Done
     );
-    assert_eq!(owner.mailbox.state_of(&id), Some(AsyncResultState::Blocked));
+    assert!(owner
+        .queue
+        .snapshot_sync()
+        .iter()
+        .any(|m| m.delivery_id == Some(id)));
     assert!(
         owner.check_resume().unwrap_err().contains("unconfirmed"),
         "强制中止后的资源结算未确认，不得放行 owner"

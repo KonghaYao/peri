@@ -129,3 +129,45 @@ fn discard_uncertain_context(state: &mut SessionState) {
     state.cancel_token = None;
     history_window::invalidate(state);
 }
+
+/// The executor has drained its writer before adoption. Called under the same
+/// prompt lock. Revalidate the generation and move only the committed bodies
+/// out of the live session in one critical section. The inbox, dispatch
+/// selections, observer endpoints and any independent compact snapshot stay.
+pub(in crate::host) async fn defer_long_context(
+    sessions: &SharedSessions,
+    session_id: &str,
+    generation: u64,
+    structure: u64,
+) {
+    // 只有真正的大历史才值得每轮释放与整份重读；门槛低于常见长会话会让
+    // 每次成功 turn 都卸载、下轮再全量加载，内存与存储读互相放大。
+    const DEFER_AFTER_BYTES: usize = 4 * 1024 * 1024;
+    const DEFER_AFTER_ENTRIES: usize = 1024;
+    let released = {
+        let mut states = sessions.lock().await;
+        let Some(state) = states.get_mut(session_id) else {
+            return;
+        };
+        if state.session_generation != generation
+            || state.structure_version != structure
+            || !state.owns_effective_context()
+            || state.closing
+            || state.close_in_flight > 0
+            || state.history_window.rewind_in_progress
+            || state.cancel_token.is_some()
+            || state.is_view_only()
+        {
+            return;
+        }
+        if state.history_payloads.len() < DEFER_AFTER_ENTRIES
+            && state.history_memory_snapshot().bytes.reserved < DEFER_AFTER_BYTES
+        {
+            return;
+        }
+        state.context_ownership = ContextOwnership::Deferred;
+        std::mem::take(&mut state.history_payloads)
+    };
+    // Avoid freeing a long transcript while other sessions need the lock.
+    drop(released);
+}

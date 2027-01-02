@@ -294,6 +294,8 @@ pub fn map_agent_activity(event: &ExecutorEvent) -> Option<AgentActivityWire> {
         | ExecutorEvent::StepCommitted { .. }
         | ExecutorEvent::StateSnapshotMeta { .. }
         | ExecutorEvent::GoalSnapshot { .. }
+        | ExecutorEvent::CompactScheduled { .. }
+        | ExecutorEvent::CompactEnded { .. }
         | ExecutorEvent::MessageAdded(_)
         | ExecutorEvent::LlmCallStart { .. }
         | ExecutorEvent::LlmRequestPayload { .. }
@@ -467,6 +469,7 @@ mod tests {
             strategy: CompactStrategy::Smart,
             affected_count: 3,
             estimated_tokens_saved: 100,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         };

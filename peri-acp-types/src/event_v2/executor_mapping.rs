@@ -202,6 +202,19 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             request_id,
             source_agent_id: None,
         }),
+        ObserveEvent::CompactScheduled {
+            attempt_id,
+            agent_id,
+            step,
+            strategy,
+            ..
+        } => Some(ExecutorEvent::CompactScheduled {
+            attempt_id: attempt_id.to_string(),
+            agent_id: agent_id.to_string(),
+            step,
+            strategy,
+            trigger: CompactTrigger::Auto,
+        }),
         ObserveEvent::CompactStarted {
             attempt_id,
             agent_id,
@@ -215,9 +228,9 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             strategy,
             trigger: CompactTrigger::Auto,
         }),
-        // CompactEnded：无变更的结束路径（cancel 且未提交变更），v1 无对应
-        // 事件变体；仅 Langfuse bridge 直消费 v2 闭合 span。
-        ObserveEvent::CompactEnded { .. } => None,
+        ObserveEvent::CompactEnded {
+            strategy, outcome, ..
+        } => Some(ExecutorEvent::CompactEnded { strategy, outcome }),
         ObserveEvent::MessagesCompacted {
             summary,
             messages,
@@ -226,6 +239,7 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             ..
         } => Some(ExecutorEvent::CompactCompleted {
             summary,
@@ -234,6 +248,7 @@ pub fn observe_event_to_executor(event: ObserveEvent) -> Option<ExecutorEvent> {
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
         }),

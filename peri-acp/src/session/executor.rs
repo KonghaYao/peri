@@ -29,7 +29,14 @@ pub struct FrozenInstructions {
 
 pub use peri_agent::session::exec::executor::{
     execute_prediction, extract_prediction_text, is_keepgoing, parse_prediction_actions,
-    run_session_loop, AutoClassifierFactory, ContinuationRequest, FrozenFallbackBuilder,
-    FrozenSessionData, LangfuseHooks, LangfuseTurnEndHook, PredictionError, PromptResult,
-    PromptStopReason, SessionContext, SubagentLlmFactory, TurnInput,
+    run_session_loop, AutoClassifierFactory, FrozenFallbackBuilder, FrozenSessionData,
+    LangfuseHooks, LangfuseTurnEndHook, PredictionError, PromptResult, PromptStopReason,
+    SessionContext, SubagentLlmFactory, TurnInput,
 };
+
+/// 宿主只传复查请求。调度器在取得会话执行权后重新查询 MQ。
+#[derive(Clone, Debug)]
+pub(crate) struct ContinuationRequest {
+    pub(crate) session_id: String,
+    pub(crate) recovery: bool,
+}

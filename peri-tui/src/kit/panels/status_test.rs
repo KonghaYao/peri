@@ -173,6 +173,7 @@ fn system_note(text: &str) -> TuiRenderUnit {
         text: text.to_string(),
         level: crate::kit::tui_render_unit::TuiNoteLevel::Info,
         content_hash: 0,
+        standalone: false,
     })
 }
 

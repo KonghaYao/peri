@@ -286,6 +286,62 @@ async fn early_failed_recovery_launch_retries_only_on_the_next_entry() {
     harness._mock.assert_async().await;
 }
 
+/// 让监听器先取到恢复提醒。稍后到达的启动提示不能重试同一失败输入。
+#[tokio::test]
+async fn listener_winning_recovery_race_preserves_the_original_grant() {
+    let harness = RecoveryHarness::new().await;
+    let id = &harness.thread_id;
+    harness.set_working(id).await;
+    let recovery = harness.recovery();
+    let first = recovery.enter(id).await.unwrap();
+    recovery.launch(&first).await;
+    let reminder = harness.recovery_rows(id).await[0].watermark();
+    let frozen = harness
+        .sessions
+        .lock()
+        .await
+        .get_mut(id)
+        .unwrap()
+        .frozen
+        .take();
+    // 调度器不启动，按固定顺序手工派发两条提示。第二条即使取得最新
+    // epoch，也不能越过失败输入的抑制。
+    for explicit in [false, true] {
+        let epoch = harness.sessions.lock().await[id].continuation_epoch;
+        let result = host::dispatch_prompt_turn(
+            json!({"sessionId": id, "message":{"role":"user","content":[]}}),
+            PromptOrigin::Continuation { recovery: explicit },
+            Some(epoch),
+            &harness.sessions,
+            &harness.locks,
+            &harness.transport,
+            &harness.cfg,
+            &harness.sender,
+        )
+        .await;
+        if explicit {
+            assert!(result.unwrap().is_null());
+        } else {
+            assert!(result.is_err(), "缺少冻结上下文，必须在 Receive 前失败");
+        }
+    }
+    assert!(!harness._mock.matched());
+    assert_eq!(
+        harness
+            .cfg
+            .session_resources
+            .load_session_meta(id)
+            .await
+            .unwrap()
+            .work_state,
+        WorkState::Working
+    );
+    harness.sessions.lock().await.get_mut(id).unwrap().frozen = frozen;
+    let next = recovery.enter(id).await.unwrap();
+    assert_eq!(next.recovered, vec![id.clone()]);
+    assert_eq!(harness.recovery_rows(id).await[0].watermark(), reminder);
+}
+
 /// 2f. 普通用户 prompt 的早失败不写恢复标记。
 #[tokio::test]
 async fn normal_user_prompt_early_failure_does_not_set_recovery_flag() {
@@ -774,4 +830,48 @@ fn recovery_shaped_reminder_with_kind(
     TrustedSystemReminderFactory::for_recovery()
         .construct(reminder)
         .expect("trusted recovery reminder")
+}
+
+/// Re-entering a stopped root arms only the live receiver. Replaying the
+/// unconsumed A cannot start it. The first delivery of B must wake it.
+#[tokio::test]
+async fn reopening_stopped_root_retains_inbox_without_restarting_the_stopped_loop() {
+    use peri_acp_types::messages::BaseMessage;
+    use peri_acp_types::session::{MessageSource, QueuedMessage};
+    let mut harness = RecoveryHarness::new().await;
+    let id = harness.thread_id.clone();
+    let queue = harness.queue(&id);
+    let a = QueuedMessage::defer(MessageSource::ShellComplete, BaseMessage::human("A"));
+    queue.enqueue(a.clone()).await.unwrap();
+    harness
+        .cfg
+        .session_resources
+        .set_work_state(&id, WorkState::Stopped)
+        .await
+        .unwrap();
+    let recovery = harness.recovery();
+    let report = recovery.enter(&id).await.unwrap();
+    assert!(report.recovered.is_empty());
+    recovery.launch(&report).await;
+    assert!(harness.listener_started(&id));
+    let receiver = harness.receiver.as_mut().unwrap();
+    queue.enqueue(a).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), receiver.recv())
+            .await
+            .is_err()
+    );
+    queue
+        .enqueue(QueuedMessage::defer(
+            MessageSource::ShellComplete,
+            BaseMessage::human("B"),
+        ))
+        .await
+        .unwrap();
+    let request = tokio::time::timeout(super::WAIT_TIMEOUT, receiver.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.session_id, id);
+    assert!(!request.recovery);
 }

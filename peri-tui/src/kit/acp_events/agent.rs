@@ -12,6 +12,8 @@ pub(super) fn handle_agent_execution_failed(state: &mut BridgeState, message: &s
     state.pending_cache_usage = None;
     state.phase = SessionPhase::Idle;
     state.current_turn.deactivate();
+    // 执行失败是终态：清除后台压缩的压缩中提示，避免停在 running。
+    super::compact::clear_compacting_note(state);
     let report = crate::kit::steer_state::STEERS
         .state()
         .write()

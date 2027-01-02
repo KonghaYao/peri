@@ -54,6 +54,13 @@ pub(super) fn filtered_mq_select(
             &MessageSource::UserInput,
         )?);
     }
+    if let Some(ids) = &filter.selected_user_inputs {
+        let param = binds.len() + 2;
+        sql.push_str(&format!(
+            " AND (source <> 'user_input' OR id IN (SELECT value FROM json_each(?{param})))"
+        ));
+        binds.push(crate::sessions::mq_rows::selected_ids_json(ids));
+    }
     if !filter.sources.is_empty() {
         let placeholders = (0..filter.sources.len())
             .map(|offset| format!("?{}", binds.len() + offset + 2))

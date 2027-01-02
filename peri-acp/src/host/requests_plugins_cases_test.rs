@@ -158,12 +158,14 @@ async fn test_plugin_install_refreshes_plugin_domain_and_pushes_once() {
 async fn test_plugin_install_reload_failure_keeps_domain_empty_and_does_not_block_rpc() {
     let tmp = tempfile::TempDir::new().unwrap();
     let home = tmp.path().join("home");
-    let claude_dir = home.join(".claude");
-    std::fs::create_dir_all(claude_dir.join("plugins")).unwrap();
+    let plugin_dir_root = home.join(".peri");
+    std::fs::create_dir_all(plugin_dir_root.join("plugins")).unwrap();
     let _home_guard = HomeDirGuard::set(&home);
     // 重载失败形态：installed_plugins.json 内容非法
     std::fs::write(
-        claude_dir.join("plugins").join("installed_plugins.json"),
+        plugin_dir_root
+            .join("plugins")
+            .join("installed_plugins.json"),
         "{invalid json",
     )
     .unwrap();
@@ -298,7 +300,7 @@ async fn test_plugin_uninstall_removes_stale_plugin_entries() {
 
     // 卸载后磁盘重载面清空（enabledPlugins 空 → 无插件）
     std::fs::write(
-        home.join(".claude").join("settings.json"),
+        home.join(".peri").join("plugin-settings.json"),
         r#"{"enabledPlugins":[]}"#,
     )
     .unwrap();

@@ -432,20 +432,10 @@ impl Middleware for CatalogProbe {
     fn name(&self) -> &str {
         "McpPolicyProbe"
     }
-    async fn before_agent(
-        &self,
-        state: &mut dyn capabilities::BeforeAgentState,
-    ) -> AgentResult<()> {
-        self.initial.write().push(
-            state
-                .local_tools()
-                .expect("the local tools fixture result is required for this assertion")
-                .read()
-                .keys()
-                .cloned()
-                .collect(),
-        );
-        Ok(())
+    fn initial_tool_descriptions(&self, tools: &crate::agent::stages::SharedToolMap) {
+        self.initial
+            .write()
+            .push(tools.read().keys().cloned().collect());
     }
     async fn before_reason_catalog(
         &self,

@@ -63,13 +63,10 @@ pub struct AgentOutput {
     pub text: String,
     pub steps: usize,
     pub tool_calls: Vec<(ToolCall, ToolResult)>,
-    /// Agent 停止原因。传给 Stop hook 的 source 字段。
-    /// 例如 "agent_complete"（正常结束）、"max_iterations"（达到上限）等。
-    /// 目前仅正常完成时为 None，未来可扩展更多 reason。
+    /// 运行结束时的停止原因。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
-    /// Stop hook block 继续原因。Some 表示 hook 要求 agent 继续工作。
-    /// 由 HookMiddleware::after_agent 设置，executor 检测后跳过 Done 继续循环。
+    /// 内部中间件的提醒去重标记，不能替代队列或绕过 Stop。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_continue: Option<String>,
 }
@@ -262,6 +259,61 @@ impl Reasoning {
     pub fn needs_tool_call(&self) -> bool {
         !self.tool_calls.is_empty()
     }
+
+    /// Private reasoning and replay state cannot serve as the user's answer.
+    pub(crate) fn has_visible_answer(&self) -> bool {
+        use crate::messages::ContentBlock;
+        match &self.source_message {
+            Some(BaseMessage::Ai {
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) => blocks.iter().any(|block| match block {
+                ContentBlock::Text { text } => !text.trim().is_empty(),
+                ContentBlock::Image { .. } | ContentBlock::Document { .. } => true,
+                _ => false,
+            }),
+            Some(BaseMessage::Ai {
+                content: MessageContent::Text(text),
+                ..
+            }) => !text.trim().is_empty(),
+            _ => self
+                .final_answer
+                .as_deref()
+                .is_some_and(|answer| !answer.trim().is_empty()),
+        }
+    }
+
+    /// A completed transport can still describe a filtered or incomplete turn.
+    /// Such a response cannot authorize tools or acknowledge the input.
+    pub(crate) fn completion_error(&self) -> Option<peri_model::ModelError> {
+        use peri_model::{ModelError, ProtocolErrorKind, ProtocolErrorKind::ProviderTerminal};
+        match &self.stop_reason {
+            StopReason::Other { value } => Some(
+                ModelError::protocol_with_summary(
+                    ProviderTerminal,
+                    "Model returned an unsupported stop reason",
+                )
+                .with_message(value),
+            ),
+            StopReason::EndTurn
+                if self.stream_interruption.is_none()
+                    && !self.needs_tool_call()
+                    && !self.has_visible_answer() =>
+            {
+                Some(ModelError::protocol_with_summary(
+                    ProtocolErrorKind::Provider,
+                    "Model ended the turn without an answer or tool call",
+                ))
+            }
+            StopReason::ToolUse if !self.needs_tool_call() => {
+                Some(ModelError::protocol_with_summary(
+                    ProviderTerminal,
+                    "Model requested tool use without a complete call",
+                ))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// 流式输出上下文，由 Reason 阶段注入到 ReactLLM。
@@ -340,6 +392,13 @@ pub trait ReactLLM: Send + Sync {
     #[must_use]
     fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
         crate::agent::token::estimate_request_tokens(messages, tools)
+    }
+
+    /// Pin the dynamic system prompt once for final admission and this call only.
+    fn pin_request_prompt(
+        &self,
+    ) -> crate::error::AgentResult<Option<Box<dyn ReactLLM + Send + Sync>>> {
+        Ok(None)
     }
 
     /// 返回由安全 `PreparedModelRequest` 投影出的 Provider 请求体，用于受控观测。
@@ -435,6 +494,12 @@ impl ReactLLM for Box<dyn ReactLLM + Send + Sync> {
 
     fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
         (**self).estimate_request_tokens(messages, tools)
+    }
+
+    fn pin_request_prompt(
+        &self,
+    ) -> crate::error::AgentResult<Option<Box<dyn ReactLLM + Send + Sync>>> {
+        (**self).pin_request_prompt()
     }
 
     fn observed_provider_request_body(

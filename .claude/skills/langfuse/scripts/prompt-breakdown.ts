@@ -6,7 +6,7 @@
  *   bun .claude/skills/langfuse/scripts/prompt-breakdown.ts <traceId>
  *   bun .claude/skills/langfuse/scripts/prompt-breakdown.ts --index <N> [过滤选项]
  */
-import { fetchObservations, fetchTracesFiltered, parseFilterArgs, parseTraceArg, fmt, pct } from "./lib.ts";
+import { fetchObservationById, fetchObservationRows, fetchTracesFiltered, parseFilterArgs, parseTraceArg, fmt, pct } from "./lib.ts";
 
 const args = process.argv.slice(2);
 
@@ -43,14 +43,14 @@ if (!traceId && index !== undefined) {
 
 if (!traceId) { console.error("Usage: bun prompt-breakdown.ts <traceId>  or  --index <N>"); process.exit(1); }
 
-const observations = await fetchObservations(traceId);
-
-const generations = observations.filter((o: any) => o.type === "GENERATION");
+const { observations: generations } = await fetchObservationRows({ traceId, type: "GENERATION", fields: "core,basic", limit: 1000 });
 if (!generations.length) { console.log("No LLM generations found."); process.exit(0); }
 
 console.log(`## Trace: ${traceId.slice(0, 12)}\n`);
 
-const gen = generations[0];
+const firstGeneration = generations[0];
+// 只按 id 取首个 generation 的 input；整条 trace 的 io 字段体积很大。
+const gen = await fetchObservationById(String(firstGeneration.id), "core,io") || firstGeneration;
 const input = gen.input;
 let messages: any[] = [];
 if (typeof input === "string") {

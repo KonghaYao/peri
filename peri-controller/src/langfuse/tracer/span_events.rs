@@ -23,7 +23,7 @@ impl LangfuseTracer {
     /// Compact 完成/错误：若 duration > 0 则发送 SpanCreate（合并 start+end），否则跳过。
     ///
     /// 结构约定：
-    /// - name：Micro 策略记录为 `micro-compact`，其余（Full/Smart/Skip）记录为 `compact`，以区分类型
+    /// - name：异步压缩记录为 `compact`，旧版 Micro 事件保留 `micro-compact`。
     /// - input：执行前状态（strategy/trigger/estimated_tokens_before/cache_hit_rate_before）
     /// - output：执行结果（summary/文件/技能/清理数/token 节省与剩余/escalation/outcome）
     pub fn on_compact_end(&mut self, info: crate::langfuse::tracer::compact::CompactEndInfo) {
@@ -43,7 +43,7 @@ impl LangfuseTracer {
             return;
         }
 
-        // Micro compact 以独立类型记录（name 区分），Full/Smart/Skip 统一 compact
+        // 保留旧版 Micro 事件名称，当前异步压缩统一记录为 compact。
         let span_name = match ctx.strategy {
             CompactStrategy::Micro => "micro-compact",
             _ => "compact",
@@ -224,7 +224,7 @@ impl LangfuseTracer {
         for record in self.stages.take_workflows_for_stage(&handle.span_id) {
             self.emit_workflow_span(record, None);
         }
-        // Compact stage：仅在实际执行了 micro/full compact 时才上报 span，
+        // Compact stage：仅在实际执行压缩时才上报 span，
         // 否则跳过空 compact 阶段（无意义的 ~20ms span）
         if handle.stage == Stage::Compact && !self.compact_work_done {
             return;

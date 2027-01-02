@@ -1,11 +1,9 @@
 //! Public builders and parent-host fallback access for the single tool owner.
 use super::SubagentChainAssemblerImpl;
-use crate::hooks::types::RegisteredHook;
 use crate::mcp::McpAgentRegistry;
 use parking_lot::RwLock;
 use peri_acp_types::identity::AgentId;
 use peri_agent::agent::events::AgentEventHandler;
-use peri_agent::messages::BaseMessage;
 use peri_agent::session::subagent::SubagentHost;
 use peri_agent::tools::BaseTool;
 use std::sync::Arc;
@@ -30,9 +28,6 @@ impl super::SubAgentTool {
             parent_cwd,
             system_builder: None,
             cancel: None,
-            parent_messages: None,
-            registered_hooks: Arc::new(Vec::new()),
-            lifecycle_dispatcher: Arc::new(std::sync::OnceLock::new()),
             child_handler_factory: None,
             parent_agent_id: Arc::new(RwLock::new(None)),
             parent_session: Arc::new(RwLock::new(None)),
@@ -87,18 +82,6 @@ impl super::SubAgentTool {
     #[must_use]
     pub fn with_cancel(mut self, cancel: AgentCancellationToken) -> Self {
         self.cancel = Some(cancel);
-        self
-    }
-
-    #[must_use]
-    pub fn with_parent_messages(mut self, messages: Arc<RwLock<Vec<BaseMessage>>>) -> Self {
-        self.parent_messages = Some(messages);
-        self
-    }
-
-    #[must_use]
-    pub fn with_registered_hooks(mut self, hooks: Vec<RegisteredHook>) -> Self {
-        self.registered_hooks = Arc::new(hooks);
         self
     }
 

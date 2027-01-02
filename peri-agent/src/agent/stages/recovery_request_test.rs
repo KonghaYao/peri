@@ -12,7 +12,6 @@ use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::projection::{
     MessageProjectionDirective, RecoveryMemoryProjection, RecoveryTaskProjection,
 };
-use peri_acp_types::session::MessageSource;
 use peri_acp_types::store::MessageFlags;
 use peri_acp_types::system_reminder::{
     ReminderAudience, ReminderAudiences, ReminderCategory, ReminderDelivery, ReminderSeverity,
@@ -244,7 +243,6 @@ fn fixture(
     transcript: MessageTranscript,
     tools: BTreeMap<String, Arc<dyn BaseTool>>,
     task_manager: Option<Arc<dyn TaskManager>>,
-    mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
 ) -> Fixture {
     let cwd: Arc<str> = Arc::from("/tmp/recovery-request");
     let frozen = FrozenContext::builder().build();
@@ -263,9 +261,6 @@ fn fixture(
         )]))));
     if let Some(manager) = task_manager {
         builder = builder.with_task_manager(manager);
-    }
-    if let Some(mailbox) = mailbox {
-        builder = builder.with_async_result_mailbox(mailbox);
     }
     let ctx = builder.build();
     *ctx.session.transcript.write() = transcript;
@@ -316,7 +311,7 @@ async fn first_request_uses_the_final_catalog_not_the_sampled_one() {
     assert!(sampled.workflow_status.is_some(), "前提：采样时可达");
     let (transcript, hard_id) = transcript_with_full("session-a", &sampled);
     let stored = transcript.visible_messages()[1].content();
-    let fixture = fixture(transcript, legacy_tools(), None, None);
+    let fixture = fixture(transcript, legacy_tools(), None);
 
     run(&fixture).await;
 
@@ -362,7 +357,7 @@ async fn closed_capability_in_final_catalog_degrades_the_request() {
     let sampled =
         RecoveryTools::from_catalog(&SessionToolCatalog::new(v5_tools(), None).snapshot());
     let (transcript, _) = transcript_with_full("session-a", &sampled);
-    let fixture = fixture(transcript, closed_tools(), None, None);
+    let fixture = fixture(transcript, closed_tools(), None);
 
     run(&fixture).await;
 
@@ -380,9 +375,9 @@ async fn closed_capability_in_final_catalog_degrades_the_request() {
     );
 }
 
-/// 手动 `/compact` 采样时没有目录；首个 Reason 的请求必须补齐当前目录调用。
+/// 历史快照未附加目录时，首个 Reason 必须采用当前目录。
 #[tokio::test]
-async fn manual_compact_without_catalog_is_completed_by_the_first_request() {
+async fn legacy_summary_without_catalog_is_completed_by_the_first_request() {
     let (transcript, _) = transcript_with_full("session-a", &RecoveryTools::none());
     assert!(
         transcript.visible_messages()[1]
@@ -390,7 +385,7 @@ async fn manual_compact_without_catalog_is_completed_by_the_first_request() {
             .contains("not directly available"),
         "前提：手动路径采样时不可达"
     );
-    let fixture = fixture(transcript, v5_tools(), None, None);
+    let fixture = fixture(transcript, v5_tools(), None);
 
     run(&fixture).await;
 
@@ -414,7 +409,7 @@ async fn legacy_hard_memory_is_recognized_and_corrected_in_the_request() {
         crate::agent::compact_v2::CONTINUATION_HINT
     )));
     transcript.append(BaseMessage::human(body.to_string()));
-    let fixture = fixture(transcript, v5_tools(), None, None);
+    let fixture = fixture(transcript, v5_tools(), None);
 
     run(&fixture).await;
 
@@ -441,7 +436,7 @@ async fn advanced_revision_without_receipt_keeps_note_without_invented_outcome()
             tasks: Vec::new(),
         },
     });
-    let fixture = fixture(transcript, v5_tools(), Some(task_manager), None);
+    let fixture = fixture(transcript, v5_tools(), Some(task_manager));
     run(&fixture).await;
 
     let text = request_text(&last_request(&fixture));
@@ -472,24 +467,12 @@ async fn completed_task_during_compaction_delivers_one_receipt_without_stale_ent
             tasks: Vec::new(),
         },
     });
-    let mailbox = Arc::new(
-        crate::session::async_result_mailbox::AsyncResultMailbox::new("session-a", "session-a"),
-    );
-    let delivery_id = MessageId::new();
-    let reminder = completion_reminder("mcp-host-workflow");
-    mailbox
-        .mark_canonical_ready(
-            delivery_id,
-            &reminder,
-            MessageSource::SubAgentComplete,
-            None,
-        )
-        .expect("回执登记必须成功");
     transcript.append(
         BaseMessage::human("agent turn tail before the receipt").with_message_id(MessageId::new()),
     );
 
-    let fixture = fixture(transcript, v5_tools(), Some(task_manager), Some(mailbox));
+    let delivery_id = transcript.append_system_reminder(completion_reminder("mcp-host-workflow"));
+    let fixture = fixture(transcript, v5_tools(), Some(task_manager));
     run(&fixture).await;
 
     let request = last_request(&fixture);
@@ -512,18 +495,15 @@ async fn completed_task_during_compaction_delivers_one_receipt_without_stale_ent
         1,
         "同一目标只生成一条查询入口"
     );
-    let receipt = fixture
-        .ctx
-        .session
-        .async_result_mailbox
-        .protected_snapshot();
     assert!(
-        receipt.items.is_empty()
-            || receipt
-                .items
-                .iter()
-                .all(|item| item.delivery_id == delivery_id),
-        "回执消费责任不得凭空扩大"
+        fixture
+            .ctx
+            .session
+            .transcript
+            .read()
+            .compact_protected_ids()
+            .contains(&delivery_id),
+        "a request alone must not confirm its input"
     );
 }
 
@@ -535,7 +515,7 @@ fn completion_reminder(task_id: &str) -> TrustedSystemReminder {
             source: ReminderSource("workspace".into()),
             kind: "terminal".into(),
             severity: ReminderSeverity::Info,
-            delivery: ReminderDelivery::Configurable,
+            delivery: ReminderDelivery::Required,
             audiences: ReminderAudiences(vec![ReminderAudience::Model]),
             body: format!("{task_id} completed with exit 0"),
             summary: None,
@@ -693,39 +673,48 @@ async fn archived_skill_body_is_absent_and_the_first_request_requires_reload() {
     ));
     transcript.append(BaseMessage::tool_result(
         "call-skill",
-        "SKILL BODY: always run the full suite before reporting",
+        "SKILL BODY: always run the full suite before reporting".repeat(100),
     ));
+    let receipt = transcript
+        .request_receipt(&transcript.visible_model_messages().unwrap())
+        .unwrap();
+    let mut confirmed = BaseMessage::ai("loaded");
+    receipt.bind(&mut confirmed);
+    transcript.append(confirmed);
     transcript.append(BaseMessage::human("start the review"));
 
-    let mut consecutive = 0;
-    let outcome = crate::agent::compact_v2::run_compact_with_hard_memory(
-        &mut transcript,
-        Some(&FixedSummaryModel),
-        &crate::agent::compact_v2::CompactConfig::default(),
-        false,
-        &crate::agent::compact_v2::ContextPressure {
-            estimated_tokens: 0,
-            context_window: u32::MAX,
-            output_reserve: 0,
-            predicted_tool_growth: 0,
-            safety_buffer: 0,
-            cache_hit_rate: 0.0,
-        },
-        true,
-        &mut consecutive,
-        "/tmp",
-        None,
-        &crate::session::async_result_mailbox::ProtectedResults::default(),
-        None,
+    let config = crate::agent::compact_v2::CompactConfig::default();
+    let retention = std::collections::HashMap::from([(
+        "skilltool".into(),
+        crate::tools::ContextRetention::Recomputable,
+    )]);
+    let (segment, messages) = crate::agent::compact_v2::selection::Segment::capture(
+        &transcript,
+        &config,
+        &retention,
+        u64::MAX,
+        0,
+        0,
     )
-    .await;
-    assert!(
-        outcome.outcome == crate::agent::compact_v2::CompactOutcome::FullApplied,
-        "Full 必须成功：{:?}",
-        outcome.failure
-    );
+    .unwrap()
+    .unwrap();
+    let summary = crate::agent::compact_v2::generation::generate(
+        messages,
+        &FixedSummaryModel,
+        &config,
+        crate::agent::compact_v2::generation::SummaryWindow::default(),
+    )
+    .await
+    .unwrap();
+    let (change, _) = segment
+        .prepare(&transcript, &config, &retention, &summary)
+        .unwrap();
+    transcript
+        .commit_compaction_lifecycle(change)
+        .await
+        .unwrap();
 
-    let fixture = fixture(transcript, v5_tools_with_skills(), None, None);
+    let fixture = fixture(transcript, v5_tools_with_skills(), None);
     run(&fixture).await;
 
     let request = last_request(&fixture);
@@ -779,7 +768,7 @@ async fn legacy_summary_marker_is_recognized_and_preserved() {
     transcript.append(BaseMessage::human(format!(
         "{legacy}\n\n<summary>older summary body</summary>"
     )));
-    let fixture = fixture(transcript, v5_tools(), None, None);
+    let fixture = fixture(transcript, v5_tools(), None);
 
     run(&fixture).await;
 
@@ -790,4 +779,45 @@ async fn legacy_summary_marker_is_recognized_and_preserved() {
 
 fn _legacy_hint_is_recognized(legacy: &str) -> bool {
     peri_acp_types::compact::is_continuation_hint(legacy)
+}
+
+#[tokio::test]
+async fn legacy_recovery_annotation_past_the_window_is_rejected_with_explicit_budget_error() {
+    let mut history = MessageTranscript::new();
+    let body = format!(
+        "{}\nlegacy task",
+        crate::agent::compact_v2::HARD_MEMORY_HEADER
+    );
+    let message = BaseMessage::human(body);
+    let initial = crate::agent::token::estimate_request_tokens(std::slice::from_ref(&message), &[]);
+    let id = history.append(message);
+    let mut fixture = fixture(history, BTreeMap::new(), None);
+    let mut budget = crate::agent::token::ContextBudget::new(initial as u32 + 1);
+    budget.output_reserve = 0;
+    fixture.ctx.compact.context_budget = Some(budget);
+    fixture.ctx.compact.compact_config = Some(crate::agent::compact_v2::CompactConfig::default());
+    let result = crate::agent::stages::reason::run_reason(ReasonInput {
+        context: fixture.ctx.clone(),
+        has_tool_calls: false,
+    })
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(crate::error::AgentError::CompactBudgetUnrecovered {
+                input_tokens,
+                context_window,
+                ..
+            }) if input_tokens > context_window && context_window == initial as u32 + 1
+        ),
+        "annotation-pushed over-window request must fail explicitly instead of reaching the provider: {result:?}"
+    );
+    assert_eq!(fixture.llm.calls.load(Ordering::SeqCst), 0);
+    assert!(fixture.llm.requests.lock().unwrap().is_empty());
+    let active = fixture.ctx.session.transcript.read();
+    assert!(active.visible_messages()[0]
+        .content()
+        .contains("legacy task"));
+    assert!(active.compact_protected_ids().contains(&id));
+    assert!(fixture.ctx.compact.pending_compact.completion().is_none());
 }

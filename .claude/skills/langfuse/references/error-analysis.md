@@ -96,5 +96,5 @@ When a category warrants an evaluator setup, propose the type of evaluator and o
 | `objectType: TRACE` in queue | Use `objectType: OBSERVATION` with GENERATION obs ID |
 | Creating score config without checking existing | `GET /api/public/score-configs` first; can't delete |
 | Queue created before score configs | Create configs → collect IDs → create queue |
-| `--limit` > 100 on traces list | API hard cap; paginate with `--page` |
+| `--limit` > 1000 on observations list | Observations API v2 hard cap is 1000; paginate with `--cursor <meta.cursor>` or `--all --max-items N` |
 | No rate limiting on queue item creation | `sleep 0.4` between calls to avoid 429 |

@@ -256,10 +256,7 @@ async fn test_agent_model_unknown_ignored_on_fork() {
     parent_messages.write().push(BaseMessage::human("Hello"));
     let aliases: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
     let host = HostFixture::open("fixture-model-tier-fork").await;
-    let t = host.bind(
-        make_recording_subagent_tool(vec![], Arc::clone(&aliases))
-            .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(make_recording_subagent_tool(vec![], Arc::clone(&aliases)));
     let result = host
         .invoke_and_wait(
             &t,
@@ -326,10 +323,7 @@ async fn test_agent_model_ignored_on_fork() {
     parent_messages.write().push(BaseMessage::human("Hello"));
     let aliases: Arc<std::sync::Mutex<Vec<Option<String>>>> = Arc::default();
     let host = HostFixture::open("fixture-model-tier-fork").await;
-    let t = host.bind(
-        make_recording_subagent_tool(vec![], Arc::clone(&aliases))
-            .with_parent_messages(parent_messages),
-    );
+    let t = host.bind(make_recording_subagent_tool(vec![], Arc::clone(&aliases)));
     let result = host
         .invoke_and_wait(
             &t,

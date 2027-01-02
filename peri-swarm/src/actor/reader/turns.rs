@@ -301,6 +301,7 @@ impl ItemLog {
             && state.turn_id.as_deref() == Some(turn_id)
         {
             state.turn_id = None;
+            state.turn_lease = None;
             state.turn_created_at = None;
             state.turn_started_at = None;
             state.turn_usage = TurnUsage::default();
@@ -573,7 +574,7 @@ impl ItemLog {
         failure: Option<String>,
         flush_failed: bool,
     ) {
-        let (turn_id, created_at, started_at, usage, turn_span) = {
+        let (turn_id, created_at, started_at, usage, turn_span, _lease) = {
             let mut state = self.state.lock();
             state.pending_user_item = None;
             state.waiting_continuation = false;
@@ -586,6 +587,7 @@ impl ItemLog {
                 state.turn_started_at.take(),
                 std::mem::take(&mut state.turn_usage).to_json(),
                 state.turn_span.take(),
+                state.turn_lease.take(),
             )
         };
         let Some(turn_id) = turn_id else {

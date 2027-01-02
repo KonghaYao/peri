@@ -37,7 +37,6 @@ const SKILL_BLOCKED_CONSEQUENCE: &str =
     "Keep skill-dependent work blocked unless the user explicitly permits a fallback.";
 
 /// 技能目录不可用（registry 未装配）：稳定、可操作，不泄露内部实现串
-/// （L2：不再暴露 `before_agent may not have run` 之类的装配细节）。
 pub(crate) fn skill_catalog_unavailable_message() -> String {
     format!(
         "The skill catalog is not available in this session (no skill provider is connected), \
@@ -46,20 +45,11 @@ pub(crate) fn skill_catalog_unavailable_message() -> String {
     )
 }
 
-/// 技能目录尚未就绪（发现任务未收口）：**不**把空投影当空目录（L2）。
-pub(crate) fn skill_catalog_initializing_message() -> String {
-    format!(
-        "The skill catalog is still initializing for this session (skill discovery is in \
-         progress), so the catalog is not ready yet. Retry after discovery completes. \
-         {SKILL_BLOCKED_CONSEQUENCE}"
-    )
-}
-
+/// 技能目录无可用技能且发现失败时的提示（仅无可用技能时注入 prompt/工具文案）。
 pub(crate) fn skill_catalog_failed_message() -> String {
     format!(
-        "Some skill providers could not be read; the catalog may be incomplete. Reconnect the \
-         failed provider to reload the catalog; available skills remain usable. \
-         {SKILL_BLOCKED_CONSEQUENCE}"
+        "Some skill providers could not be read; the catalog is currently unavailable. Reconnect \
+         the failed provider to reload the catalog. {SKILL_BLOCKED_CONSEQUENCE}"
     )
 }
 
@@ -94,10 +84,8 @@ pub(crate) fn skill_preload_budget_message(name: &str, reason: &str) -> String {
 
 /// SkillsMiddleware — 渐进式 Skills 摘要注入（J5：零文件系统依赖）。
 ///
-/// 数据源只有一个：会话级 [`McpSkillRegistry`]（workspace 实例承担本地三根 /
-/// 插件根 / builtin 静态资产；外部 MCP server 原样）。本中间件**不做**任何
-/// 扫描、不读盘：`before_agent` 只把 registry 的当前投影复制进 `cached_skills`
-/// （工具面共享），并按投递规则生成 prompt contribution。
+/// 技能正文只从会话级注册表读取。目录刷新时重算可见的技能工具，
+/// 已冻结的摘要即使为空也不会触发重新扫描。
 ///
 /// 投递规则（J1 + §5.4）：
 /// - 冻结摘要存在（session/new 由 system 来源生成）→ 会话内固定复用该文本；
@@ -107,8 +95,6 @@ pub(crate) fn skill_preload_budget_message(name: &str, reason: &str) -> String {
 pub struct SkillsMiddleware {
     /// Frozen skills summary (None = 每轮按系统来源投影渲染)。
     pub(super) frozen_summary: Option<String>,
-    /// Cached prompt contribution (populated in before_agent, returned by prompt_contribution).
-    pub(super) cached_contribution: Arc<RwLock<Option<String>>>,
     prompt_access: RwLock<SkillToolAccess>,
     register_tools: bool,
     /// MCP 远端技能注册表（None = 未装配技能面：投影为空，不回退任何本地来源）。
@@ -231,7 +217,6 @@ impl SkillsMiddleware {
     pub fn new() -> Self {
         Self {
             frozen_summary: None,
-            cached_contribution: Arc::new(RwLock::new(None)),
             prompt_access: RwLock::new(SkillToolAccess::Full),
             register_tools: true,
             mcp_registry: None,
@@ -379,7 +364,16 @@ impl SkillsMiddleware {
             {
                 return Ok((identity.to_owned(), SkillToolAccess::None));
             }
-            _ => return Err("cannot identify the frozen Skills section for resume".into()),
+            _ => {
+                // 旧版本自定义模板/文案变化后无法定位 Skills 段：保留 identity 原文，
+                // 按已记录的 access ceiling 投影工具面，不把旧子线程永久拒绝恢复。
+                let ceiling = recorded.unwrap_or(SkillToolAccess::None);
+                let access = requested.intersect(ceiling);
+                tracing::warn!(
+                    "cannot identify the frozen Skills section for resume; preserving identity and applying recorded access ceiling"
+                );
+                return Ok((identity.to_owned(), access));
+            }
         };
         // 归一化偏移回到原串，保留未命中部分的原始行尾。
         let (start, end) = (offsets[start], offsets[end]);
@@ -452,14 +446,7 @@ impl SkillsMiddleware {
     /// 直接读 registry 的当前投影，不经过任何中间缓存。
     #[must_use]
     pub fn with_frozen_summary(mut self, summary: String) -> Self {
-        self.frozen_summary = Some(summary.clone());
-        if !summary.trim().is_empty() {
-            *self
-                .cached_contribution
-                .write()
-                .expect("frozen prompt contribution must not expose an interrupted cache update") =
-                Some(summary);
-        }
+        self.frozen_summary = Some(summary);
         self
     }
 
@@ -556,8 +543,8 @@ impl SkillsMiddleware {
     /// 用当前 access 重新渲染冻结摘要中的 catalog 条目。
     ///
     /// 冻结摘要可能由旧版本以 Full 文案生成；Loader 只保留其中的目录行，避免
-    /// 受限子链继承未装配工具名。无 catalog 行的旧/自定义文本按安全子集处理：
-    /// 含未装配工具名时整体丢弃，否则原样保留。
+    /// 受限子链继承未装配工具名。无 catalog 行的旧/自定义文本只剥离引用
+    /// 未装配工具的行，保留其余内容（不因单行过时整段丢弃目录/说明）。
     fn summary_for_access(summary: &str, access: SkillToolAccess) -> Option<String> {
         if summary.trim().is_empty() {
             return None;
@@ -578,7 +565,12 @@ impl SkillsMiddleware {
                         }
                         _ => peri_acp_types::skills::SKILL_TOOL_NAME,
                     };
-                    (!summary.contains(forbidden)).then(|| summary.to_string())
+                    let kept: Vec<&str> = summary
+                        .lines()
+                        .filter(|line| !line.contains(forbidden))
+                        .collect();
+                    let filtered = kept.join("\n");
+                    (!filtered.trim().is_empty()).then_some(filtered)
                 } else {
                     Self::render_summary(&catalog, access)
                 }
@@ -615,17 +607,17 @@ impl SkillsMiddleware {
             return None;
         }
         let summary = summary.and_then(|summary| Self::summary_for_access(summary, access));
-        if self
-            .mcp_registry
-            .as_ref()
-            .is_some_and(|registry| registry.discovery_failed())
-        {
-            return Some(match summary {
-                Some(summary) => format!("{summary}\n\n{}", skill_catalog_failed_message()),
-                None => skill_catalog_failed_message(),
-            });
+        if summary.is_some() {
+            return summary;
         }
-        summary
+        // 只有目录中没有任何可用技能时才提示失败；单台 MCP 瞬时失败不放大为
+        // 全局阻塞指令，成功发现新技能后提示自然消失。
+        let registry = self.mcp_registry.as_ref()?;
+        if registry.discovery_failed() && registry.all_skills().is_empty() {
+            Some(skill_catalog_failed_message())
+        } else {
+            None
+        }
     }
 }
 
@@ -648,11 +640,19 @@ impl Middleware for SkillsMiddleware {
     }
 
     fn prompt_contribution(&self) -> Option<String> {
-        let cached = self
-            .cached_contribution
-            .read()
-            .expect("frozen prompt contribution must not expose an interrupted cache update");
-        self.contribution_for(cached.as_deref())
+        match &self.frozen_summary {
+            Some(summary) => {
+                self.contribution_for((!summary.trim().is_empty()).then_some(summary.as_str()))
+            }
+            None => {
+                let skills = self
+                    .mcp_registry
+                    .as_ref()
+                    .map(|r| r.system_skills())
+                    .unwrap_or_default();
+                self.contribution_for(Self::render_frozen_summary(&skills).as_deref())
+            }
+        }
     }
     fn collect_tools(&self, _cwd: &str) -> Vec<Box<dyn BaseTool>> {
         if !self.register_tools {
@@ -669,40 +669,6 @@ impl Middleware for SkillsMiddleware {
         state: &mut dyn hook_state::CatalogState,
     ) -> AgentResult<()> {
         self.update_prompt_access(state);
-        Ok(())
-    }
-
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        self.update_prompt_access(state);
-        // 投递面（J1）：冻结摘要优先；Full 提交后的新快照由 `frozen_contribution`
-        // 直接提供。未冻结时只用系统来源的当前投影渲染——非 system 来源保持既有
-        // 延迟发现语义，不自动改 prompt。
-        //
-        // M8/L2：工具面不再消费 before_agent 时刻的目录副本——`SkillTool` /
-        // `DiscoverSkillsTool` 在调用时读取 registry 的当前投影，因此这里只维护
-        // prompt 贡献（「空投影 → None」的歧义缓存一并删除）。
-        if let Some(ref summary) = self.frozen_summary {
-            *self
-                .cached_contribution
-                .write()
-                .expect("frozen prompt contribution must not expose an interrupted cache update") =
-                if summary.trim().is_empty() {
-                    None
-                } else {
-                    Some(summary.clone())
-                };
-            return Ok(());
-        }
-        let system_skills = self
-            .mcp_registry
-            .as_ref()
-            .map(|registry| registry.system_skills())
-            .unwrap_or_default();
-        *self
-            .cached_contribution
-            .write()
-            .expect("frozen prompt contribution must not expose an interrupted cache update") =
-            Self::render_frozen_summary(&system_skills);
         Ok(())
     }
 }

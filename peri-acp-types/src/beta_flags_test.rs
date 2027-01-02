@@ -36,7 +36,7 @@ fn test_registry_ids_are_unique_kebab_case() {
     }
 }
 
-/// `full-async-tools` 已转正并删除：注册表不再声明该 id，未知 id 按未覆盖处理。
+/// `full-async-tools` 已转正并删除：注册表不再声明该 id，旧配置按退役键忽略。
 #[test]
 fn test_removed_full_async_tools_is_not_registered() {
     assert!(
@@ -44,28 +44,43 @@ fn test_removed_full_async_tools_is_not_registered() {
         "full-async-tools 不应再出现在注册表：{BETA_FLAGS:?}"
     );
     assert!(crate::beta_flags::find("full-async-tools").is_none());
+    assert!(crate::beta_flags::is_retired("full-async-tools"));
 }
 
 #[test]
 fn retired_coordinator_flag_is_not_registered() {
     assert!(crate::beta_flags::find("coordinator-v1").is_none());
+    assert!(crate::beta_flags::is_retired("coordinator-v1"));
 }
 
 #[test]
-fn async_compact_id_is_registered_and_off_by_default() {
-    let id = crate::beta_flags::ASYNC_COMPACT_V1;
-    assert_eq!(id, "async-compact-v1");
-    assert_eq!(crate::beta_flags::find(id).unwrap().id, id);
-    assert!(!BetaFlags::default().is_enabled(id));
+fn async_compact_no_longer_requires_an_opt_in() {
+    assert!(crate::beta_flags::find("async-compact-v1").is_none());
+    assert!(crate::beta_flags::is_retired("async-compact-v1"));
 }
 
 #[test]
 fn test_removed_quest_mode_is_not_registered() {
     assert!(crate::beta_flags::find("quest-mode").is_none());
     assert!(BETA_FLAGS.iter().all(|flag| flag.id != "quest-mode"));
-    assert!(BETA_FLAGS
-        .iter()
-        .any(|flag| flag.id == crate::beta_flags::ASYNC_COMPACT_V1));
+    assert!(crate::beta_flags::is_retired("quest-mode"));
+}
+
+/// 退役表只收集历史 id：不得与活跃注册表重叠，也不吞掉真正未知的新 id。
+#[test]
+fn retired_flags_are_distinct_from_active_and_unknown_ids() {
+    let mut seen = std::collections::HashSet::new();
+    for id in crate::beta_flags::RETIRED_BETA_FLAGS {
+        assert!(seen.insert(*id), "退役 flag id 重复：{id}");
+        assert!(!id.is_empty(), "退役 flag id 不得为空");
+        assert!(
+            crate::beta_flags::find(id).is_none(),
+            "退役 flag {id} 不得同时出现在活跃注册表"
+        );
+        assert!(crate::beta_flags::is_retired(id));
+    }
+    assert!(!crate::beta_flags::is_retired("not-a-flag"));
+    assert!(!crate::beta_flags::is_retired(""));
 }
 
 /// 查找未命中。

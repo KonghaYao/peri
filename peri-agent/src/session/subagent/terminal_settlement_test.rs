@@ -82,8 +82,8 @@ async fn settle_commits_terminal_work_state_and_result_together() {
     );
 }
 
-/// [回归] 正常终态已写库后执行才 panic：panic 兜底以同一 task_id 再结算一次
-/// （Error + panic 正文）必须是成功 no-op，不得把冲突一路传播成永久重试。
+/// [回归] 正常终态已写库后执行才 panic：panic 兜底以同一 task_id 重放是成功 no-op，
+/// 不改写终态也不追加结果；原有首次终态仍是唯一事实。
 #[tokio::test]
 async fn settle_is_final_after_the_first_terminal() {
     let session = TestSession::open().await;
@@ -101,7 +101,11 @@ async fn settle_is_final_after_the_first_terminal() {
     route
         .settle(&child, AgentStatus::Error, &panicked)
         .await
-        .expect("panic 兜底的重复结算不得传播冲突");
+        .expect("已终态 child 的 panic 兜底重放必须成功 no-op");
+    route
+        .settle(&child, AgentStatus::Done, &result("task-panic"))
+        .await
+        .expect("the original delivery must remain replayable");
 
     let meta = session
         .resources()

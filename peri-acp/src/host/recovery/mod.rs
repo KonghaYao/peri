@@ -24,10 +24,10 @@ pub(crate) mod wiring;
 #[cfg(test)]
 pub(crate) use coordinator::admission_gate;
 pub(crate) use coordinator::{EnteredRecovery, HostSessionRecovery};
-#[cfg(test)]
-pub(crate) use parent_notice::ChildTurnOutcome;
-pub(crate) use parent_notice::{deliver_child_turn, turn_outcome};
+pub(crate) use parent_notice::{deliver_child_turn, turn_outcome, ChildTurnOutcome};
 pub(crate) use runtime_binding::{
     abort_recovery_launch, finish_recovered_child_without_result, has_pending_child_results,
     register_recovered_child_for_turn, waiting_for_child_results,
 };
+#[cfg(test)]
+pub(super) use runtime_binding::{finish_recovered_child, RecoveryTaskTerminal};

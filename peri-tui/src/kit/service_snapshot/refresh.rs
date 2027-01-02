@@ -94,7 +94,6 @@ pub struct SnapshotSource {
     pub peri_config: SharedPeriConfig,
     pub permission_mode: Arc<SharedPermissionMode>,
     pub resource_monitor: Arc<Mutex<ProcessResourceMonitor>>,
-    pub hooks: Vec<crate::kit::atoms::HookSummary>,
     pub plugins: Vec<crate::kit::atoms::PluginSummary>,
     pub providers: Vec<crate::kit::atoms::ProviderSummary>,
 }
@@ -291,7 +290,6 @@ pub(super) async fn tick_once(
             cron_jobs,
             cron: cron_projection,
             files: slow.files.entries.clone(),
-            hooks: services.hooks,
             plugins: services.plugins,
             providers: session_metadata::derive_providers(&src.peri_config),
             mcp_servers: slow.services.mcp_servers.clone(),

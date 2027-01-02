@@ -1,7 +1,5 @@
 //! 终态投递：内存去重只挡重复投递，不能替存储回答「是否已经落库」。
 
-use std::sync::Arc;
-
 use peri_acp_types::session::MessageSource;
 use peri_acp_types::tasks::BgTaskKind;
 
@@ -35,16 +33,10 @@ fn reminder_with_output(
     crate::session::async_router::background_result_reminder(&result, BgTaskKind::Mcp)
 }
 
-/// [回归] 首次落库失败 → 重试命中 mailbox 去重：结果必须真的进入 MQ，且只有一条。
-///
-/// 失败用只读门面注入（真实 `SessionResources`，不是假替身）；重试复用同一 mailbox，
-/// 因此走的正是「Duplicate」分支。
+/// 只读存储拒绝后，以原身份重投并核对持久 MQ 中只有一条结果。
 #[tokio::test]
 async fn retry_after_failed_enqueue_still_lands_the_result_once() {
     let session = TestSession::open().await;
-    let mailbox = Arc::new(
-        crate::session::async_result_mailbox::AsyncResultMailbox::new("session", "thread"),
-    );
     let reminder = crate::session::async_router::background_result_reminder(
         &result("task-retry"),
         BgTaskKind::Agent,
@@ -52,18 +44,17 @@ async fn retry_after_failed_enqueue_still_lands_the_result_once() {
     let delivery_id =
         crate::agent::async_tasks::delivery::terminal_delivery_id("task-retry", "terminal");
 
-    let failing = SessionTerminalDelivery::for_queue_with_mailbox(
-        MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
-        Arc::clone(&mailbox),
-    );
+    let failing = SessionTerminalDelivery::for_queue(MessageQueue::bind(
+        session.read_only_resources().await,
+        session.thread_id(),
+    ));
     let error = failing
         .deliver(delivery_id, &reminder, MessageSource::SubAgentComplete)
         .await
         .expect_err("只读门面必须如实拒绝入队");
     assert!(!error.is_empty());
 
-    let writable =
-        SessionTerminalDelivery::for_queue_with_mailbox(session.queue(), Arc::clone(&mailbox));
+    let writable = SessionTerminalDelivery::for_queue(session.queue());
     writable
         .deliver(delivery_id, &reminder, MessageSource::SubAgentComplete)
         .await
@@ -94,36 +85,29 @@ async fn retry_after_failed_enqueue_still_lands_the_result_once() {
 }
 
 /// [回归] 入队失败必须撤销 Queued 接纳：同一 delivery ID 以不同放弃原因
-/// 重试时，不能被 fingerprint 校验永久拒绝；已接纳后的真正冲突仍然报错。
+/// 重试时，不能被 fingerprint 校验永久拒绝；已接纳后同源重投按既有忽略，生产来源不一致仍冲突。
 #[tokio::test]
 async fn retry_after_failed_enqueue_accepts_a_changed_body() {
     let session = TestSession::open().await;
-    let mailbox = Arc::new(
-        crate::session::async_result_mailbox::AsyncResultMailbox::new("session", "thread"),
-    );
     let delivery_id =
         crate::agent::async_tasks::delivery::terminal_delivery_id("task-retry", "abandoned");
 
     let first = reminder_with_output("task-retry", "monitor transport closed");
-    let failing = SessionTerminalDelivery::for_queue_with_mailbox(
-        MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
-        Arc::clone(&mailbox),
-    );
+    let failing = SessionTerminalDelivery::for_queue(MessageQueue::bind(
+        session.read_only_resources().await,
+        session.thread_id(),
+    ));
     failing
         .deliver(delivery_id, &first, MessageSource::McpNotification)
         .await
         .expect_err("只读门面必须如实拒绝入队");
-    assert!(
-        !mailbox.retains_body(&delivery_id),
-        "入队失败后不得保留 Queued 接纳责任"
-    );
+    assert!(session.queue().snapshot().await.unwrap().is_empty());
 
     let second = reminder_with_output(
         "task-retry",
         "monitor task is unknown to its owner: invalid params",
     );
-    let writable =
-        SessionTerminalDelivery::for_queue_with_mailbox(session.queue(), Arc::clone(&mailbox));
+    let writable = SessionTerminalDelivery::for_queue(session.queue());
     writable
         .deliver(delivery_id, &second, MessageSource::McpNotification)
         .await
@@ -137,12 +121,26 @@ async fn retry_after_failed_enqueue_accepts_a_changed_body() {
     assert_eq!(entries.len(), 1, "结果最终必须落库且只落一条");
     assert_eq!(entries[0].delivery_id, Some(delivery_id));
 
-    // 已成功接纳的同一 ID 仍是真正冲突：内容变化必须继续被拒绝。
+    // 已成功接纳的同一 ID 同源重投按既有忽略正文变化；生产来源不一致仍是身份冲突。
     let third = reminder_with_output("task-retry", "another abandonment reason");
-    let error = writable
+    writable
         .deliver(delivery_id, &third, MessageSource::McpNotification)
         .await
-        .expect_err("已接纳结果的正文变化必须保持冲突");
+        .expect("非严格来源的已接纳结果重投幂等忽略正文变化");
+    assert_eq!(
+        session
+            .queue()
+            .snapshot()
+            .await
+            .expect("the snapshot fixture result is required for this assertion")
+            .len(),
+        1,
+        "不得追加第二条结果"
+    );
+    let error = writable
+        .deliver(delivery_id, &third, MessageSource::ShellComplete)
+        .await
+        .expect_err("production source mismatch must conflict");
     assert!(
         error.contains("conflicting terminal result identity"),
         "{error}"

@@ -39,7 +39,6 @@ pub use retry_events::RetryEventForwarder;
 mod retry_events_tests;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -51,7 +50,7 @@ use peri_acp_types::mcp_skills::McpSkillRegistry;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::permission::SharedPermissionMode;
 use peri_acp_types::session_resources::SessionResources;
-use peri_acp_types::thread::{ThreadId, WorkState};
+use peri_acp_types::thread::ThreadId;
 use tokio_util::sync::CancellationToken;
 
 use peri_acp_types::PeriCaps;

@@ -6,13 +6,9 @@ use super::SessionFixture;
 use super::SubAgentTool;
 use super::ThreadMeta;
 use peri_acp_types::context_archive::{ArchiveReadRequest, ContextArchiveReadPort};
-use peri_agent::agent::compact_v2::micro;
-use peri_agent::agent::compact_v2::planner;
-use peri_agent::agent::compact_v2::planner::ArchivePlanningScope;
-use peri_agent::agent::compact_v2::planner::ContextPressure;
-use peri_agent::agent::compact_v2::planner::MicroPlanningFacts;
-use peri_agent::agent::compact_v2::projection::ProviderCapabilities;
-use peri_agent::agent::compact_v2::CompactConfig;
+use peri_acp_types::projection::{
+    MessageProjectionDirective, ProjectionAction, ProjectionActionEntry, ProjectionTarget,
+};
 use peri_agent::session::MessageTranscript;
 use peri_agent::tools::ContextRetention;
 
@@ -104,48 +100,44 @@ async fn permission_drift(retention: ContextRetention) {
             format!("old-{i}:{}", "historical content".repeat(2000)),
         ));
     }
-    let mut facts = MicroPlanningFacts {
-        archive_scope: Some(ArchivePlanningScope {
-            thread_id: child.clone(),
-            committed_tail: transcript.entries().last().unwrap().id(),
-        }),
-        ..Default::default()
-    };
-    facts.tool_retention.insert("read".into(), retention);
-    for entry in transcript.entries() {
-        facts.exposed_message_ids.insert(entry.id());
-        if let Some(message) = entry.as_message() {
-            facts
-                .closed_call_ids
-                .extend(message.tool_calls().iter().map(|call| call.id.clone()));
-        }
-    }
-    let plan = planner::plan_micro_with_facts(
-        &transcript,
-        &CompactConfig {
-            micro_compact_stale_steps: 0,
-            ..Default::default()
-        },
-        &ContextPressure {
-            estimated_tokens: 6000,
-            context_window: 8000,
-            output_reserve: 1000,
-            predicted_tool_growth: 0,
-            safety_buffer: 0,
-            cache_hit_rate: 0.0,
-        },
-        &facts,
-        &ProviderCapabilities::openai(),
+    // A legacy archive remains readable after the strategy that produced it
+    // has retired. Seed its durable format directly.
+    let result = transcript.entries()[2].clone().into_payload();
+    let id = result.id();
+    let catalog = peri_acp_types::context_archive::build_catalog(
+        child.clone(),
+        "legacy".into(),
+        id,
+        &[result],
+        "original tool output".into(),
     )
     .unwrap();
-    assert!(!plan.catalogs.is_empty(), "测试必须实际提交归档投影");
-    let reference = plan.catalogs[0].member_ref(0).unwrap();
-    assert!(
-        micro::apply_micro_plan(&mut transcript, &plan)
-            .await
-            .unwrap()
-            > 0
+    let reference = catalog.member_ref(0).unwrap();
+    let action = match retention {
+        ContextRetention::PreviewOnly => ProjectionAction::CompactToolResult {
+            keep_head: 20,
+            keep_tail: 20,
+            preserve_recovery_handle: true,
+        },
+        _ => ProjectionAction::ResultReceipt {
+            anchor_message_id: id,
+            group_id: catalog.group_id.clone(),
+        },
+    };
+    transcript.set_flags_projection(
+        id,
+        MessageProjectionDirective {
+            policy_version: peri_agent::agent::compact_v2::PROJECTION_POLICY_VERSION,
+            archive_catalog: Some(catalog),
+            entries: vec![ProjectionActionEntry {
+                message_id: id,
+                target: ProjectionTarget::Message,
+                action,
+            }],
+            ..Default::default()
+        },
     );
+    transcript.flush_persistence().await.unwrap();
     transcript.shutdown_persistence();
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = calls.clone();
@@ -225,6 +217,6 @@ async fn test_resume_archive_preview_permission_removed_then_restored() {
 
 /// [回归测试] 整组省略的历史不得在回查工具被过滤后继续发送给模型。
 #[tokio::test]
-async fn test_resume_archive_whole_omission_permission_removed_then_restored() {
+async fn test_resume_archive_result_receipt_permission_removed_then_restored() {
     permission_drift(ContextRetention::Recomputable).await;
 }

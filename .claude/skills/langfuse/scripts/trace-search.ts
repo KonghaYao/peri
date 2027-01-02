@@ -5,7 +5,7 @@ import {
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
-  console.log("用法: bun trace-search.ts [--from ISO] [--to ISO] [--days N] [--tag tag] [--user id] [--session id] [--name text] [--model model] [--status error] [--error-kind provider|tool|cancelled|unknown] [--csv|--json|--summary]");
+  console.log("用法: bun trace-search.ts [--from ISO] [--to ISO] [--days N] [--tag tag] [--user id] [--session id] [--name text] [--model model] [--status error] [--error-kind provider|tool|cancelled|unknown] [--order timestamp.desc|timestamp.asc] [--csv|--json|--summary]");
   process.exit(0);
 }
 const filter = parseFilterArgs(args);
@@ -24,7 +24,7 @@ if (!traces.length) { console.log("No traces found."); process.exit(0); }
 
 const observations = new Map<string, any[]>();
 for (let index = 0; index < traces.length; index += 5) {
-  const batch = await Promise.all(traces.slice(index, index + 5).map(async (trace: any) => [trace.id, await fetchObservations(trace.id)] as const));
+  const batch = await Promise.all(traces.slice(index, index + 5).map(async (trace: any) => [trace.id, (await fetchObservations(trace.id)).observations] as const));
   for (const [id, items] of batch) observations.set(id, items);
 }
 

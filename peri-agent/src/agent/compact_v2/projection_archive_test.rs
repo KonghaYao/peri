@@ -1,5 +1,5 @@
+use crate::agent::compact_v2::projection::FixturePlan;
 use crate::agent::compact_v2::projection::MessageProjectionDirective;
-use crate::agent::compact_v2::projection::MicroCompactPlan;
 use crate::agent::compact_v2::projection::ProjectionAction;
 use crate::agent::compact_v2::projection::ProjectionActionEntry;
 use crate::agent::compact_v2::projection::ProjectionTarget;
@@ -95,7 +95,7 @@ fn test_existing_preview_reference_stays_with_sibling_after_partial_omission() {
             },
         })
         .collect::<Vec<_>>();
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
         actions: actions.clone(),
         catalogs: vec![retired.clone()],
@@ -104,7 +104,7 @@ fn test_existing_preview_reference_stays_with_sibling_after_partial_omission() {
     };
     let caps = ProviderCapabilities::anthropic();
     let candidate =
-        crate::agent::compact_v2::projection::render_micro_plan(&transcript, &plan, &caps)
+        crate::agent::compact_v2::projection::render_fixture_plan(&transcript, &plan, &caps)
             .expect("the render micro plan fixture result is required for this assertion");
 
     // Restore the combined persisted directives, including B's earlier block-index action.

@@ -76,7 +76,7 @@ async fn deployment_plugin_absence_stays_closed_across_restore() {
 
 #[tokio::test]
 #[serial]
-async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
+async fn restored_deployment_source_limits_keep_builtin_mcp() {
     use peri_acp_types::mcp_control::{McpControlRequest, McpRegistrationConfig};
 
     let tmp = TempDir::new().unwrap();
@@ -85,13 +85,7 @@ async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
     let _home = PreparedHomeGuard::set(&home);
     let plugin_dir = seed_enabled_plugin(&home);
     write_plugin_manifest(&plugin_dir, "{}");
-    let hook =
-        r#"{"hooks":{"PostToolUse":[{"hooks":[{"type":"command","command":"echo fixture"}]}]}}"#;
-    std::fs::create_dir_all(plugin_dir.join("hooks")).unwrap();
-    std::fs::write(plugin_dir.join("hooks/hooks.json"), hook).unwrap();
     let cwd = canonical_workspace_dir(&tmp, "workspace");
-    std::fs::create_dir_all(Path::new(&cwd).join(".claude")).unwrap();
-    std::fs::write(Path::new(&cwd).join(".claude/settings.json"), hook).unwrap();
     let mut host = host_with_plugin_face(&tmp, &cwd, false).await;
     host.config_source = Arc::new(
         crate::provider::ConfigSource::load_at(
@@ -109,7 +103,6 @@ async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
     let full = assemble::HostCapabilities::default();
     let restricted = assemble::HostCapabilities {
         stdio_mcp: false,
-        settings_hooks: false,
         ..full
     };
     for (original, reopening) in [(restricted, full), (full, restricted)] {
@@ -135,16 +128,6 @@ async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
             other => panic!("expected a persisted frozen snapshot: {other:?}"),
         };
         let original_env = sessions.remove(&id).unwrap().environment.unwrap();
-        assert!(!original_env.cfg.plugin_hooks_only.is_empty());
-        assert_eq!(
-            original_env
-                .cfg
-                .hook_groups
-                .iter()
-                .flatten()
-                .any(|hook| hook.plugin_name == "project-settings.json"),
-            original.settings_hooks
-        );
         assert!(original_env.shutdown().await);
 
         host.workspace_assembly.as_mut().unwrap().capabilities = reopening;
@@ -153,11 +136,6 @@ async fn restored_deployment_source_limits_keep_plugin_hooks_and_builtin_mcp() {
             .await
             .unwrap()
             .unwrap();
-        assert!(!env.cfg.plugin_hooks_only.is_empty());
-        assert_eq!(
-            env.cfg.hook_groups.iter().flatten().count(),
-            env.cfg.plugin_hooks_only.len()
-        );
         assert!(env.mcp_control_enabled);
 
         env.activate();
@@ -208,7 +186,6 @@ async fn restored_deployment_builtin_policy_can_only_narrow_a_persisted_session(
         builtin_mcp: false,
         cron: false,
         plugins: false,
-        settings_hooks: false,
         stdio_mcp: false,
         closed_builtin: &[],
     };

@@ -220,7 +220,9 @@ async fn test_stream_interruption_exhausts_event_budget() {
     let _subscriber = tracing::subscriber::set_default(capture.subscriber());
     for budget in [1, 2, 4] {
         let (ctx, model, completions) = make_context(
-            vec![make_interrupted("partial", budget); budget as usize],
+            (0..budget)
+                .map(|_| make_interrupted("partial", budget))
+                .collect(),
             None,
         );
         let result = crate::agent::stages::run_react_loop(ctx.clone(), 10).await;
@@ -319,7 +321,8 @@ fn test_stream_interruption_reminder_contract() {
     ctx.session.queue.drain_all_sync();
     futures::executor::block_on(
         crate::agent::stages::enqueue_stream_interruption_continuation(&ctx),
-    );
+    )
+    .expect("continuation must be accepted");
     let execution = ctx.session.turn.execution_binding();
     assert!(ctx.session.queue.has_required_for_run_sync(&execution));
     assert!(!ctx.session.queue.has_ensure_processing_sync());
@@ -536,6 +539,85 @@ fn make_truncated(answer: &str) -> Reasoning {
     let mut response = Reasoning::with_answer("unfinished thinking", answer);
     response.stop_reason = peri_model::StopReason::MaxTokens;
     response
+}
+
+#[tokio::test]
+async fn unconfirmed_model_termination_cannot_finish_or_run_tools() {
+    let mut filtered = Reasoning::with_answer("", "partial");
+    filtered.stop_reason = peri_model::StopReason::Other {
+        value: "content_filter".into(),
+    };
+    let mut filtered_tool = Reasoning::with_tools(
+        "",
+        vec![ToolCall::new("filtered", "Count", serde_json::json!({}))],
+    );
+    filtered_tool.stop_reason = filtered.stop_reason.clone();
+    let empty_tools = Reasoning::with_tools("", Vec::new());
+    let mut hidden = Reasoning::with_answer("thinking", "");
+    hidden.source_message = Some(BaseMessage::ai(crate::messages::MessageContent::blocks(
+        vec![crate::messages::ContentBlock::reasoning("thinking")],
+    )));
+    // 明确拒绝/过滤与不完整 ToolUse 仍是终态 Provider 错误。
+    for response in [filtered, filtered_tool, empty_tools] {
+        let (ctx, model, completions) = make_context(vec![response], None);
+        let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+        assert!(
+            matches!(result,
+            LoopResult::Error(crate::error::AgentError::ModelError(ref error))
+                if error.is_terminal_provider_failure()),
+            "{result:?}"
+        );
+        assert_eq!(model.requests.lock().len(), 1);
+        assert_eq!(model.tool_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(completions.load(Ordering::SeqCst), 0);
+        let history = ctx.session.transcript.read();
+        let messages = history.visible_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(history.compact_protected_ids().contains(&messages[0].id()));
+    }
+    // 空/仅推理 EndTurn 仍拒绝伪装成功，但按可恢复模型错误交给 goal 恢复。
+    for response in [hidden, Reasoning::with_answer("", "   \n")] {
+        let (ctx, model, completions) = make_context(vec![response], None);
+        let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+        let LoopResult::Error(error) = result else {
+            panic!("empty end turn must not complete: {result:?}");
+        };
+        assert!(
+            matches!(&error, crate::error::AgentError::ModelError(err) if !err.is_terminal_provider_failure()),
+            "{error:?}"
+        );
+        assert_eq!(
+            crate::goal::goal_recovery_reason(&error),
+            Some("model_error")
+        );
+        assert_eq!(model.requests.lock().len(), 1);
+        assert_eq!(model.tool_executions.load(Ordering::SeqCst), 0);
+        assert_eq!(completions.load(Ordering::SeqCst), 0);
+        let history = ctx.session.transcript.read();
+        let messages = history.visible_messages();
+        assert_eq!(messages.len(), 1);
+        assert!(history.compact_protected_ids().contains(&messages[0].id()));
+    }
+}
+
+#[tokio::test]
+async fn media_only_answer_is_not_an_empty_end_turn() {
+    let mut response = Reasoning::with_answer("", "");
+    response.source_message = Some(BaseMessage::ai(crate::messages::MessageContent::blocks(
+        vec![crate::messages::ContentBlock::image_url(
+            "https://example.invalid/result.png",
+        )],
+    )));
+    let (ctx, _, completions) = make_context(vec![response], None);
+    let result = crate::agent::stages::run_react_loop(ctx.clone(), 2).await;
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    assert!(ctx
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .is_empty());
 }
 
 #[tokio::test]

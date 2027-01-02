@@ -2,12 +2,58 @@
 //!
 //! 新增的 spool/compression 新键用例已按 §8 映射迁至 `observability_spool_test.rs`。
 
-use super::ConfigValueSource;
 use super::LangfuseConfig;
-use super::LangfuseConfigError;
 use super::ENVIRONMENT_KEYS;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+/// 捕获 WARN 事件的字段文本，用于断言结构化告警且不回显原值。
+#[derive(Clone, Default)]
+struct WarnLog(Arc<Mutex<Vec<String>>>);
+
+impl WarnLog {
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl tracing::Subscriber for WarnLog {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() != tracing::Level::WARN {
+            return;
+        }
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={:?} ", field.name(), value));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push_str(&format!("{}={} ", field.name(), value));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
 
 fn resolve_ok(
     settings: &serde_json::Value,
@@ -181,20 +227,6 @@ fn test_debug_preserves_credentials() {
     assert!(!debug.contains("[REDACTED]"));
 }
 
-fn assert_invalid(error: &LangfuseConfigError, key: &str, reason: &str) {
-    match error {
-        LangfuseConfigError::Invalid {
-            key: actual_key,
-            origin,
-            reason: actual_reason,
-        } => {
-            assert_eq!(*actual_key, key);
-            assert_eq!(*origin, ConfigValueSource::Environment);
-            assert_eq!(*actual_reason, reason);
-        }
-    }
-}
-
 #[test]
 fn environment_trace_metadata_and_tags_are_parsed() {
     let config = resolve_ok(
@@ -242,23 +274,33 @@ fn empty_environment_trace_tags_yield_no_tags() {
 }
 
 #[test]
-fn invalid_environment_trace_metadata_rejects_snapshot_without_echoing_values() {
+fn invalid_environment_trace_metadata_degrades_to_empty_default_without_echoing_values() {
     for text in [
         "secret-metadata-sentinel",
         r#"["secret-metadata-sentinel"]"#,
         r#""secret-metadata-sentinel""#,
         "",
     ] {
-        let error = super::resolve(
-            &json!({}),
-            &BTreeMap::from([("LANGFUSE_METADATA".to_string(), text.to_string())]),
-        )
-        .expect_err("非法环境 metadata 必须拒绝整份快照");
-        assert_invalid(&error, "LANGFUSE_METADATA", "must be a JSON object");
-        for rendered in [error.to_string(), format!("{error:?}")] {
+        let log = WarnLog::default();
+        let config = tracing::subscriber::with_default(log.clone(), || {
+            resolve_ok(
+                &json!({}),
+                &BTreeMap::from([("LANGFUSE_METADATA".to_string(), text.to_string())]),
+            )
+        });
+        assert!(config.metadata.is_empty(), "{text} 非法时回落空默认值");
+        let lines = log.lines();
+        assert_eq!(lines.len(), 1, "{text} 必须告警一次：{lines:?}");
+        assert!(lines[0].contains("LANGFUSE_METADATA"), "{text}: {lines:?}");
+        assert!(lines[0].contains("Environment"), "{text}: {lines:?}");
+        assert!(
+            lines[0].contains("must be a JSON object"),
+            "{text}: {lines:?}"
+        );
+        for rendered in &lines {
             assert!(
                 !rendered.contains("secret-metadata-sentinel"),
-                "错误输出不得回显配置值：{rendered}"
+                "告警输出不得回显配置值：{rendered}"
             );
         }
     }

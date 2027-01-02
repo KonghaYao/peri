@@ -125,7 +125,7 @@ pub fn parse_projection_kind(s: &str) -> Option<SlashActionKind> {
 
 /// 分级展示名（「权威词法」：display 即 lexical——用户提交的文本与显示一致）。
 ///
-/// level 1 → 最右冒号后段裸名（`core:compact` → `compact`）；level 2 → 全名
+/// level 1 → 最右冒号后段裸名（`core:rewind` → `rewind`）；level 2 → 全名
 /// 原样（`demo:hello`）。无冒号 / 非 1 级一律返回全名原样，保证提交文本
 /// 与显示一致。
 ///

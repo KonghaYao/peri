@@ -366,10 +366,10 @@ fn failed_resolve_keeps_the_current_snapshot() {
     assert!(Arc::ptr_eq(&current, &system.current(&scope).unwrap()));
 }
 
-/// 新观测键的胜出非法值拒绝整个快照：按实际来源定位、保留结构化原因，且不发布新快照。
+/// 新观测键的胜出非法值只回落该键默认值并发布新快照，其余键保持不变。
 #[test]
-fn invalid_observability_value_rejects_snapshot_by_actual_source() {
-    use crate::observability::{ConfigValueSource, LangfuseCompression, LangfuseConfigError};
+fn invalid_observability_value_degrades_to_default_and_publishes() {
+    use crate::observability::LangfuseCompression;
     let temp = tempfile::tempdir().unwrap();
     let scope = make_scope(temp.path(), "project");
     let mut inputs = make_inputs(
@@ -389,33 +389,39 @@ fn invalid_observability_value_rejects_snapshot_by_actual_source() {
     );
     assert_eq!(current.observability().memory_budget_bytes, 4096);
 
-    // 环境来源非法：定位到具名变量本身，旧快照保持当前值。
+    // 环境来源非法：env 存在即胜出，非法值回落默认值（不回看 settings），其余键保持。
     source.mutate_inputs(&scope, |inputs| {
         inputs
             .environment
             .insert("LANGFUSE_COMPRESSION".into(), "zstd".into());
     });
-    let error = system.resolve(scope.clone()).unwrap_err();
-    assert!(matches!(
-        &error,
-        ConfigurationError::InvalidInput {
-            source_identity: SourceIdentity::Environment(key),
-            domain: "observability",
-            ..
-        } if key == "LANGFUSE_COMPRESSION"
-    ));
-    let cause = std::error::Error::source(&error)
-        .and_then(|cause| cause.downcast_ref::<LangfuseConfigError>())
-        .expect("原因链保留结构化解析错误");
-    assert!(matches!(
-        cause,
-        LangfuseConfigError::Invalid {
-            key: "LANGFUSE_COMPRESSION",
-            origin: ConfigValueSource::Environment,
-            ..
-        }
-    ));
-    assert!(Arc::ptr_eq(&current, &system.current(&scope).unwrap()));
+    let degraded = system
+        .resolve(scope.clone())
+        .expect("非法环境值只降级不拒绝");
+    assert_eq!(
+        degraded.observability().compression,
+        LangfuseCompression::Gzip
+    );
+    assert!(degraded.observability().spool_enabled);
+    assert_eq!(degraded.observability().memory_budget_bytes, 4096);
+    assert!(!Arc::ptr_eq(&current, &degraded));
+    assert!(Arc::ptr_eq(&degraded, &system.current(&scope).unwrap()));
+
+    // settings 来源非法：同样回退该键默认值并发布新快照。
+    source.mutate_inputs(&scope, |inputs| {
+        inputs.environment.clear();
+        inputs.global = Some(r#"{"langfuse":{"prepare_max_in_flight":0}}"#.into());
+    });
+    let recovered = system
+        .resolve(scope.clone())
+        .expect("非法 settings 值只降级不拒绝");
+    assert_eq!(recovered.observability().prepare_max_in_flight, 1);
+    assert_eq!(
+        recovered.observability().compression,
+        LangfuseCompression::Gzip
+    );
+    assert!(!Arc::ptr_eq(&degraded, &recovered));
+    assert!(Arc::ptr_eq(&recovered, &system.current(&scope).unwrap()));
 }
 
 #[test]

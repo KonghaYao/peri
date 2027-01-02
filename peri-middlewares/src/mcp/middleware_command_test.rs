@@ -1,5 +1,4 @@
 use super::AgentCancellationToken;
-use super::AgentState;
 use super::Arc;
 use super::ClientStatus;
 use super::CommandEntryKind;
@@ -11,15 +10,16 @@ use super::McpMiddleware;
 use super::McpSkillRegistry;
 use super::Middleware;
 use super::SkillMetadata;
+use super::TestAgentState;
 use crate::mcp::middleware;
 use peri_acp_types::command_registry::CommandRegistry;
 
 // ─── 命令面投影（决策 1：双注册表）───────────────────────────────────────
 
-/// with_command_registry 装配 → before_agent 以 `{server}` 来源键置 Started；
+/// with_command_registry 装配 → before_reason_catalog 以 `{server}` 来源键置 Started；
 /// 断连 → 命令面按前缀批量注销（removed_any → on_change）。
 #[tokio::test]
-async fn before_agent_command_registry_projection_and_disconnect() {
+async fn before_reason_catalog_command_registry_projection_and_disconnect() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     super::insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -32,11 +32,13 @@ async fn before_agent_command_registry_projection_and_disconnect() {
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&cmd_reg)));
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // 第一轮：命令面 Started（srv 来源登记；注册表无公开 sources 查询，
     // 以断连清理行为 + on_change 侧证接线生效）。
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert_eq!(
         counter.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -45,7 +47,9 @@ async fn before_agent_command_registry_projection_and_disconnect() {
 
     // 断连：pool 条目移除 → 下轮投影按 srv 前缀清理 → on_change 恰一次
     pool.clients.write().remove("srv");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert_eq!(
         counter.load(std::sync::atomic::Ordering::SeqCst),
         1,
@@ -59,7 +63,7 @@ async fn before_agent_command_registry_projection_and_disconnect() {
 
 /// with_command_registry 未装配（默认 new()）→ 命令面零动作（兼容既有行为）。
 #[tokio::test]
-async fn before_agent_without_command_registry_noop() {
+async fn before_reason_catalog_without_command_registry_noop() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     super::insert_skill_handle(&pool, "srv", vec![]);
     let cmd_reg = Arc::new(CommandRegistry::new());
@@ -72,11 +76,15 @@ async fn before_agent_without_command_registry_noop() {
         Some(Arc::new(McpSkillRegistry::new())),
         AgentCancellationToken::new(),
     );
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
 
     pool.clients.write().remove("srv");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert_eq!(
         counter.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -93,7 +101,7 @@ async fn before_agent_without_command_registry_noop() {
 /// `mark_source_completed`——与 A3 生产回写同构；先 `wait_discovered` 让
 /// spawn 的空回写落定再手动回写，避免空回写注销覆盖。
 #[tokio::test]
-async fn before_agent_command_registry_disconnect_removes_namespace_and_fires_on_change() {
+async fn before_reason_catalog_command_registry_disconnect_removes_namespace_and_fires_on_change() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     let h1 = super::insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -106,10 +114,12 @@ async fn before_agent_command_registry_disconnect_removes_namespace_and_fires_on
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&cmd_reg)));
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // 连接 → 命令面 Started；发现任务（真实空清单 peer）空回写落定
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     super::wait_discovered(&reg, "srv").await;
 
     // 发现完成回写（A3 转换点同构）：srv:hello 入投影
@@ -138,7 +148,9 @@ async fn before_agent_command_registry_disconnect_removes_namespace_and_fires_on
 
     // 断连：pool 条目移除 → 下轮投影按 srv 前缀批量注销 → on_change 恰一次
     pool.clients.write().remove("srv");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         !cmd_reg.snapshot().iter().any(|e| e.fullname == "srv:hello"),
         "断连后 srv:hello 应从 snapshot 消失"
@@ -196,7 +208,7 @@ async fn prewarm_discovery_triggers_idempotent_discovery() {
     assert_eq!(added, 1, "完成回写应注册 1 条");
     assert!(
         cmd_reg.snapshot().iter().any(|e| e.fullname == "srv:hello"),
-        "预热后命令面应含 srv:hello（无需 before_agent）"
+        "预热后命令面应含 srv:hello（无需 before_reason_catalog）"
     );
     let after_first = counter.load(std::sync::atomic::Ordering::SeqCst);
 
@@ -224,7 +236,7 @@ async fn prewarm_discovery_triggers_idempotent_discovery() {
 
 /// 连接完成事件（决策 B，session/new 窗口期）：notifier 挂接后，Connected
 /// 状态变化即触发幂等发现——「装配时连接未完成」场景在首 turn 前即被
-/// 补偿（无 chain、无 before_agent）。notify_tx=None 仅发现触发。
+/// 补偿（无 chain、无 before_reason_catalog）。notify_tx=None 仅发现触发。
 #[tokio::test]
 async fn attach_connection_notifier_triggers_discovery_on_connected() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
@@ -346,12 +358,12 @@ async fn notify_initial_connections_triggers_discovery_on_startup() {
 /// 复现 + `resolve` 路由一致）；旧任务回写（旧 handle）被 ptr_eq 拒绝
 /// （无 ABA）。
 ///
-/// 驱动形态：连接 / 断连 / 重连经 `before_agent` 投影（`project_sources` →
+/// 驱动形态：连接 / 断连 / 重连经 `before_reason_catalog` 投影（`project_sources` →
 /// `mark_source_started`），发现回写经 `mcp_route_entries` 转换后手动
 /// `mark_source_completed`（测试 handle 无 peer，spawn 任务只能产出空
 /// 条目）；每轮先 `wait_discovered` 让 spawn 空回写落定再手动回写。
 #[tokio::test]
-async fn before_agent_command_registry_reconnect_sequence_no_aba() {
+async fn before_reason_catalog_command_registry_reconnect_sequence_no_aba() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     let reg = Arc::new(McpSkillRegistry::new());
     let cmd_reg = Arc::new(CommandRegistry::new());
@@ -363,7 +375,7 @@ async fn before_agent_command_registry_reconnect_sequence_no_aba() {
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&cmd_reg)));
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // A3 转换点同构的回写载荷（skill 名剥 `mcp__demo__` 前缀 → demo:hello）
     let route_entries = || {
@@ -384,7 +396,9 @@ async fn before_agent_command_registry_reconnect_sequence_no_aba() {
     // 1) 连接 → 命令面 Started；发现任务（真实空清单 peer）空回写落定
     let h1 = super::insert_skill_handle(&pool, "demo", vec![]);
     let token1: HandleToken = h1.clone();
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     super::wait_discovered(&reg, "demo").await;
 
     // 2) 发现完成回写 → 投影含 demo:hello；resolve 路由一致
@@ -415,14 +429,18 @@ async fn before_agent_command_registry_reconnect_sequence_no_aba() {
 
     // 3) 断连 → 投影收缩（demo:hello 从 snapshot 消失）
     pool.clients.write().remove("demo");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(!snapshot_has_hello(&cmd_reg), "断连后投影应收缩");
 
     // 4) 重连（新 Arc handle → token 变化）→ 重扫完成前投影不含新条目
     //    （Started → Discovered 不占位；current_thread：spawn 尚未调度）
     let h2 = super::insert_skill_handle(&pool, "demo", vec![]);
     let token2: HandleToken = h2.clone();
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         !Arc::ptr_eq(&token1, &token2),
         "重连 handle 必须新址（防 ABA 前提；旧 token 由测试持有保持分配存活）"
@@ -470,7 +488,7 @@ async fn before_agent_command_registry_reconnect_sequence_no_aba() {
 /// 断连按 `demosrv:` 前缀批量注销（幽灵条目不残留），重连复现无
 /// Conflict（验收 :414/:415 在 plugin server 形态下成立）。
 #[tokio::test]
-async fn before_agent_command_registry_plugin_server_disconnect_reconnect() {
+async fn before_reason_catalog_command_registry_plugin_server_disconnect_reconnect() {
     let (_mcp_owner, pool) = super::owned_discovery_pool();
     let reg = Arc::new(McpSkillRegistry::new());
     let cmd_reg = Arc::new(CommandRegistry::new());
@@ -482,7 +500,7 @@ async fn before_agent_command_registry_plugin_server_disconnect_reconnect() {
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new())
         .with_command_registry(Some(Arc::clone(&cmd_reg)));
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let server = "plugin:p1:demosrv";
 
     // 来源键派生断言：三处键（来源登记 / 注销前缀 / fullname 首段）必须
@@ -512,7 +530,9 @@ async fn before_agent_command_registry_plugin_server_disconnect_reconnect() {
     // 1) 连接 → 命令面以末段来源键置 Started；发现任务（真实空清单 peer）空回写落定
     let h1 = super::insert_skill_handle(&pool, server, vec![]);
     let token1: HandleToken = h1.clone();
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     super::wait_discovered(&reg, server).await;
 
     // 2) 完成回写（A3 转换点同构，来源键 = demosrv）→ 投影含条目
@@ -532,7 +552,9 @@ async fn before_agent_command_registry_plugin_server_disconnect_reconnect() {
 
     // 3) 断连 → 按 demosrv: 前缀批量注销，幽灵条目不残留
     pool.clients.write().remove(server);
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         !snapshot_has_beta(&cmd_reg),
         "断连后 demosrv:beta 必须收缩（P1-1 幽灵条目回归）"
@@ -542,7 +564,9 @@ async fn before_agent_command_registry_plugin_server_disconnect_reconnect() {
     //    （幽灵条目残留时同键重注册 → Conflict 纯拒绝 → added=0）
     let h2 = super::insert_skill_handle(&pool, server, vec![]);
     let token2: HandleToken = h2.clone();
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     super::wait_discovered(&reg, server).await;
     assert_eq!(
         cmd_reg.mark_source_completed(

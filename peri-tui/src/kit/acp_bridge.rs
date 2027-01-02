@@ -214,6 +214,7 @@ fn synthetic_scheduler_state() -> BridgeState {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -415,6 +416,7 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     state.last_prompt_generation = 0;
     state.current_request_id = None;
     state.pending_cache_usage = None;
+    state.cache_coverage_warned = false;
     state.phase = SessionPhase::Idle;
     state.popup_kind = None;
     state.last_submitted_text = None;
@@ -427,9 +429,11 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     atoms::INPUT_BUFFER.state().write().clear();
     if let Some(text) = pending_note {
         use crate::kit::tui_render_unit::{TuiNoteLevel, tui_hash_str};
-        state
-            .current_turn
-            .push_system_note(text.clone(), TuiNoteLevel::Info, tui_hash_str(&text));
+        state.current_turn.push_standalone_system_note(
+            text.clone(),
+            TuiNoteLevel::Info,
+            tui_hash_str(&text),
+        );
         atoms::PENDING_COMPACT_NOTE.set(None);
     } else if !same_session_replay {
         // 提示属于另一个会话里已完成的 compact，普通线程切换后绝不能重现。
@@ -439,6 +443,8 @@ fn apply_bridge_reset(state: &mut BridgeState, last_reset_counter: &mut u64, cou
     if state.current_turn.has_unprojected_changes() {
         acp_events::push_view_models(state);
     }
+    // 复位后的状态必须同步回 ACP_STATE，避免旧会话的 loading/计数残留。
+    acp_events::render::push_acp_state(state);
     old
 }
 
@@ -522,6 +528,7 @@ fn spawn_acp_bridge_inner(
             last_prompt_generation: 0,
             current_request_id: None,
             pending_cache_usage: None,
+            cache_coverage_warned: false,
             publication_intent: Default::default(),
             folded_history: Default::default(),
             window: crate::kit::history_window::HistoryWindow::new(
@@ -549,17 +556,19 @@ fn spawn_acp_bridge_inner(
             });
             tokio::select! {
                 _ = shutdown.cancelled() => {
-                    scheduler.invalidate();
+                    crate::i18n::with_ui_language(|| scheduler.invalidate());
                     break;
                 },
                 _ = peri_time::sleep_until(deadline), if scheduler.next_deadline().is_some() => {
                     let counter = atoms::BRIDGE_RESET_COUNTER.get();
-                    if counter != last_reset_counter {
-                        scheduler.invalidate();
-                        apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
-                    } else {
-                        scheduler.fire_at(&mut state, peri_time::monotonic_now());
-                    }
+                    crate::i18n::with_ui_language(|| {
+                        if counter != last_reset_counter {
+                            scheduler.invalidate();
+                            apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
+                        } else {
+                            scheduler.fire_at(&mut state, peri_time::monotonic_now());
+                        }
+                    });
                 },
                 _ = tick_interval.tick() => {
                     // L6: tick 分支也需检测 BRIDGE_RESET_COUNTER——否则 /clear 或
@@ -567,8 +576,10 @@ fn spawn_acp_bridge_inner(
                     // committed 写回 VIEW_MODELS，造成旧 session 残留。
                     let counter = atoms::BRIDGE_RESET_COUNTER.get();
                     if counter != last_reset_counter {
-                        scheduler.invalidate();
-                        apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
+                        crate::i18n::with_ui_language(|| {
+                            scheduler.invalidate();
+                            apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
+                        });
                         continue;
                     }
                     if state.current_turn.has_running_bash_tool() {
@@ -578,18 +589,22 @@ fn spawn_acp_bridge_inner(
                         let mode_is_none =
                             matches!(crate::kit::acp_events::current_streaming_mode(), StreamingMode::None);
                         if !mode_is_none {
-                            scheduler.accept(PublicationIntent::Immediate, &mut state);
+                            crate::i18n::with_ui_language(|| {
+                                scheduler.accept(PublicationIntent::Immediate, &mut state);
+                            });
                         }
                     }
                 }
                 event = rx.recv() => {
                     match event {
                         None => {
-                            flush_on_receiver_close(
-                                &mut state,
-                                &mut scheduler,
-                                &mut last_reset_counter,
-                            );
+                            crate::i18n::with_ui_language(|| {
+                                flush_on_receiver_close(
+                                    &mut state,
+                                    &mut scheduler,
+                                    &mut last_reset_counter,
+                                );
+                            });
                             break;
                         },
                         Some(epoch_event) => {
@@ -599,8 +614,10 @@ fn spawn_acp_bridge_inner(
                             let counter = atoms::BRIDGE_RESET_COUNTER.get();
                             let just_reset = counter != last_reset_counter;
                             if just_reset {
-                                scheduler.invalidate();
-                                apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
+                                crate::i18n::with_ui_language(|| {
+                                    scheduler.invalidate();
+                                    apply_bridge_reset(&mut state, &mut last_reset_counter, counter);
+                                });
                             }
 
                             let interaction_owner = match &epoch_event.event {
@@ -615,8 +632,10 @@ fn spawn_acp_bridge_inner(
                                 let event = epoch_event.event;
                                 let published = client
                                     .publish_if_owned(&owner, || {
-                                        let intent = acp_events::dispatch_for_bridge(&mut state, &event);
-                                        scheduler.accept(intent, &mut state);
+                                        crate::i18n::with_ui_language(|| {
+                                            let intent = acp_events::dispatch_for_bridge(&mut state, &event);
+                                            scheduler.accept(intent, &mut state);
+                                        });
                                     })
                                     .await;
                                 if let Some(tx) = &observed {
@@ -684,17 +703,19 @@ fn spawn_acp_bridge_inner(
                                 }
                             }
                             let event = epoch_event.event;
-                            let intent = acp_events::dispatch_trusted_structured_for_bridge(
-                                &mut state,
-                                event,
-                            );
-                            if started && let Some(origin) = child_origin.as_ref() {
-                                state.current_turn.bind_subagent_execution(&origin.child_thread_id, &origin.execution);
-                                if !same_view {
-                                    state.current_turn.mark_subagent_preview_incomplete(&origin.child_thread_id, &origin.execution);
+                            crate::i18n::with_ui_language(|| {
+                                let intent = acp_events::dispatch_trusted_structured_for_bridge(
+                                    &mut state,
+                                    event,
+                                );
+                                if started && let Some(origin) = child_origin.as_ref() {
+                                    state.current_turn.bind_subagent_execution(&origin.child_thread_id, &origin.execution);
+                                    if !same_view {
+                                        state.current_turn.mark_subagent_preview_incomplete(&origin.child_thread_id, &origin.execution);
+                                    }
                                 }
-                            }
-                            scheduler.accept(intent, &mut state);
+                                scheduler.accept(intent, &mut state);
+                            });
 
                             if let Some(tx) = &observed {
                                 let _ = tx.send(true);

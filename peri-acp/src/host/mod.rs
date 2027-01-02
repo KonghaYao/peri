@@ -17,7 +17,6 @@ pub use crate::session::state_builders::{
 };
 use peri_acp_types::command::command_route::RouteEntry;
 use peri_acp_types::cron::CronSchedulerPort;
-use peri_acp_types::hooks::SettingsHooksPort;
 use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::permission::SharedPermissionMode;
 use peri_acp_types::plugin::PluginManagerPort;

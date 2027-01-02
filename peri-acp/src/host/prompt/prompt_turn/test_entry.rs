@@ -32,11 +32,7 @@ pub(crate) async fn run_prompt(
         if input_ticket.is_some() {
             crate::host::PromptOrigin::QueuedUser
         } else if continuation {
-            crate::host::PromptOrigin::Continuation {
-                mq_steering: false,
-                pending_result: false,
-                recovery: false,
-            }
+            crate::host::PromptOrigin::Continuation { recovery: false }
         } else {
             crate::host::PromptOrigin::User
         },

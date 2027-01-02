@@ -523,12 +523,12 @@ async fn test_system_mcp_config_error_never_publishes_ready() {
         r#"{"mcpServers":{"sys":{"command":"node","system_mcp_tools":["search"]}}}"#,
     )
     .unwrap();
-    let claude_home = fixture.path().join(".claude-test");
-    std::fs::create_dir(&claude_home).unwrap();
+    let plugin_home = fixture.path().join(".claude-test");
+    std::fs::create_dir(&plugin_home).unwrap();
 
     let pool = Arc::new(McpClientPool::new_pending());
     let (status_tx, status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
-    McpClientPool::run_initialize(pool.clone(), &cwd, &claude_home, status_tx, None).await;
+    McpClientPool::run_initialize(pool.clone(), &cwd, &plugin_home, status_tx, None).await;
 
     let expected_rule = "system_mcp_tools requires system_mcp = true";
     match &*pool.init_status.read() {

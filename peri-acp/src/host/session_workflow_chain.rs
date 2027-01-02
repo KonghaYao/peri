@@ -206,7 +206,7 @@ pub(crate) struct Wiring {
     pub(crate) progress: Option<tokio::sync::mpsc::UnboundedSender<ProgressEvent>>,
     /// 执行面差异配置。
     pub(crate) profile: ExecutionProfile,
-    /// 会话级热态快照句柄（父会话 Full Compact 刷新成功后写入）。
+    /// 会话级热态快照句柄（父会话摘要发布且快照刷新成功后写入）。
     pub(crate) live_frozen: peri_agent::session::exec::executor::LiveFrozenSnapshot,
 }
 

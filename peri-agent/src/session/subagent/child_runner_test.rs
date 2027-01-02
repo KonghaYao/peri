@@ -302,9 +302,14 @@ async fn child_without_active_tasks_settles_immediately() {
     let (child, manager, built, initial_calls, result_calls, ticket) = child_with_nested_task();
     settle_nested_task(&child, &manager, &ticket);
     let permit = permit_for(&child, &built.context);
+    let inbox = crate::agent::async_tasks::BackgroundAgentInbox::new(
+        "child".to_owned(),
+        child.queue().clone(),
+        child.config().cancel_token.as_ref().clone(),
+    );
     let outcome = tokio::time::timeout(
         Duration::from_secs(1),
-        crate::session::subagent::child_runner::run_child_until_terminal(built.context, 10, &child),
+        super::run_child_with_inbox(built.context, 10, &child, &inbox),
     )
     .await
     .expect("no active tasks must not trigger a settlement wait");
@@ -312,6 +317,10 @@ async fn child_without_active_tasks_settles_immediately() {
         permit.finish(Ok(()));
     }
     assert!(matches!(outcome, ChildRunOutcome::Settled), "{outcome:?}");
+    assert!(matches!(
+        inbox.send_sync("child", Some("late message")),
+        Err(crate::agent::async_tasks::SubagentMessageError::Closed)
+    ));
     assert_eq!(initial_calls.load(Ordering::SeqCst), 0);
     assert_eq!(result_calls.load(Ordering::SeqCst), 1);
 }

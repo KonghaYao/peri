@@ -289,6 +289,7 @@ fn event_layer_opens_detail_from_placeholder_and_clears_on_close() {
             text: "超大内容".into(),
             level: TuiNoteLevel::Info,
             content_hash: hash,
+            standalone: false,
         })]
         .into(),
     };

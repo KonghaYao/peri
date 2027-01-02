@@ -273,6 +273,62 @@ fn test_observe_event_compact_started_id_extraction() {
 }
 
 #[test]
+fn test_observe_event_compact_scheduled_id_extraction() {
+    let (attempt_id, agent_id) = make_ids();
+    let event = ObserveEvent::CompactScheduled {
+        attempt_id: attempt_id.clone(),
+        agent_id,
+        step: 3,
+        strategy: crate::event::CompactStrategy::Async,
+    };
+    assert_eq!(event.attempt_id(), &attempt_id);
+    assert_eq!(event.agent_id(), agent_id);
+}
+
+#[test]
+fn test_observe_event_compact_scheduled_serde_roundtrip() {
+    let (attempt_id, agent_id) = make_ids();
+    let event = ObserveEvent::CompactScheduled {
+        attempt_id: attempt_id.clone(),
+        agent_id,
+        step: 7,
+        strategy: crate::event::CompactStrategy::Async,
+    };
+    let json = serde_json::to_string(&event).unwrap();
+    let back: ObserveEvent = serde_json::from_str(&json).unwrap();
+    assert!(matches!(
+        back,
+        ObserveEvent::CompactScheduled {
+            step: 7,
+            strategy: crate::event::CompactStrategy::Async,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn test_observe_event_compact_ended_serde_roundtrip() {
+    let (attempt_id, agent_id) = make_ids();
+    let event = ObserveEvent::CompactEnded {
+        attempt_id,
+        agent_id,
+        step: 7,
+        strategy: crate::event::CompactStrategy::Async,
+        outcome: crate::compact::CompactOutcome::Interrupted,
+        deferral: None,
+    };
+    let json = serde_json::to_string(&event).unwrap();
+    let back: ObserveEvent = serde_json::from_str(&json).unwrap();
+    assert!(matches!(
+        back,
+        ObserveEvent::CompactEnded {
+            outcome: crate::compact::CompactOutcome::Interrupted,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn test_observe_event_messages_compacted_id_extraction() {
     let (attempt_id, agent_id) = make_ids();
     let event = ObserveEvent::MessagesCompacted {

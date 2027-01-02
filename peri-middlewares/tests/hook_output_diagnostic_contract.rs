@@ -1,58 +1,47 @@
-//! Hook 输出诊断契约：无效输出必须被拒绝，且诊断不携带 hook 正文。
-//!
-//! 单独成测试二进制：`tracing` 的 callsite interest 是进程级多订阅者 AND，
-//! 与其它并行测试的 level 过滤订阅共存时，断言会依赖测试调度。
-
-use std::fmt::Debug;
-use std::sync::{Arc, Mutex};
-
-use peri_middlewares::hooks;
-use peri_middlewares::hooks::HookAction;
-use peri_middlewares::hooks::HookEvent;
-
-struct ErrorCapture(Arc<Mutex<Vec<String>>>);
-
-impl tracing::Subscriber for ErrorCapture {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::ERROR
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        struct Fields(String);
-        impl tracing::field::Visit for Fields {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn Debug) {
-                self.0.push_str(&format!("{}={value:?} ", field.name()));
-            }
-        }
-        let mut fields = Fields(String::new());
-        event.record(&mut fields);
-        self.0.lock().unwrap().push(fields.0);
-    }
-}
+//! Only Peri-native declarations can contribute plugin routes. Retired hook
+//! metadata must have no effect on loading, even if its contents are invalid.
+use peri_middlewares::plugin::{loader::load_plugins, InstalledPlugins};
+use serde_json::json;
+use std::fs;
 
 #[test]
-fn invalid_output_is_diagnosed_without_body() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let _guard = tracing::subscriber::set_default(ErrorCapture(Arc::clone(&events)));
+fn legacy_only_manifests_are_not_loaded_and_hook_data_cannot_add_a_command() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let native = root.join(".peri-plugin");
+    let legacy = root.join(".claude-plugin");
+    fs::create_dir(&legacy).unwrap();
+    fs::write(root.join("retired.md"), "Legacy route").unwrap();
+    fs::write(
+        legacy.join("plugin.json"),
+        json!({
+            "name": "legacy", "version":"1", "commands":["retired.md"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let installed: InstalledPlugins = serde_json::from_value(json!({
+        "version": 2,
+        "plugins": [{"id":"example", "name":"example", "version":"1", "marketplace":"", "install_path":root}]
+    })).unwrap();
+    assert!(load_plugins(&installed).unwrap().is_empty());
 
-    let action = hooks::parse_command_hook_output(
-        &HookEvent::PermissionRequest,
-        r#"{"hook_specific_output":{"hookEventName":"secret-unknown-event","secret-body":"deny"}}"#,
-    );
-    assert!(matches!(action, HookAction::Block { .. }));
-
-    let output = events.lock().unwrap().join("\n");
-    assert!(output.contains("PermissionRequest"));
-    assert!(output.contains("invalid_command_json"));
-    assert!(!output.contains("secret-unknown-event"));
-    assert!(!output.contains("secret-body"));
+    fs::create_dir(&native).unwrap();
+    fs::write(
+        root.join("allowed.md"),
+        "---\ndescription: Native command\n---\nThe active route",
+    )
+    .unwrap();
+    let manifest = json!({
+        "name":"example", "version":"1", "commands":["allowed.md"],
+        "hooks":{"PreToolUse":[{"commands":["retired.md"]}]}
+    });
+    fs::write(native.join("plugin.json"), manifest.to_string()).unwrap();
+    fs::create_dir(root.join("hooks")).unwrap();
+    fs::write(root.join("hooks/hooks.json"), "invalid hook payload").unwrap();
+    let loaded = load_plugins(&installed).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].commands.len(), 1);
+    assert_eq!(loaded[0].commands[0].name, "plugin:example:allowed");
+    assert!(loaded[0].mcp_servers.is_empty());
 }

@@ -40,7 +40,6 @@ pub(crate) enum HostTaskKind {
     McpControl,
     UserInputEvents,
     SessionRequest,
-    CompactHook,
     /// History V2 只读请求（open/page/seek/body）的后端读取与提交。
     History,
 }

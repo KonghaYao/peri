@@ -47,6 +47,7 @@ pub(super) fn scheduler_state() -> BridgeState {
         last_prompt_generation: 0,
         current_request_id: None,
         pending_cache_usage: None,
+        cache_coverage_warned: false,
         publication_intent: Default::default(),
         folded_history: Default::default(),
         window: Default::default(),
@@ -900,6 +901,22 @@ async fn test_hitl_bridge_drops_unowned_events_before_all_side_effects() {
     *VIEW_MODELS.state().write() = old_view;
 }
 
+#[test]
+fn test_compact_lifecycle_events_are_scoped_to_active_session() {
+    let scheduled = AcpEventData::CompactScheduled {
+        strategy: "async".into(),
+    };
+    let ended = AcpEventData::CompactEnded {
+        strategy: "async".into(),
+        outcome: "failed".into(),
+    };
+    for event in [&scheduled, &ended] {
+        assert!(super::accepts_event_session(event, "s1", "s1", false));
+        assert!(!super::accepts_event_session(event, "s1", "s2", false));
+        assert!(!super::accepts_event_session(event, "s1", "s2", true));
+    }
+}
+
 #[path = "acp_bridge_ask_user_test.rs"]
 mod ask_user_tests;
 
@@ -911,3 +928,114 @@ use peri_acp_types::event_data::AskUser;
 use peri_acp_types::event_data::HitlPending;
 
 use super::{apply_bridge_reset, spawn_acp_bridge_observed};
+
+/// Bridge 任务运行在 tokio worker 线程上，必须按已发布的 UI locale 翻译
+/// 压缩中行与完成提示，而不是落回线程默认英文。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn test_compact_notes_follow_ui_locale_on_bridge_task() {
+    use crate::kit::atoms::{
+        ACTIVE_SESSION_ID, BRIDGE_RESET_COUNTER, CONTEXT_USAGE, ContextUsage, VIEW_MODELS,
+    };
+    use crate::kit::tui_render_unit::TuiRenderUnit;
+
+    let _restore = ReplayAtomsGuard::new();
+    struct Guard {
+        active: String,
+        reset: u64,
+        usage: Option<ContextUsage>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            *ACTIVE_SESSION_ID.state().write() = self.active.clone();
+            BRIDGE_RESET_COUNTER.set(self.reset);
+            *CONTEXT_USAGE.state().write() = self.usage;
+            crate::i18n::init(Some("en"));
+            crate::i18n::bind_ui_language();
+        }
+    }
+    let _guard = Guard {
+        active: ACTIVE_SESSION_ID.state().read().clone(),
+        reset: BRIDGE_RESET_COUNTER.get(),
+        usage: *CONTEXT_USAGE.state().read(),
+    };
+
+    crate::i18n::init(Some("zh-CN"));
+    crate::i18n::bind_ui_language();
+    *ACTIVE_SESSION_ID.state().write() = "s1".into();
+    BRIDGE_RESET_COUNTER.set(BRIDGE_RESET_COUNTER.get().wrapping_add(1));
+    *VIEW_MODELS.state().write() = Default::default();
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 184_000,
+        window: 200_000,
+    });
+
+    let (tx, rx) = mpsc::channel(crate::kit::acp_bridge::BRIDGE_QUEUE_CAPACITY);
+    let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+    let shutdown = CancellationToken::new();
+    let handle = spawn_acp_bridge_observed(rx, shutdown.clone(), observed_tx);
+    let epoch = BRIDGE_RESET_COUNTER.get();
+
+    tx.send(AcpEventWithEpoch {
+        child_origin: None,
+        view_epoch: epoch,
+        event: AcpEventData::CompactScheduled {
+            strategy: "async".into(),
+        },
+        active_session_id: "s1".into(),
+    })
+    .await
+    .expect("send compact scheduled");
+    assert_eq!(observed_rx.recv().await, Some(true));
+    let note_texts = |view: &crate::kit::atoms::ViewModelsSnapshot| -> Vec<String> {
+        view.items
+            .iter()
+            .filter_map(|unit| match unit {
+                TuiRenderUnit::TuiSystemNote(note) => Some(note.text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        note_texts(&VIEW_MODELS.state().read()),
+        vec!["压缩上下文…".to_string()],
+        "压缩中行应使用中文 UI 文案"
+    );
+
+    tx.send(AcpEventWithEpoch {
+        child_origin: None,
+        view_epoch: epoch,
+        event: AcpEventData::CompactCompleted {
+            summary: String::new(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "async".into(),
+            affected_count: 141,
+            estimated_tokens_saved: 118_869,
+            estimated_tokens_after: 68_859,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+        active_session_id: "s1".into(),
+    })
+    .await
+    .expect("send compact completed");
+    assert_eq!(observed_rx.recv().await, Some(true));
+    let notes = note_texts(&VIEW_MODELS.state().read());
+    assert_eq!(notes.len(), 1, "完成提示应替换压缩中行: {notes:?}");
+    assert!(notes[0].contains("异步压缩完成"), "{}", notes[0]);
+    assert!(
+        notes[0].contains("上下文占用 94% → 34%"),
+        "压缩前百分比应取事件估算而非陈旧状态栏快照: {}",
+        notes[0]
+    );
+    assert!(
+        !notes[0].contains("92%") && !notes[0].contains("Skills"),
+        "不得回退陈旧百分比或混入英文 Skills: {}",
+        notes[0]
+    );
+
+    shutdown.cancel();
+    drop(tx);
+    handle.await.expect("bridge task should stop");
+}

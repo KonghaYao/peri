@@ -1,7 +1,4 @@
-//! 回归：被拒绝的 Write/Edit 不得把旧文件全文留在归因中间件。
-//!
-//! 拒绝发生在审批阶段：`before_tool` 已暂存旧正文，但调用不会执行，也不会触发
-//! `after_tool`。暂存必须按被拒调用结算，同批其它调用仍以各自快照计算贡献。
+//! 即便归因注册在权限之前，也只读取放行调用的旧正文与结果。
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -44,11 +41,12 @@ fn fs_key(path: &Path) -> String {
         .into_owned()
 }
 
-struct VirtualFsReader(VirtualFs);
+struct VirtualFsReader(VirtualFs, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl WorkspaceFileReader for VirtualFsReader {
     async fn read_text(&self, path: &Path) -> Result<String, WorkspaceReadError> {
+        self.1.lock().push(fs_key(path));
         self.0
             .lock()
             .get(&fs_key(path))
@@ -105,19 +103,24 @@ impl Middleware for RejectMatchingCall {
         "RejectMatchingCall"
     }
 
-    async fn before_tool(
+    async fn before_tools_batch(
         &self,
         _state: &mut dyn hook_state::BeforeToolState,
-        tool_call: &ToolCall,
-    ) -> AgentResult<ToolCall> {
-        if tool_call.id == self.0 {
-            return Err(AgentError::ToolRejected {
-                tool: tool_call.name.clone(),
-                reason: "rejected by regression fixture".to_string(),
-                cause: peri_acp_types::error::ToolRejectionCause::UserRejected,
-            });
-        }
-        Ok(tool_call.clone())
+        calls: &[ToolCall],
+    ) -> Vec<AgentResult<ToolCall>> {
+        calls
+            .iter()
+            .map(|tool_call| {
+                if tool_call.id == self.0 {
+                    return Err(AgentError::ToolRejected {
+                        tool: tool_call.name.clone(),
+                        reason: "rejected by regression fixture".to_string(),
+                        cause: peri_acp_types::error::ToolRejectionCause::UserRejected,
+                    });
+                }
+                Ok(tool_call.clone())
+            })
+            .collect()
     }
 }
 
@@ -140,22 +143,19 @@ fn make_context(
         .build()
 }
 
-fn pending_stats(pending: &std::sync::Mutex<HashMap<String, String>>) -> (usize, usize) {
-    let pending = pending.lock().unwrap();
-    (pending.len(), pending.values().map(String::len).sum())
-}
-
 #[tokio::test]
-async fn rejected_write_settles_only_its_staged_old_content() {
+async fn rejected_write_never_reads_a_baseline() {
     let old_content = "o".repeat(4096);
     let fs: VirtualFs = Arc::new(Mutex::new(HashMap::from([
         ("rejected.txt".to_string(), old_content.clone()),
         ("accepted.txt".to_string(), "old".to_string()),
     ])));
 
-    let attribution =
-        GitAttributionMiddleware::new("test-model", Arc::new(VirtualFsReader(Arc::clone(&fs))));
-    let pending = Arc::clone(&attribution.pending_old_content);
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let attribution = GitAttributionMiddleware::new(
+        "test-model",
+        Arc::new(VirtualFsReader(Arc::clone(&fs), Arc::clone(&reads))),
+    );
     let contributions = Arc::clone(&attribution.state);
 
     let mut chain = MiddlewareChain::new();
@@ -199,11 +199,7 @@ async fn rejected_write_settles_only_its_staged_old_content() {
     assert!(result_by_id["rejected"].is_error);
     assert!(!result_by_id["accepted"].is_error);
 
-    assert_eq!(
-        pending_stats(&pending),
-        (0, 0),
-        "被拒调用不得留下暂存条目/字节"
-    );
+    assert_eq!(reads.lock().as_slice(), ["accepted.txt", "accepted.txt"]);
 
     let contributions = contributions.lock().unwrap();
     assert!(
@@ -213,5 +209,82 @@ async fn rejected_write_settles_only_its_staged_old_content() {
     assert_eq!(
         contributions.contributions["accepted.txt"].claude_chars, 11,
         "同批在执行调用必须用自身旧快照计算贡献"
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_baseline_collection_discards_the_incomplete_batch() {
+    struct DelayedRead {
+        fs: VirtualFs,
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl WorkspaceFileReader for DelayedRead {
+        async fn read_text(&self, path: &Path) -> Result<String, WorkspaceReadError> {
+            if fs_key(path) == "pending" {
+                self.entered.notify_one();
+                return std::future::pending().await;
+            }
+            self.fs
+                .lock()
+                .get(&fs_key(path))
+                .cloned()
+                .ok_or(WorkspaceReadError::ReadFailed)
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let fs: VirtualFs = Arc::new(Mutex::new(HashMap::from([("file".into(), "old".into())])));
+    let attribution = GitAttributionMiddleware::new(
+        "test-model",
+        Arc::new(DelayedRead {
+            fs: fs.clone(),
+            entered: entered.clone(),
+        }),
+    );
+    let contributions = Arc::clone(&attribution.state);
+    let mut chain = MiddlewareChain::new();
+    chain.add(Box::new(attribution));
+    let write: Arc<dyn BaseTool> = Arc::new(VirtualWriteTool(fs.clone()));
+    let context = make_context(BTreeMap::from([("Write".to_string(), write)]), chain);
+    let first = ToolCall::new(
+        "same-id",
+        "Write",
+        json!({"file_path":"file", "content":"old"}),
+    );
+    let second = ToolCall::new(
+        "other",
+        "Write",
+        json!({"file_path":"pending", "content":"x"}),
+    );
+    let cancel = CancellationToken::new();
+    let batch = Reasoning::with_tools("", vec![first.clone(), second]);
+    let catalog = context.runtime.tool_catalog.snapshot();
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::join!(
+            tool_dispatch::dispatch_tools(&context, &batch, &catalog, &cancel),
+            async {
+                entered.notified().await;
+                cancel.cancel();
+            }
+        )
+    })
+    .await
+    .expect("cancellation must drop the pending read");
+    assert!(matches!(result, Err(AgentError::Interrupted)));
+    assert!(contributions.lock().unwrap().contributions.is_empty());
+
+    // 复用调用 ID 后必须只比较新文件，不能继承已取消批次的旧正文。
+    fs.lock().clear();
+    let next = Reasoning::with_tools("", vec![first]);
+    let completed =
+        tool_dispatch::dispatch_tools(&context, &next, &catalog, &CancellationToken::new())
+            .await
+            .unwrap();
+    assert!(!completed.results[0].1.is_error);
+    assert_eq!(
+        contributions.lock().unwrap().contributions["file"].claude_chars,
+        3
     );
 }

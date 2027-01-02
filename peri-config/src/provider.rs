@@ -813,6 +813,36 @@ mod tests {
     }
 
     #[test]
+    fn settings_json_context_window_applies_to_openai_compatible_profile() {
+        let config: PeriConfig = serde_json::from_value(serde_json::json!({
+            "config": {
+                "active_alias": "sonnet",
+                "providers": [{
+                    "id": "deepseek",
+                    "type": "openai",
+                    "apiKey": "configured-key",
+                    "baseUrl": "https://api.deepseek.com/v1",
+                    "models": { "sonnet": "deepseek-v4-flash" }
+                }],
+                "profiles": {
+                    "sonnet": {
+                        "provider": "deepseek",
+                        "model": "deepseek-v4-flash",
+                        "effort": "max",
+                        "contextWindow": 32000
+                    }
+                }
+            }
+        }))
+        .expect("settings JSON with contextWindow should deserialize");
+        let resolved = try_resolve(&config, &BTreeMap::new())
+            .expect("profile resolves")
+            .expect("active profile binds provider");
+        assert_eq!(resolved.effective_context_window(), 32_000);
+        assert_eq!(effective_context_window(&config, "sonnet"), Some(32_000));
+    }
+
+    #[test]
     fn resolved_debug_preserves_both_variants() {
         for provider_type in ["anthropic", "openai"] {
             let mut config = settings(provider_type);

@@ -450,10 +450,10 @@ async fn test_failed_model_handoff_background_can_resume_original_owner() {
     test_failed_model_handoff_then_resume(false).await;
 }
 
+#[path = "resume_owner_delivery_test.rs"]
+mod delivery_tests;
 #[path = "resume_owner_drain_test.rs"]
 mod drain_tests;
-#[path = "resume_owner_mailbox_test.rs"]
-mod mailbox_tests;
 
 /// [回归测试] 真实执行 permit 结算失败时，factory 应给出具体且不含内部错误的拒绝。
 #[tokio::test]

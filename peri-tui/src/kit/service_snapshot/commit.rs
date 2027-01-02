@@ -180,7 +180,6 @@ pub(super) struct ProjectionAtoms {
     pub(super) cron_jobs: Vec<CronJobSummary>,
     pub(super) cron: CronProjection,
     pub(super) files: Vec<String>,
-    pub(super) hooks: Vec<HookSummary>,
     pub(super) plugins: Vec<PluginSummary>,
     pub(super) providers: Vec<ProviderSummary>,
     pub(super) mcp_servers: Vec<McpServerSummary>,
@@ -318,7 +317,6 @@ pub(super) fn commit_projection(
     write_if_changed(&CRON_JOBS.state(), atoms.cron_jobs);
     write_if_changed(&CRON_PROJECTION.state(), atoms.cron);
     write_if_changed(&FILE_LIST.state(), atoms.files);
-    write_if_changed(&HOOK_LIST.state(), atoms.hooks);
     write_if_changed(&PLUGIN_LIST.state(), atoms.plugins);
     write_if_changed(&PROVIDER_LIST.state(), atoms.providers);
     write_if_changed(&MCP_SERVERS.state(), atoms.mcp_servers);
@@ -523,8 +521,6 @@ use crate::kit::atoms::CURRENT_SESSION_TITLE;
 
 use crate::kit::atoms::FILE_LIST;
 
-use crate::kit::atoms::HOOK_LIST;
-
 use crate::kit::atoms::Handle;
 
 use crate::kit::atoms::MCP_SERVERS;
@@ -568,7 +564,5 @@ use crate::kit::atoms::ThreadBrowserScope;
 use crate::kit::atoms::ThreadSummary;
 
 use crate::kit::atoms::CronJobSummary;
-
-use crate::kit::atoms::HookSummary;
 
 use crate::kit::atoms::McpStatusSnapshot;

@@ -63,14 +63,28 @@ impl LangfuseTracer {
     pub(super) fn close_stage_parents(&mut self) {
         // 兜底闭合仍活跃/未领取的 stage parent，必须先于 generation/tool child
         // 入队，保证 FIFO ingest 在部分投递时不会留下可避免的孤儿 observation。
-        for handle in self.stages.take_all_active() {
+        // 跨父 turn 存活的后台分支保留其活跃 stage，等待真实 StageEnded。
+        let handles = {
+            let subagent = &self.subagent;
+            self.stages
+                .take_active_except(|agent_id| subagent.runs_past_turn(agent_id))
+        };
+        for handle in handles {
             self.emit_stage_span_close(&handle, StageStatus::Done, None);
         }
-        let stale_replayed: Vec<StageHandle> = self
-            .replayed_stage_handles
-            .drain()
-            .map(|(_, h)| h)
-            .collect();
+        let stale_replayed: Vec<StageHandle> = {
+            let subagent = &self.subagent;
+            let remove: Vec<String> = self
+                .replayed_stage_handles
+                .keys()
+                .filter(|agent_id| !subagent.runs_past_turn(agent_id))
+                .cloned()
+                .collect();
+            remove
+                .into_iter()
+                .filter_map(|agent_id| self.replayed_stage_handles.remove(&agent_id))
+                .collect()
+        };
         for handle in stale_replayed {
             self.emit_stage_span_close(&handle, StageStatus::Done, None);
         }
@@ -82,7 +96,12 @@ impl LangfuseTracer {
         error_class: &str,
     ) {
         let failure = fallback_status.failure;
-        for abandoned in self.generation.take_all_active() {
+        let abandoned_generations = {
+            let subagent = &self.subagent;
+            self.generation
+                .take_active_except(|agent_id| subagent.runs_past_turn(agent_id))
+        };
+        for abandoned in abandoned_generations {
             let (parent_id, ownership_unresolved) = match self.llm_parent(&abandoned.agent_id) {
                 Some(parent_id) => (parent_id, false),
                 None => (self.agent_observation_id.clone(), true),
@@ -147,6 +166,13 @@ impl LangfuseTracer {
                 }
                 if let Some(terminal) = terminal {
                     object.insert("model".to_string(), serde_json::json!(&terminal.model));
+                    if terminal
+                        .usage
+                        .as_ref()
+                        .is_some_and(|u| !usage::valid_cache_counts(u))
+                    {
+                        object.insert("inconsistent_cache_counts".into(), serde_json::json!(true));
+                    }
                     if let Some(request_id) = &terminal.request_id {
                         object.insert("request_id".to_string(), serde_json::json!(request_id));
                     }

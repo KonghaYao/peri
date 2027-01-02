@@ -14,7 +14,7 @@ use peri_acp_types::system_reminder::ReminderSeverity;
 use peri_acp_types::tasks::BgTaskKind;
 
 use crate::agent::async_tasks::handoff::{handoff_max_wait, ChildSettlementWindow};
-use crate::agent::async_tasks::{BackgroundTaskStatus, BgTaskInfo};
+use crate::agent::async_tasks::{BackgroundAgentInbox, BackgroundTaskStatus, BgTaskInfo};
 
 use crate::agent::stages::LoopResult;
 use crate::agent::stages::StageContext;
@@ -121,18 +121,33 @@ fn missing_handoff_owner() -> ChildRunOutcome {
     )
 }
 
-/// Keep the current child run responsible for its own task directory after a
-/// bounded idle handoff. A completed RCRA pass is only a delegation terminal
-/// once its child tasks and their required queue messages have settled.
+#[cfg(test)]
 pub(super) async fn run_child_until_terminal(
     context: StageContext,
     max_iterations: usize,
     session: &Arc<Session>,
 ) -> ChildRunOutcome {
+    let inbox = BackgroundAgentInbox::new(
+        context.session.agent_id.to_string(),
+        session.queue().clone(),
+        session.config().cancel_token.as_ref().clone(),
+    );
+    run_child_with_inbox(context, max_iterations, session, &inbox).await
+}
+
+/// A completed RCRA pass is only a delegation terminal once the child has
+/// settled its tasks and revoked the parent's ability to add more work.
+pub(super) async fn run_child_with_inbox(
+    context: StageContext,
+    max_iterations: usize,
+    session: &Arc<Session>,
+    inbox: &BackgroundAgentInbox,
+) -> ChildRunOutcome {
     // tracker 随 StageContext 一起被循环消费；先保留共享句柄，执行结束后
     // 才能把本轮真实占用快照交给宿主展示。
     let token_tracker = Arc::clone(&context.compact.token_tracker);
-    let outcome = run_child_until_terminal_inner(context, max_iterations, session).await;
+    let outcome = run_child_until_terminal_inner(context, max_iterations, session, inbox).await;
+    inbox.close();
     // 读锁 guard 不能跨 await：先取出快照再落库。
     let tokens = token_tracker.read().estimated_context_tokens();
     persist_context_usage(session, tokens).await;
@@ -163,6 +178,7 @@ async fn run_child_until_terminal_inner(
     mut context: StageContext,
     max_iterations: usize,
     session: &Arc<Session>,
+    inbox: &BackgroundAgentInbox,
 ) -> ChildRunOutcome {
     let Some(manager) = session
         .subagent_host()
@@ -199,18 +215,6 @@ async fn run_child_until_terminal_inner(
     let hook_stop_requested = Arc::new(AtomicBool::new(false));
     let shell_reminded = Arc::new(AtomicBool::new(false));
     context.async_ctx.hook_stop_requested = Some(Arc::clone(&hook_stop_requested));
-    // Child task settlement is owned below. Active tasks must reach the child
-    // terminal decision before the general idle wait can consume another bound.
-    let original_idle_probe = context.async_ctx.idle_should_wait.take();
-    context.async_ctx.idle_should_wait = Some({
-        let manager = Arc::clone(&manager);
-        Arc::new(move || {
-            if manager.has_unsettled_tasks() {
-                return false;
-            }
-            original_idle_probe.as_ref().is_some_and(|probe| probe())
-        })
-    });
     let mut delivery_deadline = None;
     let mut other_deadline = None;
     let mut result = crate::agent::stages::run_react_loop(context.clone(), max_iterations).await;
@@ -229,6 +233,7 @@ async fn run_child_until_terminal_inner(
             LoopResult::SettlementDue {
                 unprocessed_tool_calls,
             } => {
+                inbox.close_and_drain().await;
                 if unprocessed_tool_calls.is_empty()
                     && !has_obligations(&manager, &context, &execution).await
                 {
@@ -260,6 +265,7 @@ async fn run_child_until_terminal_inner(
                 if matches!(error, crate::error::AgentError::Interrupted) {
                     return ChildRunOutcome::Interrupted;
                 }
+                inbox.close_and_drain().await;
                 let pending_tool_calls = pending_act_tool_calls(&context);
                 if pending_tool_calls.is_empty()
                     && !has_obligations(&manager, &context, &execution).await
@@ -305,6 +311,7 @@ async fn run_child_until_terminal_inner(
         }
 
         if let Some(unprocessed_tool_calls) = hook_stopped_tool_calls {
+            inbox.close_and_drain().await;
             let Some(owner) = owner_of(session) else {
                 return missing_handoff_owner();
             };
@@ -351,6 +358,14 @@ async fn run_child_until_terminal_inner(
                 activity.borrow_and_update();
                 continue;
             }
+            // A parent send may have started during the preceding MQ read.
+            // Serialize the last check with that send before flushing history.
+            if inbox
+                .retain_if_pending(has_obligations(&manager, &context, &execution))
+                .await
+            {
+                continue;
+            }
             return ChildRunOutcome::Settled;
         }
         let has_input = !stopped_by_hook && required;
@@ -369,6 +384,7 @@ async fn run_child_until_terminal_inner(
             .flatten()
             .min();
         if deadline.is_some_and(|due| due <= Instant::now()) {
+            inbox.close_and_drain().await;
             let Some(owner) = owner_of(session) else {
                 return missing_handoff_owner();
             };

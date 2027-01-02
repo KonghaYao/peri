@@ -3,21 +3,23 @@
 # Run manually: mise run hooks
 
 pre-commit:
-  parallel: false
-  commands:
-    fmt:
+  parallel: true
+  jobs:
+    - name: fmt
       glob: "*.rs"
       run: mise run fmt
 
-    check:
-      glob: "*.rs"
-      run: mise run check
+    # 两个 Cargo 任务共用 target 和补丁配置，组内保持串行。
+    - name: rust
+      group:
+        jobs:
+          - name: check
+            glob: "*.rs"
+            run: mise run check
 
-    # 本地 Clippy：暂存 crate 变更按直接归属检查，共享构建输入改动时检查整个 workspace。
-    # 不使用 *.rs glob：Cargo 配置、锁文件和工具链同样能改变 lint 结果。
-    # 全量本地验证可另跑 scripts/verify-async.sh；普通 CI 不运行 Clippy。
-    clippy:
-      run: mise run lint-staged
+          # 共享构建输入也需要 Clippy，因此不使用 *.rs glob。
+          - name: clippy
+            run: mise run lint-staged
 
     # §0 依赖方向 CI 门（Seam 3 完整版，PRD 决策 2）：八条边（TUI / ACP 业务面 /
     # ACP→model / Controller / Runtime / Resources / Middlewares / Agent）×
@@ -25,18 +27,18 @@ pre-commit:
     # scripts/import-exemptions.conf（每条豁免标注归属收紧任务）。
     # 取代 check-resources-imports.sh / check-acp-imports.sh / check-tui-imports.sh。
     # 无 glob——无论改哪个文件都校验（依赖方向与单文件改动无必然关联）。
-    layer-imports:
+    - name: layer-imports
       run: mise run check:layers
 
-    tui-components:
+    - name: tui-components
       run: mise run check:tui
 
-    feature-catalog:
+    - name: feature-catalog
       run: mise run check:docs
 
     # doc-tests 不在 pre-commit 中运行——cargo check/clippy 不编译 doc test，
     # 显式验证用: ./scripts/cargo-rmcp-patched.sh test --locked --workspace --doc
 
-    # security-audit:
+    # - name: security-audit
     #   run: cargo audit
     #   未安装则运行: cargo install cargo-audit && cargo audit

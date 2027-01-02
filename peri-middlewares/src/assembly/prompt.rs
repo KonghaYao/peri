@@ -11,7 +11,7 @@ pub(super) fn add_agents_md(ctx: &AssemblyContext, chain: &mut MiddlewareChain) 
         frozen_claude_local_md,
         ..
     } = ctx;
-    // 准入快照始终是初始事实。Full 提交后的刷新由宿主重建整份快照，链路按
+    // 准入快照始终是初始事实。异步摘要发布后的刷新由宿主重建整份快照，链路按
     // `frozen_contribution` 读取新快照；本装配不持有 live 读取，也不重建工具面
     // 或回落宿主读盘。
     // M4：main / local 是独立输入，任一非空都贡献（local-only 也要贡献）；

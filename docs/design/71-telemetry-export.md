@@ -10,13 +10,19 @@
 
 **现行**（D3，与 D2 同一次破坏性发布）：`EventEnvelope.attempt_id`（及 `UnstampedEvent.attempt_id`）值为该事件源的真实 AttemptId（与 `_meta.peri.requestId` 不相等；无 Attempt 的早失败保留空串），事件身份字段统一为 `attempt_id`；去重键为 `(session_id, attempt_id, session_seq)`。Langfuse metadata 使用 `attempt_id`，值为真实 AttemptId（不再是 tracer 的 `trace_id`）；`trace_id` 仍由 tracer 自生成，采样与关联不变。旧记录不改写；外部查询/看板/告警需同窗口迁移（旧值曾是 `trace_id`，新键是真实 AttemptId，需用 `trace_id` 回查旧 trace；查询键迁移示例见 CHANGELOG）。
 
+## 用量和可筛选属性
+
+正常结束与归属待确认的 Generation 共用同一份 [用量转换](../../peri-controller/src/langfuse/tracer/usage.rs)。`langfuse.observation.usage_details` 的 `input` 扣除读取和写入缓存的 token，`total` 仍等于模型归一化的输入与输出之和。缺失的用量或缓存分项留空，显式零值保留。缓存分项大于输入总数时，只上报总输入、输出及合计，避免推算不存在的分项。未报告缓存读取时不触发低命中告警。兼容接口只在缺少 `usageDetails` 时读取旧 `usage`。
+
+`langfuse.trace.tags` 以 OTLP 字符串数组编码。逐项保留观测等级、状态消息和 Generation 的提示词版本，只有错误映射到 OTLP ERROR。参见 [Langfuse 属性约定](https://langfuse.com/integrations/native/opentelemetry) 和 [用量分项约定](https://langfuse.com/docs/observability/features/token-and-cost-tracking#usage-details-contract)。
+
 ## 如何判定交付
 
 | 观察点 | 可得结论与处理 |
 | --- | --- |
 | 入队成功 | 导出器已接纳事件，仍需准备、编码和提交 HTTP。 |
-| HTTP 200 | 限量读取并解析 OTLP JSON 响应。若 `rejectedSpans` 非零，返回 `PartialSuccess` 并累计受影响的批次与 span 数；已部分接纳的整批不能重发。过大、截断或格式错误的响应也不能记作完整成功。 |
-| 临时不可用 | 对 429、502、503、504 和可恢复的传输错误按预算退避重试，同时考虑 Retry-After 和累计期限。永久错误直接报告。 |
+| HTTP 200 | 限量读取并解析 OTLP JSON 响应。若 `rejectedSpans` 非零，返回 `PartialSuccess` 并累计受影响的批次与 span 数；已部分接纳的整批不能重发。收到 200 响应头后，正文超时、过大、截断、格式错误或发送任务收尾失败均按终态失败报告，不重发整批。 |
+| 临时不可用 | 对 429、502、503、504 和可恢复的传输错误按预算退避重试，同时考虑 Retry-After 和累计期限。若本轮剩余时间不足，后续发送周期仍遵守服务端指定的最短等待。永久错误直接报告。 |
 | flush | 按 FIFO 边界等待先前已接纳的事件和准备工作。报告该前缀的交付与失败，不等待以后才入队的事件。 |
 | shutdown | 部署 owner 关闭准入并排空、等待 worker。报告累计失败；超时、暂存待交付或清理未完成时保留原所有者，以便后续再次等待或继续收尾。 |
 

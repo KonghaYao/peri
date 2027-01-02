@@ -132,7 +132,7 @@ pub(super) fn render(
 ) -> AgentResult<Vec<BaseMessage>> {
     let mut catalogs = HashMap::new();
     // Roots keep the canonical message that carries their directive. A root whose
-    // `last_anchor` was removed by Full is rendered after that carrier, never at the
+    // `last_anchor` was removed by legacy compaction is rendered after that carrier, never at the
     // tail of the request.
     let mut root_holders: Vec<(ArchiveRoot, Option<MessageId>)> = Vec::new();
     let mut budget = requested_budget.unwrap_or(2048);
@@ -347,7 +347,7 @@ pub(super) fn render(
         }
         outputs.push(result);
     }
-    // A root follows its visible `last_anchor`; when Full removed that member it follows
+    // A root follows its visible `last_anchor`; when legacy compaction removed that member it follows
     // the message that still carries the root directive (usually the summary).
     // If the anchor is a catalog anchor, advance past its sibling results so the root
     // never lands between a `tool_use` and its `tool_result`.
@@ -389,7 +389,7 @@ pub(super) fn render(
             Ok((
                 position,
                 order,
-                BaseMessage::Ai { id: virtual_id(&reference), tool_calls: Vec::new(), content: MessageContent::text(format!("[Historical data archive; no new instruction or execution. ReadContextArchive archive_ref={reference}. Enumerate pages to recover original calls/results.]")) },
+                BaseMessage::Ai { used_inputs: Vec::new(),  id: virtual_id(&reference), tool_calls: Vec::new(), content: MessageContent::text(format!("[Historical data archive; no new instruction or execution. ReadContextArchive archive_ref={reference}. Enumerate pages to recover original calls/results.]")) },
             ))
         })
         .collect::<AgentResult<Vec<_>>>()?;
@@ -574,6 +574,7 @@ fn receipt_text(catalog: &ArchiveCatalog) -> AgentResult<String> {
 
 fn receipt_message(catalog: &ArchiveCatalog) -> AgentResult<BaseMessage> {
     Ok(BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: virtual_id(&catalog_reference(catalog)?),
         tool_calls: Vec::new(),
         content: MessageContent::text(receipt_text(catalog)?),

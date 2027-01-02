@@ -1,7 +1,6 @@
 //! 会话初始状态与命令注册装配；不发布或拥有 session 注册表。
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use peri_acp_types::command_registry::CommandRegistry;
@@ -85,7 +84,6 @@ impl SessionManager {
         );
         // Mailbox 的 scope 需要在结构体字段初始化时使用 thread_id，
         // 而 `thread_id` 本身会被移动进 `AcpSession`，这里先固化标签。
-        let thread_scope = thread_id.to_string();
 
         AcpSession {
             session_id: session_id.to_string(),
@@ -114,13 +112,6 @@ impl SessionManager {
             activation: Arc::new(super::SessionActivation::default()),
             session_inbox: None,
             user_input_mailbox: None,
-            async_result_mailbox: Arc::new(
-                peri_agent::session::async_result_mailbox::AsyncResultMailbox::new(
-                    session_id,
-                    thread_scope,
-                ),
-            ),
-            compact_exposure: Arc::default(),
             pending_compact: Arc::default(),
             user_input_events_cancel: CancellationToken::new(),
             cron_bridge: None,
@@ -130,7 +121,6 @@ impl SessionManager {
             recovery_parent: parking_lot::Mutex::new(None),
             recovery_launch_failed: std::sync::atomic::AtomicBool::new(false),
             recovery_execution_block: parking_lot::Mutex::new(None),
-            idle_suspended: Arc::new(AtomicBool::new(false)),
             mcp_skill_registry: Arc::new(McpSkillRegistry::new()),
             command_registry: self.build_command_registry(),
             mcp_subscription: self.inner.mcp_subscription.clone(),

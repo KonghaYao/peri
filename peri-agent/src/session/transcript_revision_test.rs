@@ -167,22 +167,22 @@ async fn test_view_revision_advances_on_model_view_mutations() {
     rev = assert_revision_advanced(&t, rev, "apply_compaction_lifecycle_memory");
 
     // Full Compact 完成标记本身不改变模型视图
-    t.mark_full_compaction_committed();
+    t.mark_async_compaction_committed();
     assert_eq!(
         t.view_revision(),
         rev,
-        "mark_full_compaction_committed 不改视图"
+        "mark_async_compaction_committed 不改视图"
     );
-    assert!(t.full_compaction_committed());
-    t.reset_full_compaction_committed();
+    assert!(t.async_compaction_committed());
+    t.reset_async_compaction_committed();
     assert!(
-        !t.full_compaction_committed(),
+        !t.async_compaction_committed(),
         "the Full-commit flag is per turn and must reset without changing the view"
     );
     assert_eq!(
         t.view_revision(),
         rev,
-        "reset_full_compaction_committed 不改视图"
+        "reset_async_compaction_committed 不改视图"
     );
 
     // rebuild：整体替换内容，实例身份保留、修订号前进

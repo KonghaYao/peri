@@ -18,18 +18,13 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy)]
 enum PendingHook {
-    BeforeAgent,
+    BeforeInput,
     Startup,
-    BeforeModel,
-    BeforeCompact,
-    AfterCompact,
     ReasonCatalog,
-    AfterModel,
     AfterAgent,
     BeforeTool,
     AfterTool,
     AfterToolsBatch,
-    FirstReminder,
 }
 
 struct BlockingMiddleware {
@@ -50,8 +45,8 @@ impl Middleware for BlockingMiddleware {
         "blocking-cancel-regression"
     }
 
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::BeforeAgent) {
+    async fn before_input(&self, state: &mut dyn hook_state::BeforeInputState) -> AgentResult<()> {
+        if matches!(self.hook, PendingHook::BeforeInput) {
             let original = state.messages()[0].clone();
             assert!(state.replace_message(
                 original.clone_with_content(MessageContent::text("prepared input"))
@@ -61,32 +56,8 @@ impl Middleware for BlockingMiddleware {
         Ok(())
     }
 
-    async fn before_react_start(
-        &self,
-        state: &mut dyn hook_state::StartupState,
-    ) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::Startup) {
-            state.stage_startup_tools(StartupToolUpdate {
-                tools: Vec::new(),
-                required: Vec::new(),
-            })?;
-            return self.block().await;
-        }
-        Ok(())
-    }
-
-    async fn before_compact(&self, _state: &mut dyn hook_state::StateView) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::BeforeCompact) {
-            return self.block().await;
-        }
-        Ok(())
-    }
-
-    async fn after_compact(&self, _state: &mut dyn hook_state::StateView) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::AfterCompact) {
-            return self.block().await;
-        }
-        Ok(())
+    fn system_mcp(&self) -> Option<&dyn hook_state::SystemMcp> {
+        Some(self)
     }
 
     async fn before_reason_catalog(
@@ -99,36 +70,16 @@ impl Middleware for BlockingMiddleware {
         Ok(())
     }
 
-    async fn after_model(
-        &self,
-        _state: &mut dyn hook_state::StateView,
-        _reasoning: &Reasoning,
-    ) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::AfterModel) {
-            return self.block().await;
-        }
-        Ok(())
-    }
-
-    async fn before_tool(
+    async fn before_tools_batch(
         &self,
         _state: &mut dyn hook_state::BeforeToolState,
-        call: &crate::agent::react::ToolCall,
-    ) -> AgentResult<crate::agent::react::ToolCall> {
+        calls: &[crate::agent::react::ToolCall],
+    ) -> Vec<AgentResult<crate::agent::react::ToolCall>> {
         if matches!(self.hook, PendingHook::BeforeTool) {
-            self.block().await?;
+            self.entered.notify_one();
+            return std::future::pending().await;
         }
-        Ok(call.clone())
-    }
-
-    async fn first_turn_reminder(
-        &self,
-        _state: &mut dyn hook_state::QueueState,
-    ) -> AgentResult<Option<String>> {
-        if matches!(self.hook, PendingHook::FirstReminder) {
-            self.block().await?;
-        }
-        Ok(None)
+        calls.iter().cloned().map(Ok).collect()
     }
 
     async fn after_tool(
@@ -152,13 +103,6 @@ impl Middleware for BlockingMiddleware {
         )],
     ) -> AgentResult<()> {
         if matches!(self.hook, PendingHook::AfterToolsBatch) {
-            return self.block().await;
-        }
-        Ok(())
-    }
-
-    async fn before_model(&self, _state: &mut dyn hook_state::BeforeModelState) -> AgentResult<()> {
-        if matches!(self.hook, PendingHook::BeforeModel) {
             return self.block().await;
         }
         Ok(())
@@ -230,7 +174,7 @@ async fn cancel_pending_hook(hook: PendingHook) {
         .await
         .expect("cancel must interrupt a pending middleware hook");
     assert!(matches!(result, LoopResult::Interrupted), "{result:?}");
-    if matches!(hook, PendingHook::BeforeAgent) {
+    if matches!(hook, PendingHook::BeforeInput) {
         assert_eq!(
             session.transcript().read().visible_messages()[0]
                 .content()
@@ -260,8 +204,8 @@ async fn cancel_pending_hook(hook: PendingHook) {
 }
 
 #[tokio::test]
-async fn cancel_pending_before_agent_preserves_prepared_input() {
-    cancel_pending_hook(PendingHook::BeforeAgent).await;
+async fn cancel_pending_before_input_preserves_prepared_input() {
+    cancel_pending_hook(PendingHook::BeforeInput).await;
 }
 
 #[tokio::test]
@@ -270,33 +214,13 @@ async fn cancel_pending_startup_gate() {
 }
 
 #[tokio::test]
-async fn cancel_pending_before_model() {
-    cancel_pending_hook(PendingHook::BeforeModel).await;
-}
-
-#[tokio::test]
 async fn cancel_pending_after_agent() {
     cancel_pending_hook(PendingHook::AfterAgent).await;
 }
 
 #[tokio::test]
-async fn cancel_pending_before_compact() {
-    cancel_pending_hook(PendingHook::BeforeCompact).await;
-}
-
-#[tokio::test]
-async fn cancel_pending_after_compact() {
-    cancel_pending_hook(PendingHook::AfterCompact).await;
-}
-
-#[tokio::test]
 async fn cancel_pending_reason_catalog() {
     cancel_pending_hook(PendingHook::ReasonCatalog).await;
-}
-
-#[tokio::test]
-async fn cancel_pending_after_model() {
-    cancel_pending_hook(PendingHook::AfterModel).await;
 }
 
 #[tokio::test]
@@ -329,11 +253,13 @@ async fn cancel_pending_batch_approval_preserves_result_count() {
         None,
     );
     let no_bound_targets = std::collections::HashMap::new();
+    let mut baselines = std::collections::HashMap::new();
     let mut approval = Box::pin(
         crate::agent::stages::middleware_runner::run_before_bound_tools_batch(
             &invocation,
             &calls,
             &no_bound_targets,
+            &mut baselines,
         ),
     );
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -352,42 +278,6 @@ async fn cancel_pending_batch_approval_preserves_result_count() {
     assert!(results
         .iter()
         .all(|result| matches!(result, Err(AgentError::Interrupted))));
-}
-
-#[tokio::test]
-async fn cancel_pending_first_turn_reminder() {
-    let session = Session::new(
-        Arc::from("/tmp/cancel-reminder"),
-        FrozenContext::builder().build(),
-        None,
-    );
-    let mut context = StageContext::new(
-        session.start_attempt(),
-        session.transcript(),
-        session.queue().clone(),
-    );
-    let entered = Arc::new(Notify::new());
-    let mut chain = MiddlewareChain::new();
-    chain.add(Box::new(BlockingMiddleware {
-        hook: PendingHook::FirstReminder,
-        entered: entered.clone(),
-    }));
-    context.runtime.middleware_chain = Arc::new(chain);
-    let mut reminder =
-        Box::pin(crate::agent::stages::middleware_runner::run_first_turn_reminders(&context));
-    tokio::time::timeout(Duration::from_secs(2), async {
-        tokio::select! {
-            _ = entered.notified() => {},
-            _ = reminder.as_mut() => panic!("reminder must wait"),
-        }
-    })
-    .await
-    .expect("the timeout fixture result is required for this assertion");
-    context.session.turn.cancel_token.cancel();
-    let result = tokio::time::timeout(Duration::from_millis(200), reminder)
-        .await
-        .expect("the timeout fixture result is required for this assertion");
-    assert!(matches!(result, Err(AgentError::Interrupted)));
 }
 
 struct CompletedTool;
@@ -508,10 +398,24 @@ async fn cancelled_startup_does_not_poll_or_commit_candidate() {
     );
     let before = context.runtime.tool_catalog.snapshot();
     context.session.turn.cancel_token.cancel();
-    let result = crate::agent::stages::middleware_runner::run_before_react_start(&context).await;
+    let result = crate::agent::stages::middleware_runner::ensure_system_mcp(&context).await;
     assert!(matches!(result, Err(AgentError::Interrupted)));
     assert!(Arc::ptr_eq(
         &before,
         &context.runtime.tool_catalog.snapshot()
     ));
+}
+
+#[async_trait::async_trait]
+impl hook_state::SystemMcp for BlockingMiddleware {
+    async fn ensure_ready(&self, state: &mut dyn hook_state::StartupState) -> AgentResult<()> {
+        if matches!(self.hook, PendingHook::Startup) {
+            state.stage_startup_tools(StartupToolUpdate {
+                tools: Vec::new(),
+                required: Vec::new(),
+            })?;
+            return self.block().await;
+        }
+        Ok(())
+    }
 }

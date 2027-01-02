@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::StoreError;
 
 impl ItemLog {
     pub(super) fn stage_item(&self, item: ProjectedItem, staged: &mut StagedItems) {
@@ -395,7 +396,9 @@ impl ItemLog {
                 .collect();
             let write_progress = match progress {
                 ProgressWrite::Running => true,
-                ProgressWrite::WhileTurnOpen => self.state.lock().owns_attempt_frames(),
+                ProgressWrite::WhileTurnOpen | ProgressWrite::Completion => {
+                    self.state.lock().owns_attempt_frames()
+                }
             };
             let update = write_progress.then(|| SwarmSessionUpdate {
                 logical_id: self.logical_id.clone(),
@@ -403,24 +406,31 @@ impl ItemLog {
                 last_item_seq: last + rows.len() as u64,
                 last_activity_at: created_at.to_owned(),
             });
-            let result = self.store.swarm_append_items(&rows, update).await;
-            match result {
-                Ok(()) => {
-                    let end = last + rows.len() as u64;
-                    self.state.lock().next_seq = Some(end);
-                    appended = Some(((last + 1)..=end).collect());
-                    break;
+            match self.store.swarm_append_items(&rows, update.clone()).await {
+                Ok(()) => {}
+                Err(error @ StoreError::Unavailable(_))
+                    if progress == ProgressWrite::Completion =>
+                {
+                    // A lost COMMIT reply must never enter the seq-rebase path.
+                    self.state.lock().next_seq = None;
+                    self.reconcile_completion(last, &rows, update, error)
+                        .await?;
                 }
-                Err(crate::store::StoreError::Conflict(reason)) if attempt == 0 => {
+                Err(StoreError::Conflict(reason)) if attempt == 0 => {
                     tracing::warn!(
                         logical_id = %self.logical_id,
                         reason = %reason,
                         "swarm seq conflict; reloading MAX(seq) and retrying once"
                     );
                     self.state.lock().next_seq = None;
+                    continue;
                 }
                 Err(error) => return Err(store_failure("append_items", error)),
             }
+            let end = last + rows.len() as u64;
+            self.state.lock().next_seq = Some(end);
+            appended = Some(((last + 1)..=end).collect());
+            break;
         }
 
         let Some(seqs) = appended else {
@@ -453,6 +463,59 @@ impl ItemLog {
                 truncated: item.truncated,
             })
             .collect())
+    }
+
+    /// The caller still holds seq_lock. Both writes use the original primary
+    /// keys, so a delayed first commit and the retry cannot create two reports.
+    async fn reconcile_completion(
+        &self,
+        last: u64,
+        rows: &[SwarmItemRow],
+        update: Option<SwarmSessionUpdate>,
+        error: StoreError,
+    ) -> Result<(), SwarmError> {
+        tracing::warn!(
+            logical_id = %self.logical_id, after = last, rows = rows.len(), %error,
+            "checking durable completion before redelivery"
+        );
+        if self.completion_persisted(last, rows).await? {
+            return Ok(());
+        }
+        if self.is_retired() {
+            return Err(store_failure("append_items", error));
+        }
+        if let Err(retry) = self.store.swarm_append_items(rows, update).await {
+            let failure = store_failure("retry_completion", retry);
+            if !self.completion_persisted(last, rows).await? {
+                return Err(failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// An item ID alone cannot prove that the original text was delivered.
+    /// A partial or different run at these seqs cannot be safely replayed.
+    async fn completion_persisted(
+        &self,
+        last: u64,
+        rows: &[SwarmItemRow],
+    ) -> Result<bool, SwarmError> {
+        let stored = self
+            .store
+            .swarm_items_after(&self.logical_id, last, rows.len() as u32)
+            .await
+            .map_err(|error| store_failure("verify_completion", error))?;
+        if stored.is_empty() {
+            return Ok(false);
+        }
+        if stored != rows {
+            return Err(SwarmError::new(
+                ErrorKind::Unavailable,
+                ErrorCode::SeqConflict,
+                "swarm completion differs from the stored output group",
+            ));
+        }
+        Ok(true)
     }
 
     pub(super) async fn report_append_failure(&self, operation: &'static str, error: SwarmError) {

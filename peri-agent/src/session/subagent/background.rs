@@ -20,9 +20,9 @@ use crate::session::subagent::lifecycle::BgCleanupGuard;
 use crate::session::subagent::lifecycle::BgStopEmitV2;
 
 use crate::session::subagent::terminal_settlement::TerminalMqRoute;
-use crate::session::subagent::types::{
-    ChildRunOutcome, SubagentFailure, SubagentLifecycleStart, SubagentLifecycleStop,
-};
+use crate::session::subagent::types::{ChildRunOutcome, SubagentFailure};
+#[cfg(test)]
+use crate::session::subagent::types::{SubagentLifecycleStart, SubagentLifecycleStop};
 
 use crate::session::subagent::v2_bridge::SubagentStopV2Input;
 use crate::session::subagent::v2_bridge::V2SubagentContext;
@@ -69,19 +69,6 @@ pub(super) fn confirm_background_start(
     result
 }
 
-struct ResumedMailboxGuard(Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>);
-
-impl Drop for ResumedMailboxGuard {
-    fn drop(&mut self) {
-        if let Some(mailbox) = &self.0 {
-            mailbox.block_uncovered(
-                "background",
-                "child execution ended without terminal settlement",
-            );
-        }
-    }
-}
-
 // ─── 后台运行 ────────────────────────────────────────────────────────────────
 
 /// 后台子 agent：tokio::spawn 包装运行 + TaskManager 注册（S3.1 gate）+ 收尾。
@@ -91,7 +78,7 @@ pub(super) async fn spawn_background_subagent(
     child_thread_id: String,
     agent_name: String,
     prompt: String,
-    cwd: String,
+    #[cfg(test)] cwd: String,
     max_iterations: usize,
     bg_event_sender: Option<tokio::sync::mpsc::UnboundedSender<ExecutorEvent>>,
     task_manager: Option<Arc<TaskManager>>,
@@ -100,8 +87,8 @@ pub(super) async fn spawn_background_subagent(
     session_resources: Option<Arc<dyn SessionResources>>,
     terminal_route: Option<TerminalMqRoute>,
     deregister_runtime: Option<DeregisterRuntimeFn>,
-    on_subagent_start: Option<SubagentLifecycleStart>,
-    on_subagent_stop: Option<SubagentLifecycleStop>,
+    #[cfg(test)] on_subagent_start: Option<SubagentLifecycleStart>,
+    #[cfg(test)] on_subagent_stop: Option<SubagentLifecycleStop>,
     register_runtime: Option<RegisterRuntimeFn>,
     parent_agent_id: Option<AgentId>,
     parent_tool_call_id: Option<String>,
@@ -148,12 +135,13 @@ pub(super) async fn spawn_background_subagent(
     let child_thread_id_for_task = child_thread_id.clone();
     let agent_name_for_task = agent_name.clone();
     let prompt_summary_for_task = prompt_summary.clone();
+    #[cfg(test)]
     let cwd_for_task = cwd.clone();
     let panic_task_id = task_id.clone();
     let panic_thread_id = child_thread_id.clone();
     let panic_agent_name = agent_name.clone();
     let panic_prompt_summary = prompt_summary.clone();
-    let panic_on_complete = on_bg_complete.clone();
+    let mut panic_on_complete = on_bg_complete.clone();
     let panic_manager = Arc::clone(&task_manager);
     let panic_resources = session_resources.clone();
     let panic_terminal_route = terminal_route.clone();
@@ -183,6 +171,7 @@ pub(super) async fn spawn_background_subagent(
     // 需要同一句柄，先克隆一份留在本函数。
     let work_state_resources = session_resources.clone();
     let reminder_cancel = cancel_token.clone();
+    let (close_handoff, close_handoff_rx) = oneshot::channel();
     let execution = async move {
         let mut unstarted_registration = unstarted_registration;
         let mut cleanup_guard = cleanup_guard;
@@ -259,14 +248,6 @@ pub(super) async fn spawn_background_subagent(
         );
         let context = v2_ctx.context;
         let session = v2_ctx.session;
-        let mut resumed_mailbox = if resuming {
-            let mailbox = session.async_result_mailbox();
-            let guard = ResumedMailboxGuard(Some(Arc::clone(&mailbox)));
-            mailbox.resume_scope();
-            Some(guard)
-        } else {
-            None
-        };
         // Start/Stop emit 需要 event_bus（partial move 后仍可用）+ 统一身份键
         let event_bus_for_emit = v2_ctx.event_bus;
         let subagent_agent_id = v2_ctx.agent_id;
@@ -300,7 +281,7 @@ pub(super) async fn spawn_background_subagent(
         );
         let bg_stop_handler = bg_forwarder_handler.clone();
 
-        // 真实子会话身份：hook 载荷 agent_id 的来源（不是 agent 名）。
+        #[cfg(test)]
         if let Some(on_start) = &on_subagent_start {
             on_start(
                 &child_thread_id_for_task,
@@ -342,10 +323,11 @@ pub(super) async fn spawn_background_subagent(
 
         let (mut outcome, reply_text) = {
             let replies = super::util::ChildRunReplies::capture(&session.transcript().read());
-            let outcome = crate::session::subagent::child_runner::run_child_until_terminal(
+            let outcome = crate::session::subagent::child_runner::run_child_with_inbox(
                 context,
                 max_iterations,
                 &session,
+                &inbox_guard.0,
             )
             .await;
             // Freeze the result while this execution still owns the child session.
@@ -423,6 +405,18 @@ pub(super) async fn spawn_background_subagent(
                     }
                     return;
                 }
+                if let Err(error) =
+                    super::close::wait_for_child_retries(&owner, &task_manager_spawn, close_handoff)
+                        .await
+                {
+                    tracing::error!(thread_id = %child_thread_id_for_task, %error, "child terminal retries incomplete; delegation terminal withheld");
+                    cleanup_guard.deregister = None;
+                    cleanup_guard.disarm_stop();
+                    if let Some(permit) = permit.take() {
+                        permit.finish(Err(error));
+                    }
+                    return;
+                }
             }
             if let Some(permit) = permit.take() {
                 permit.finish(Ok(()));
@@ -436,9 +430,6 @@ pub(super) async fn spawn_background_subagent(
             cleanup_guard.disarm_stop();
             return;
         }
-        // Stop accepting messages before any async terminal work or notifications.
-        drop(inbox_guard);
-
         // Successful settlement and cooperative cancellation publish the terminal
         // result; handoff/failure paths report through the delivery callback only.
         let mut publish_completed = matches!(
@@ -591,6 +582,7 @@ pub(super) async fn spawn_background_subagent(
                 output_summary = result.output.clone();
             }
         }
+        #[cfg(test)]
         if let Some(ref on_stop) = on_subagent_stop {
             on_stop(
                 &child_thread_id_for_task,
@@ -600,17 +592,23 @@ pub(super) async fn spawn_background_subagent(
                 !result.success,
             );
         }
+        let mut on_bg_complete = on_bg_complete;
         let terminal_persisted = persist_background_terminal(
             session_resources.as_deref(),
             &child_thread_id_for_task,
             status,
             &mut result,
             terminal_route.as_ref(),
+            &mut on_bg_complete,
         )
         .await;
         if !terminal_persisted {
             publish_completed = false;
-            output_summary = result.output.clone();
+            output_summary = if terminal_route.is_some() && on_bg_complete.is_some() {
+                "Subagent terminal delivery pending".into()
+            } else {
+                result.output.clone()
+            };
         }
         crate::session::subagent::v2_bridge::forward_subagent_stop_v1(
             bg_stop_handler.as_ref(),
@@ -638,8 +636,18 @@ pub(super) async fn spawn_background_subagent(
                 );
             }
         }
-        // 终态提交失败时仍按既有协议交付失败结果：父会话需要知道结算没完成，
-        // 而这次提交没有留下任何事实（终态、意图与 MQ 行都没写）。
+        // 先登记回执再交给补投器，避免补投成功早于原执行收尾而丢失确认。
+        let pending_terminal = if !terminal_persisted && terminal_route.is_some() {
+            let receipt = on_bg_complete
+                .as_mut()
+                .map(super::resource_owner::TerminalRetry::track);
+            if let (Some(_), Some(permit)) = (&receipt, &permit) {
+                permit.mark_terminal_retry();
+            }
+            receipt
+        } else {
+            None
+        };
         settle_background_terminal(&task_manager_spawn, &registration, result, on_bg_complete)
             .await;
         let owner = session
@@ -650,7 +658,7 @@ pub(super) async fn spawn_background_subagent(
             Some(owner) => owner.has_unsettled_obligations().await,
             None => false,
         };
-        let permit_result = if !terminal_persisted {
+        let permit_result = if !terminal_persisted && pending_terminal.is_none() {
             Err("terminal_status_persist_failed".to_string())
         } else if let Some(error) = drain_failure.as_ref() {
             Err(format!("child event drain failed: {error}"))
@@ -666,11 +674,6 @@ pub(super) async fn spawn_background_subagent(
             Ok(())
         };
         let parked_inbox = permit_result.is_ok() && !explicit_close;
-        if permit_result.is_ok() {
-            if let Some(guard) = &mut resumed_mailbox {
-                guard.0 = None;
-            }
-        }
         // 先注销再释放执行准入，避免 resume 重新注册后被本次停驻覆盖。
         if parked_inbox {
             crate::session::subagent::lifecycle::park_child_inbox(
@@ -680,12 +683,19 @@ pub(super) async fn spawn_background_subagent(
             );
         }
         if let Some(permit) = permit {
-            permit.finish(permit_result);
+            match (pending_terminal, permit_result) {
+                (Some(receipt), Ok(())) => {
+                    // 迟到的注销不能覆盖补投成功后立即 resume 的新运行。
+                    drop(cleanup_guard);
+                    receipt.lock().finish_after_delivery(permit);
+                }
+                (_, result) => permit.finish(result),
+            }
         }
         // deregister 由 cleanup_guard drop 统一执行（正常/abort/panic 三路）
     };
-    let join_handle = match peri_acp_types::tasks::TaskManager::spawn_owned(
-        task_manager.as_ref(),
+    let join_handle = match super::close::spawn_with_close_handoff(
+        &task_manager,
         Box::pin(async move {
             let started_at = peri_time::monotonic_now();
             if let Err(payload) = AssertUnwindSafe(execution).catch_unwind().await {
@@ -719,6 +729,7 @@ pub(super) async fn spawn_background_subagent(
                     AgentStatus::Error,
                     &mut result,
                     panic_terminal_route.as_ref(),
+                    &mut panic_on_complete,
                 )
                 .await;
                 let registration = panic_registration.lock().clone();
@@ -734,6 +745,7 @@ pub(super) async fn spawn_background_subagent(
             }
             // panic 已在边界内收敛；正常返回让 spawn_owned 确认执行已停止。
         }),
+        close_handoff_rx,
     ) {
         Ok(handle) => handle,
         Err(error) => {
@@ -832,17 +844,26 @@ async fn persist_background_terminal(
     status: AgentStatus,
     result: &mut crate::agent::events::BackgroundTaskResult,
     terminal_route: Option<&TerminalMqRoute>,
+    delivery: &mut Option<peri_acp_types::tasks::OnBgCompleteFn>,
 ) -> bool {
     // 有投递路由时，终态、续跑意图与结果消息由存储一次提交：三条事实不能分两次写，
     // 否则中断会留下「子任务已结束、父会话没收到结果」。
     if let Some(route) = terminal_route {
-        if let Err(error) = route.settle(thread_id, status, result).await {
+        let child = thread_id.to_owned();
+        let message = super::terminal_settlement::settlement_message(result);
+        if let Some(notify) = delivery.take() {
+            *delivery = Some(super::terminal_settlement::atomic_result_notification(
+                notify,
+                result.success,
+            ));
+        }
+        if let Err(error) = route.settle_message(&child, status, &message).await {
             tracing::error!(%thread_id, %error, "subagent terminal status write failed");
-            result.success = false;
-            result.output = format!(
-                "{}; subagent terminal status write failed: {error}",
-                result.output
-            );
+            *delivery = route.pending_delivery(child, status, message, &error, delivery.take());
+            if delivery.is_none() {
+                result.success = false;
+                result.output = format!("subagent terminal status write failed: {error}");
+            }
             return false;
         }
         return true;

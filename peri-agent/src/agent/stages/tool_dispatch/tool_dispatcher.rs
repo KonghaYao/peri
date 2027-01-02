@@ -86,12 +86,321 @@ pub(super) fn emit_settled_tool_render(
     });
 }
 
+const INVALID_CALL_IDS: &str =
+    "malformed tool call id: ids must be non-empty and unique in the active history";
+
+/// A batch the next model request could not pair must never reach a tool.
+/// Only the active history participates, just as in model-view pairing.
+fn call_positions<'a>(
+    ctx: &StageContext,
+    reasoning: &'a Reasoning,
+) -> Result<HashMap<&'a str, usize>, DispatchOutcome> {
+    let positions: HashMap<_, _> = reasoning
+        .tool_calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| (call.id.as_str(), index))
+        .collect();
+    let valid = positions.len() == reasoning.tool_calls.len()
+        && !positions.keys().any(|id| id.trim().is_empty())
+        && {
+            let history = ctx.session.transcript.read();
+            !history
+                .entries()
+                .iter()
+                .filter(|entry| !history.is_excluded(entry.id()))
+                .filter_map(|entry| entry.as_message())
+                .any(|message| {
+                    let BaseMessage::Ai {
+                        content,
+                        tool_calls,
+                        ..
+                    } = message
+                    else {
+                        return false;
+                    };
+                    tool_calls
+                        .iter()
+                        .any(|prior| positions.contains_key(prior.id.as_str()))
+                        || crate::messages::tool_pairing::inline_tool_calls(content).any(|block| {
+                            match block {
+                                Ok((id, _, _)) => positions.contains_key(id),
+                                // Historical malformed blocks cannot collide with a new call ID.
+                                Err(_) => false,
+                            }
+                        })
+                })
+        };
+    if valid {
+        return Ok(positions);
+    }
+    // Keep one diagnostic per original position, including repeated IDs.
+    let results = reasoning.tool_calls.iter().map(|call| {
+        let result = ToolResult::error(&call.id, &call.name, INVALID_CALL_IDS);
+        tracing::warn!(tool_call_id = %call.id, tool = %call.name, reason = %INVALID_CALL_IDS, "tool call resolution failed");
+        if let Some(ai) = &reasoning.source_message {
+            if should_emit_settled_tool_render(ctx, call) {
+                emit_settled_tool_render(ctx, call, &result, ai.id());
+            }
+        }
+        (call.clone(), result)
+    }).collect();
+    Err(DispatchOutcome { results })
+}
+
 /// 分发工具调用：审批 → 并发执行 → 收集结果 → 统一写入 transcript
 pub async fn dispatch_tools(
     ctx: &StageContext,
     reasoning: &Reasoning,
     catalog: &Arc<SessionToolCatalogSnapshot>,
     cancel: &CancellationToken,
+) -> AgentResult<DispatchOutcome> {
+    let positions = match call_positions(ctx, reasoning) {
+        Ok(positions) => positions,
+        Err(diagnostics) => return Ok(diagnostics),
+    };
+    dispatch_indexed(ctx, reasoning, catalog, cancel, None, positions).await
+}
+
+pub(crate) async fn dispatch_with_receipt(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    catalog: &Arc<SessionToolCatalogSnapshot>,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+) -> AgentResult<DispatchOutcome> {
+    let positions = match call_positions(ctx, reasoning) {
+        Ok(positions) => positions,
+        Err(diagnostics) => {
+            return settle_invalid_batch(ctx, reasoning, cancel, receipt, diagnostics).await;
+        }
+    };
+    dispatch_indexed(ctx, reasoning, catalog, cancel, receipt, positions).await
+}
+
+fn active_history_tool_ids(ctx: &StageContext) -> std::collections::HashSet<String> {
+    let history = ctx.session.transcript.read();
+    let mut ids = std::collections::HashSet::new();
+    for message in history
+        .entries()
+        .iter()
+        .filter(|entry| !history.is_excluded(entry.id()))
+        .filter_map(|entry| entry.as_message())
+    {
+        let BaseMessage::Ai {
+            content,
+            tool_calls,
+            ..
+        } = message
+        else {
+            continue;
+        };
+        ids.extend(tool_calls.iter().map(|call| call.id.clone()));
+        for block in crate::messages::tool_pairing::inline_tool_calls(content).flatten() {
+            ids.insert(block.0.to_string());
+        }
+    }
+    ids
+}
+
+/// Give every malformed or colliding call a replay-safe ID for the committed
+/// error exchange; the model still receives one readable failure per call.
+fn sanitize_tool_call_ids(
+    reasoning: &Reasoning,
+    history_ids: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut used = history_ids.clone();
+    let mut ids = Vec::with_capacity(reasoning.tool_calls.len());
+    for (index, call) in reasoning.tool_calls.iter().enumerate() {
+        let original = call.id.as_str();
+        if !original.trim().is_empty() && used.insert(original.to_string()) {
+            ids.push(original.to_string());
+            continue;
+        }
+        let mut candidate = format!("invalid_call_{index}");
+        let mut suffix = 0usize;
+        while !used.insert(candidate.clone()) {
+            suffix += 1;
+            candidate = format!("invalid_call_{index}_{suffix}");
+        }
+        ids.push(candidate);
+    }
+    ids
+}
+
+fn apply_step_tool_budget(ctx: &StageContext, results: &mut [SettledInvocation]) {
+    if results.is_empty() {
+        return;
+    }
+    let window = ctx
+        .compact
+        .context_budget
+        .as_ref()
+        .filter(|budget| budget.context_window > 0)
+        .map(|budget| budget.context_window);
+    let calls: Vec<(String, serde_json::Value)> = results
+        .iter()
+        .map(|settled| (settled.call.name.clone(), settled.call.input.clone()))
+        .collect();
+    let mut outputs: Vec<String> = results
+        .iter_mut()
+        .map(|settled| std::mem::take(&mut settled.result.output))
+        .collect();
+    let report =
+        super::tool_output_budget::apply_single_step_tool_budget(&calls, &mut outputs, window);
+    for (settled, output) in results.iter_mut().zip(outputs) {
+        settled.result.output = output;
+    }
+    if report.truncated_results > 0 {
+        tracing::debug!(
+            budget_tokens = report.budget_tokens,
+            original_tokens = report.original_tokens,
+            final_tokens = report.final_tokens,
+            truncated_results = report.truncated_results,
+            "tool results truncated to the single-step budget"
+        );
+    }
+}
+
+async fn settle_invalid_batch(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+    diagnostics: DispatchOutcome,
+) -> AgentResult<DispatchOutcome> {
+    let history_ids = active_history_tool_ids(ctx);
+    let sanitized_ids = sanitize_tool_call_ids(reasoning, &history_ids);
+    let mut settled: Vec<_> = reasoning
+        .tool_calls
+        .iter()
+        .zip(sanitized_ids)
+        .map(|(call, id)| {
+            let input = if call.input.is_object() {
+                call.input.clone()
+            } else {
+                serde_json::json!({})
+            };
+            let call = ToolCall::new(id.clone(), call.name.clone(), input);
+            let result = ToolResult::error(&id, &call.name, INVALID_CALL_IDS);
+            SettledInvocation::unreported(call, result)
+        })
+        .collect();
+    let requests: Vec<ToolCallRequest> = settled
+        .iter()
+        .map(|entry| {
+            ToolCallRequest::new(
+                entry.call.id.clone(),
+                entry.call.name.clone(),
+                entry.call.input.clone(),
+            )
+        })
+        .collect();
+    let mut ai_msg = BaseMessage::ai_with_tool_calls(
+        reasoning.final_answer.clone().unwrap_or_default(),
+        requests,
+    );
+    if let Some(source) = &reasoning.source_message {
+        if ctx.session.transcript.read().get(source.id()).is_none() {
+            ai_msg = ai_msg.with_message_id(source.id());
+        }
+    }
+    let settled_flag = !cancel.is_cancelled() && reasoning.stream_interruption.is_none();
+    receipt
+        .filter(|_| settled_flag)
+        .unwrap_or_default()
+        .bind(&mut ai_msg);
+    apply_step_tool_budget(ctx, &mut settled);
+    let mut exchange = Vec::with_capacity(1 + settled.len());
+    exchange.push(ai_msg);
+    for entry in &settled {
+        exchange.push(crate::agent::stages::tool_dispatch::execution::settled_tool_message(entry));
+    }
+    crate::session::MessageTranscript::commit_tool_exchange(&ctx.session.transcript, exchange)
+        .await?;
+    {
+        let mut tracker = ctx.compact.token_tracker.write();
+        for entry in &settled {
+            tracker.add_estimated_tool_tokens(&entry.result.output);
+        }
+    }
+    handle_consecutive_failures(ctx, &settled).await;
+    if cancel.is_cancelled() {
+        return Err(AgentError::Interrupted);
+    }
+    let results = diagnostics
+        .results
+        .into_iter()
+        .zip(settled)
+        .map(|((original_call, _), settled)| (original_call, settled.result))
+        .collect();
+    Ok(DispatchOutcome { results })
+}
+
+// The ID index is already unique. Verify that the assistant exchange we
+// commit can actually replay the same calls before any sibling is approved.
+fn validate_exchange(
+    ctx: &StageContext,
+    assistant: &BaseMessage,
+    calls: &[ToolCall],
+) -> AgentResult<()> {
+    use crate::agent::model_bridge::AgentModelBridge;
+    use crate::messages::{ContentBlock, MessageContent};
+
+    if ctx.session.transcript.read().get(assistant.id()).is_some() {
+        return Err(AgentError::LlmError(
+            "assistant message was already committed".into(),
+        ));
+    }
+    if matches!(assistant.message_content(), MessageContent::Raw(_))
+        || calls.iter().any(|call| !call.input.is_object())
+        || !assistant
+            .tool_calls()
+            .iter()
+            .map(|c| (&c.id, &c.name, &c.arguments))
+            .eq(calls.iter().map(|c| (&c.id, &c.name, &c.input)))
+    {
+        return Err(AgentError::LlmError(
+            "assistant tool calls cannot be replayed as requested".into(),
+        ));
+    }
+    if let MessageContent::Blocks(blocks) = assistant.message_content() {
+        // Responses accepts a separate call list, but an inline projection, if
+        // present, must cover the whole batch in the same order on replay.
+        let mut embedded = blocks
+            .iter()
+            .filter_map(ContentBlock::as_tool_use)
+            .peekable();
+        if embedded.peek().is_some()
+            && !embedded.eq(calls
+                .iter()
+                .map(|call| (call.id.as_str(), call.name.as_str(), &call.input)))
+        {
+            return Err(AgentError::LlmError(
+                "assistant tool_use blocks do not match the requested batch".into(),
+            ));
+        }
+        if blocks.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Unknown(_) | ContentBlock::ToolResult { .. }
+            )
+        }) {
+            // Reuse the bridge's rules for opaque and nested blocks, including
+            // redacted reasoning. Ordinary calls need no extra request copy.
+            AgentModelBridge::convert_messages(std::slice::from_ref(assistant))?;
+        }
+    }
+    Ok(())
+}
+
+async fn dispatch_indexed(
+    ctx: &StageContext,
+    reasoning: &Reasoning,
+    catalog: &Arc<SessionToolCatalogSnapshot>,
+    cancel: &CancellationToken,
+    receipt: Option<crate::session::transcript::RequestReceipt>,
+    positions: HashMap<&str, usize>,
 ) -> AgentResult<DispatchOutcome> {
     let attempt_id = ctx.attempt_id();
     let agent_id = ctx.session.agent_id;
@@ -101,10 +410,11 @@ pub async fn dispatch_tools(
         .iter()
         .map(|tc| ToolCallRequest::new(tc.id.clone(), tc.name.clone(), tc.input.clone()))
         .collect();
-    let ai_msg = reasoning
+    let mut ai_msg = reasoning
         .source_message
         .clone()
         .unwrap_or_else(|| BaseMessage::ai_with_tool_calls(reasoning.thought.clone(), tc_reqs));
+    validate_exchange(ctx, &ai_msg, &reasoning.tool_calls)?;
     let ai_msg_id = ai_msg.id();
 
     // emit AI 工具前文本（非流式；流式由 LLM 适配器通过 StreamingContext emit）
@@ -119,41 +429,9 @@ pub async fn dispatch_tools(
     }
 
     let all_tools = catalog.tool_map();
-    let invalid_ids: std::collections::HashSet<&str> = reasoning
-        .tool_calls
-        .iter()
-        .map(|call| call.id.as_str())
-        .filter(|id| id.is_empty())
-        .collect();
-    let duplicate_ids: std::collections::HashSet<&str> = reasoning
-        .tool_calls
-        .iter()
-        .filter_map(|call| {
-            let count = reasoning
-                .tool_calls
-                .iter()
-                .filter(|other| other.id == call.id)
-                .count();
-            (count > 1).then_some(call.id.as_str())
-        })
-        .collect();
-    let malformed_ids: std::collections::HashSet<&str> =
-        invalid_ids.union(&duplicate_ids).copied().collect();
-
     let mut invocations = Vec::<CanonicalToolInvocation>::new();
     let mut resolution_errors = Vec::<(ToolCall, ToolResult)>::new();
     for call in &reasoning.tool_calls {
-        if malformed_ids.contains(call.id.as_str()) {
-            resolution_errors.push((
-                call.clone(),
-                ToolResult::error(
-                    &call.id,
-                    &call.name,
-                    "malformed tool call id: ids must be non-empty and unique within a batch",
-                ),
-            ));
-            continue;
-        }
         let resolved = ctx
             .runtime
             .tool_invocation_resolver
@@ -233,8 +511,40 @@ pub async fn dispatch_tools(
 
     // 阶段 B：完整交换由 writer 原子落库，确认后才发布 canonical；大图片批次
     // 不再先深拷贝到 16 MiB 普通 Append 积压，也不把半个交换暴露给恢复路径。
-    let mut exchange =
-        Vec::with_capacity(1 + collect_outcome.results.len() + resolution_errors.len());
+    // Render events follow completion time. Only the final exchange, hooks
+    // and failure accounting use the original model order.
+    collect_outcome.results.extend(
+        resolution_errors
+            .into_iter()
+            .map(|(call, result)| SettledInvocation::unreported(call, result)),
+    );
+    collect_outcome
+        .results
+        .sort_unstable_by_key(|entry| positions.get(entry.call.id.as_str()).copied());
+    if collect_outcome.results.len() != positions.len()
+        || collect_outcome
+            .results
+            .iter()
+            .zip(&reasoning.tool_calls)
+            .any(|(entry, call)| entry.call.id != call.id || entry.result.tool_call_id != call.id)
+    {
+        debug_assert!(false, "tool results do not match the requested batch");
+        tracing::error!(
+            results = collect_outcome.results.len(),
+            requested = positions.len(),
+            "tool results do not match the requested batch"
+        );
+    }
+    apply_step_tool_budget(ctx, &mut collect_outcome.results);
+    let mut exchange = Vec::with_capacity(1 + collect_outcome.results.len());
+    let settled = !cancel.is_cancelled()
+        && !collect_outcome.was_cancelled
+        && collect_outcome.deferred_error.is_none()
+        && reasoning.stream_interruption.is_none();
+    receipt
+        .filter(|_| settled)
+        .unwrap_or_default()
+        .bind(&mut ai_msg);
     exchange.push(ai_msg);
     for settled in &mut collect_outcome.results {
         exchange
@@ -242,41 +552,34 @@ pub async fn dispatch_tools(
         // canonical 已取得所需媒体；Act 后续只用文本结果，不跨落库等待保留 raw 副本。
         settled.outcome = crate::tools::ToolOutcome::Unreported;
     }
-    for (_, result) in &resolution_errors {
-        exchange.push(BaseMessage::tool_error(
-            &result.tool_call_id,
-            result.output.as_str(),
-        ));
-    }
     crate::session::MessageTranscript::commit_tool_exchange(&ctx.session.transcript, exchange)
         .await?;
+
+    if let Some(entry) = collect_outcome.mcp_guard.take() {
+        if let Err(error) = ctx
+            .session
+            .queue
+            .discard_system_injected_for_attempt(&[entry], &ctx.session.turn.execution_binding())
+            .await
+        {
+            tracing::warn!(%error, "MCP guard cleanup deferred to Receive");
+        }
+    }
 
     // 只计入已提交的工具结果，包括错误结果。
     // 提交，不在这里重复计量。先记账再运行后置 hook，确保 hook 失败也不丢增长。
     {
         let mut tracker = ctx.compact.token_tracker.write();
-        let result_items = collect_outcome
-            .results
-            .iter()
-            .map(|settled| &settled.result)
-            .chain(resolution_errors.iter().map(|(_, result)| result));
-        for result in result_items {
-            tracker.add_estimated_tool_tokens(&result.output);
+        for settled in &collect_outcome.results {
+            tracker.add_estimated_tool_tokens(&settled.result.output);
         }
     }
 
     // 阶段 C：仅已进入 policy 的调用触发 after_tools_batch。
     // Resolution 错误在 middleware 前结算，不能产生任何 hook 副作用。
-    crate::agent::stages::middleware_runner::run_after_tools_batch(
-        ctx,
-        &collect_outcome.result_pairs(),
-    )
-    .await?;
-    collect_outcome.results.extend(
-        resolution_errors
-            .into_iter()
-            .map(|(call, result)| SettledInvocation::unreported(call, result)),
-    );
+    let mut policy_results = collect_outcome.result_pairs();
+    policy_results.retain(|(call, _)| event_calls.contains_key(&call.id));
+    crate::agent::stages::middleware_runner::run_after_tools_batch(ctx, &policy_results).await?;
 
     // 连续失败追踪 + ToolFailureWarning 注入
     handle_consecutive_failures(ctx, &collect_outcome.results).await;
@@ -294,7 +597,11 @@ pub async fn dispatch_tools(
     }
 
     Ok(DispatchOutcome {
-        results: collect_outcome.result_pairs(),
+        results: collect_outcome
+            .results
+            .into_iter()
+            .map(|entry| (entry.call, entry.result))
+            .collect(),
     })
 }
 

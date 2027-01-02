@@ -2,7 +2,6 @@
 
 use crate::langfuse::tracer::registry::types::ClosedSubagent;
 use crate::langfuse::tracer::registry::types::IncompleteReason;
-use crate::langfuse::tracer::registry::types::StartPending;
 use crate::langfuse::tracer::registry::types::SubagentStatus;
 use crate::langfuse::tracer::registry::types::SubagentStopInfo;
 use crate::langfuse::tracer::registry::ActiveSubagent;
@@ -155,20 +154,43 @@ impl SubagentRegistry {
 
     /// 清理未收 Stop 的活跃条目、pending Start、gate 缓存与残留 invocation。
     /// 返回兜底关闭的 AGENT obs(metadata 携带 incomplete_reason)。
+    ///
+    /// 跨父 turn 的后台分支处于 Active/PendingInvocation 时整套状态保留到自身
+    /// stop/join；已收 Stop 或已进入 Incomplete 的后台条目在此收尾，避免泄漏。
     pub(crate) fn cleanup_turn_end(&mut self) -> Vec<ClosedSubagent> {
+        use std::collections::HashSet;
+
         let mut closed = Vec::new();
-        // 1. pending Start 未 join → ParentLost(父 ToolStart 丢失)
-        let pending: Vec<StartPending> = self.pending_starts.drain(..).collect();
-        for sp in pending {
-            self.mark_incomplete(&sp.child_agent_id, IncompleteReason::ParentLost);
+        // 1. pending Start 未 join → ParentLost；仍在运行的后台分支保留等 join。
+        let drop_pending: HashSet<String> = self
+            .pending_starts
+            .iter()
+            .filter(|sp| !self.runs_past_turn(&sp.child_agent_id))
+            .map(|sp| sp.child_agent_id.clone())
+            .collect();
+        self.pending_starts
+            .retain(|sp| !drop_pending.contains(&sp.child_agent_id));
+        for child in drop_pending {
+            self.mark_incomplete(&child, IncompleteReason::ParentLost);
         }
-        // 2. gate 缓存残留(Start 从未到达)→ UnknownAgent(按 agent 去重计数)
-        let remaining: std::collections::HashSet<String> =
-            self.gate_cache.drain(..).map(|(agent, _)| agent).collect();
-        for agent in remaining {
+        // 2. gate 缓存残留(Start 从未到达/已终态)→ UnknownAgent；
+        //    后台运行分支缓存保留到 join 重放。
+        let gate_cache = std::mem::take(&mut self.gate_cache);
+        let mut remaining_unknown = HashSet::new();
+        for (agent, ev) in gate_cache {
+            if self.runs_past_turn(&agent) {
+                self.gate_cache.push_back((agent, ev));
+            } else if self.outlives_turn(&agent) {
+                drop(ev);
+            } else {
+                drop(ev);
+                remaining_unknown.insert(agent);
+            }
+        }
+        for agent in remaining_unknown {
             self.mark_incomplete(&agent, IncompleteReason::UnknownAgent);
         }
-        // 3. 关闭所有已打开且尚未关闭的观测，包括已有 Incomplete 诊断的条目
+        // 3. 关闭所有已打开且不跨 turn 存活的观测；Incomplete 诊断不抹去关闭义务。
         let active: Vec<String> = self
             .by_agent_id
             .iter()
@@ -176,13 +198,20 @@ impl SubagentRegistry {
             .map(|(k, _)| k.clone())
             .collect();
         for agent in active {
-            let flush = self
-                .by_agent_id
-                .get_mut(&agent)
-                .map(|sa| std::mem::replace(&mut sa.tool_batch, ToolBatch::new()).flush())
-                .unwrap_or_else(|| ToolBatch::new().flush());
-            let (key, deferred) = {
-                let sa = self.by_agent_id.get(&agent).expect("active observation IDs originate from this registry and remain registered during closure");
+            if self.runs_past_turn(&agent) {
+                continue;
+            }
+            let outliving = self.outlives_turn(&agent);
+            let (reason, key, deferred, flush) = {
+                let sa = self.by_agent_id.get_mut(&agent).expect(
+                    "closing an observation must retain its registry entry until closure completes",
+                );
+                let reason = match &sa.status {
+                    SubagentStatus::Incomplete(reason) => Some(reason.clone()),
+                    _ if outliving => None,
+                    _ => Some(IncompleteReason::MissingStop),
+                };
+                let flush = std::mem::replace(&mut sa.tool_batch, ToolBatch::new()).flush();
                 let deferred = match &sa.invocation_key {
                     Some(k) => self
                         .invocations
@@ -190,37 +219,54 @@ impl SubagentRegistry {
                         .and_then(|i| i.deferred_output.clone()),
                     None => None,
                 };
-                (sa.invocation_key.clone(), deferred)
+                (reason, sa.invocation_key.clone(), deferred, flush)
             };
             let sa = self.by_agent_id.get_mut(&agent).expect(
                 "closing an observation must retain its registry entry until closure completes",
             );
-            let reason = match &sa.status {
-                SubagentStatus::Incomplete(reason) => reason.clone(),
-                _ => IncompleteReason::MissingStop,
-            };
-            closed.push(finish_observation(
-                sa,
-                &agent,
-                deferred,
-                flush,
-                Some(reason),
-            ));
+            closed.push(finish_observation(sa, &agent, deferred, flush, reason));
             if let Some(key) = key {
                 self.invocations.remove(&key);
                 self.unbounded_invocations.retain(|k| k != &key);
             }
         }
-        // 4. 残留 invocation(Start 丢失)→ 清除
-        if !self.invocations.is_empty() {
+        // 4. 前台/未绑定残留 invocation 清除(Start 丢失)；
+        //    后台运行分支保留 invocation，并把父 turn 结束视为父工具信号终结，
+        //    避免子 agent 之后 Stop 时因缺失 ToolEnded 永久停在 StopReceived。
+        let keep: HashSet<(String, String)> = self
+            .invocations
+            .iter()
+            .filter(|(_, inv)| {
+                inv.bound_child
+                    .as_deref()
+                    .is_some_and(|child| self.runs_past_turn(child))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keep {
+            if let Some(inv) = self.invocations.get_mut(key) {
+                inv.tool_ended = true;
+            }
+        }
+        let removed: Vec<(String, String)> = self
+            .invocations
+            .keys()
+            .filter(|key| !keep.contains(*key))
+            .cloned()
+            .collect();
+        if !removed.is_empty() {
             tracing::warn!(
                 target: "langfuse::subagent",
-                left = self.invocations.len(),
+                left = removed.len(),
                 "on_turn_end:残留未绑定 invocation 清除(Start 丢失)"
             );
-            self.invocations.clear();
-            self.unbounded_invocations.clear();
+            for key in removed {
+                self.invocations.remove(&key);
+            }
         }
+        let invocations = &self.invocations;
+        self.unbounded_invocations
+            .retain(|key| invocations.contains_key(key));
         closed
     }
 }

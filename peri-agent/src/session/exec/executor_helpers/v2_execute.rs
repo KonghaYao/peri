@@ -24,7 +24,6 @@ use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::runtime::UnstampedEvent;
 use peri_acp_types::session::ExecutionFailure;
 use peri_acp_types::session_resources::SessionResources;
-use peri_acp_types::tasks::BgTaskKind;
 use peri_acp_types::tasks::TaskManager;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, warn};
@@ -33,7 +32,6 @@ use crate::agent::async_tasks::TaskManager as AgentTaskManager;
 use crate::agent::react::AgentInput;
 
 use crate::agent::stages::LoopResult;
-use crate::agent::state::AgentState;
 use crate::session::exec::executor::FrozenSessionData;
 use crate::session::exec::stage_builder::{CachedLlmInstances, V2AgentOutput};
 use crate::session::memory_probe;
@@ -121,7 +119,6 @@ pub struct V2ExecuteRequest {
     pub session_id: String,
     pub user_input_mailbox: Option<Arc<crate::session::user_input_mailbox::UserInputMailbox>>,
     /// 会话级后台结果处理责任 owner；None 时本次执行创建本地 owner。
-    pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
     pub cwd: String,
     pub cancel: CancellationToken,
     pub session_resources: Option<Arc<dyn SessionResources>>,
@@ -149,14 +146,8 @@ pub struct V2ExecuteRequest {
     pub stage_build: StageBuildFn,
     /// LLM 缓存回写（ACP 侧 AgentPool；Phase 1 装配产物入池）。
     pub store_llm: Arc<dyn Fn(CachedLlmInstances) + Send + Sync>,
-    /// cancel cascade 子 agent（ACP 侧 SessionManager；循环失败后触发）。
-    pub cancel_cascade: Arc<dyn Fn(&str) + Send + Sync>,
     /// EventBus forwarder 启动器（ACP 侧持有 Langfuse bridge 构造）。
     pub forwarder_launcher: ForwarderLauncherFn,
-    /// loop 结束后 MQ 仍有待消费消息时通知宿主 continuation scheduler。
-    pub continuation_notify: Option<
-        tokio::sync::mpsc::UnboundedSender<crate::session::exec::executor::ContinuationRequest>,
-    >,
     /// 本轮插件指引文本（Host 依据会话元数据生成；随当前请求投递）。
     ///
     /// 以 Model-only canonical reminder 入队，不修改 frozen system prompt；
@@ -178,7 +169,7 @@ pub struct V2ExecuteRequest {
 /// 调用前已完成副作用（register/deregister、event_handler、
 /// workflow 消费者 spawn、goal_controller）。所有副作用与 v1 一致。
 pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
-    use peri_acp_types::session::{MessageKind, MessageSource as V2MessageSource, QueuedMessage};
+    use peri_acp_types::session::{MessageSource as V2MessageSource, QueuedMessage};
 
     // Restore the inherited boundary and compact state before spawning forwarders.
     // A failed/corrupt snapshot must not enter Reason with unclassified history.
@@ -245,34 +236,22 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 history_replaced_by_compaction: false,
                 persisted_payloads: req.history_payloads,
                 persistence_inconsistent: false,
-                agent_state: AgentState::new(&req.cwd),
+                messages: Vec::new(),
+                recall_items: Vec::new(),
+                context_usage_tokens: None,
             };
         }
     };
-    // 该标记只描述**本轮**是否提交过 Full；跨轮重置，避免一次 Full 后每个普通
+    // 只记录本轮是否提交过摘要，跨轮重置，避免后续普通
     // append turn 都被 Host 当成新提交（并触发一次 bounds 读取）。
     v2_out
         .session
         .transcript()
         .write()
-        .reset_full_compaction_committed();
+        .reset_async_compaction_committed();
     v2_out.context.session.user_input_mailbox = req.user_input_mailbox.clone();
     if let Some(mailbox) = &req.user_input_mailbox {
         v2_out.session.set_user_input_mailbox(mailbox.clone());
-    }
-    if let Some(mailbox) = &req.async_result_mailbox {
-        v2_out.session.set_async_result_mailbox(Arc::clone(mailbox));
-        v2_out.context.session.async_result_mailbox = Arc::clone(mailbox);
-        // 显式用户继续（非自动 continuation，或队列交接的用户输入）恢复被 Stop
-        // 暂停或被阶段失败阻塞的处理责任。
-        let explicit_continue = !req.continuation
-            || req
-                .user_input_mailbox
-                .as_ref()
-                .is_some_and(|mailbox| mailbox.has_handed_off_inputs());
-        if explicit_continue {
-            mailbox.resume_scope();
-        }
     }
     if let Some(cache) = new_cache {
         (req.store_llm)(cache);
@@ -289,17 +268,16 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         .user_input_mailbox
         .as_ref()
         .and_then(|mailbox| mailbox.active_run_ticket());
+    let mut direct_input = None;
     if !req.continuation {
-        if let Err(error) = v2_out
-            .context
-            .session
-            .queue
-            .enqueue_sent(QueuedMessage::prompt(
-                V2MessageSource::UserInput,
-                BaseMessage::human(req.agent_input.content.clone()),
-            ))
-            .await
-        {
+        let prompt = QueuedMessage::prompt(
+            V2MessageSource::UserInput,
+            BaseMessage::human(req.agent_input.content.clone()),
+        )
+        // 旧 ACP 直传同样保留用户文本，重建时不能误认成子任务委托。
+        .with_original_draft(req.agent_input.content.text_content());
+        direct_input = Some(prompt.id());
+        if let Err(error) = v2_out.context.session.queue.enqueue_sent(prompt).await {
             // 初始指令没有进入 MQ：本轮不得继续跑并报告 Completed。
             error!(session_id = %req.session_id, %error, "initial prompt enqueue failed");
             let failure = ExecutionFailure::internal(format!(
@@ -332,7 +310,9 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 history_replaced_by_compaction: false,
                 persisted_payloads: req.history_payloads,
                 persistence_inconsistent: false,
-                agent_state: AgentState::new(&req.cwd),
+                messages: Vec::new(),
+                recall_items: Vec::new(),
+                context_usage_tokens: None,
             };
         }
     }
@@ -350,6 +330,11 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         )
         .await
         {
+            // 直发指令在宿主准入之后才选中，mailbox 没有对应记录。此处早退也要
+            // 收回该指令的发送许可，避免监听器在缺少插件指引时自动重跑。
+            if let Some(id) = direct_input {
+                v2_out.context.session.queue.withdraw_send_inputs(&[id]);
+            }
             let crate::session::exec::executor::plugin_guidance::GuidanceEnqueueFailure {
                 error,
                 cleanup,
@@ -411,7 +396,9 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
                 history_replaced_by_compaction: false,
                 persisted_payloads: req.history_payloads,
                 persistence_inconsistent: false,
-                agent_state: AgentState::new(&req.cwd),
+                messages: Vec::new(),
+                recall_items: Vec::new(),
+                context_usage_tokens: None,
             };
         }
     }
@@ -579,45 +566,29 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
     // 空 human 不进入 transcript（保持 keepgoing 的"不写入空 human"约束由
     // 显式分支承担，而非复用 keepgoing 语义）；loop 仅消费已 route 的
     // Defer/Info 消息（bg 结果、workflow 完成等）。
-    // Phase 6.2: 首轮用户 turn 的一次性受控通知（MCP 概览等）。
-    // 仅在首个模型可见 turn（history 为空且非 continuation）触发：收集
-    // middleware chain 的 `first_turn_reminder` 非空贡献，作为 Info 消息
-    // （`<system-reminder>` 包裹，见 append_messages_to_transcript）在用户
-    // Prompt **之后**入队——Receive drain 顺序为 user 输入在前、reminder
-    // 在后（"加入到 user prompt"语义，不抢在用户输入前）。
-    // 纯生成无记账：入队前失败/取消无副作用，下个首 turn 重新生成。
-    if is_first_user_turn {
-        match crate::agent::stages::middleware_runner::run_first_turn_reminders(&v2_out.context)
-            .await
+    // 首次用户输入后投递 MCP 连接概览，Receive 仍是唯一消费点。
+    if is_first_user_turn && !v2_out.context.session.turn.cancel_token.is_cancelled() {
+        match v2_out
+            .context
+            .runtime
+            .middleware_chain
+            .system_mcp()
+            .and_then(|mcp| mcp.map_or(Ok(None), |service| service.connection_summary()))
         {
-            Ok(reminders) if !reminders.is_empty() => {
-                for text in reminders {
-                    if let Err(error) = v2_out
-                        .context
-                        .session
-                        .queue
-                        .enqueue(QueuedMessage::new(
-                            MessageKind::Info,
-                            V2MessageSource::SystemInjected,
-                            BaseMessage::human(text),
-                        ))
-                        .await
-                    {
-                        tracing::warn!(%error, "first turn reminder enqueue failed");
-                    }
+            Ok(Some(summary)) => {
+                if let Err(error) = v2_out.context.session.queue.enqueue(summary).await {
+                    tracing::warn!(%error, "MCP connection summary enqueue failed");
                 }
             }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "[v2] first_turn_reminder hooks failed");
-            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(%error, "MCP connection summary unavailable"),
         }
     }
     // Phase 6.5: clone recall_buffer 的 Arc，便于 Phase 8.5 在 context 被
     // run_react_loop 消费后仍可访问累积的 recall。
     let recall_buffer = Arc::clone(&v2_out.context.recall_buffer);
     // token_tracker 同样随 StageContext 被消费；保留共享句柄供 Phase 8
-    // 把本轮累积的占用快照交回 AgentState（collect_result 的唯一取值来源）。
+    // 结束时从本次执行的 tracker 读取占用快照。
     let token_tracker = Arc::clone(&v2_out.context.compact.token_tracker);
 
     // Phase 7: 运行 v2 ReAct 循环
@@ -665,42 +636,13 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         .await;
     }
 
-    // HookStopped 在主会话按 Completed 语义结束：保留原先的 MQ steering
-    // continuation 行为；子 Agent 的 HookStopped 已在 child runner 内消费。
-    if matches!(
-        &loop_result,
-        LoopResult::Completed | LoopResult::HookStopped { .. }
-    ) {
-        let queue = v2_out.session.queue();
-        match queue.has_ensure_processing().await {
-            Ok(true) => {
-                if let Some(ref tx) = req.continuation_notify {
-                    let _ = tx.send(crate::session::exec::executor::ContinuationRequest {
-                        session_id: req.session_id.clone(),
-                        kind: BgTaskKind::Agent,
-                        mq_steering: true,
-                        pending_result: false,
-                        recovery: false,
-                    });
-                    let queue_len = queue.len().await.unwrap_or(0);
-                    tracing::debug!(
-                        session_id = %req.session_id,
-                        queue_len,
-                        "[v2] MQ steering continuation notified after run_react_loop"
-                    );
-                }
-            }
-            Ok(false) => {}
-            Err(error) => {
-                // 查询失败不能当作「没有待处理工作」：交还 listener 重查，
-                // 否则本轮结束前投递的 MQ 提醒会一直搁置到下一次入队。
-                warn!(
-                    session_id = %req.session_id,
-                    %error,
-                    "[v2] MQ steering check failed; requesting listener recheck"
-                );
-                queue.request_recheck();
-            }
+    // 调度归宿主。退出仍须覆盖循环最后一次 Receive 之后已获准的异步入队。
+    v2_out.session.queue().await_pending_enqueues().await;
+    if loop_turn.is_cancelled() || matches!(&loop_result, LoopResult::Error(_)) {
+        if let Some(id) = direct_input {
+            // A direct prompt was selected only for this Attempt. Withdraw
+            // that one selection on early exit, leaving its body and any B intact.
+            v2_out.session.queue().withdraw_send_inputs(&[id]);
         }
     }
 
@@ -717,7 +659,7 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         }
     };
 
-    // Phase 8: 从 transcript 提取最终消息列表，构造 AgentState（兼容下游 PromptResult）
+    // Phase 8: 从 Transcript 提取 PromptResult 所需的可见消息
     // 前置：显式 flush 剩余积压，确保最终回答已落库。Barrier 失败是执行失败；
     // 此时不得把包含未持久化内容的 transcript snapshot 暴露给 host。
     // [SAFE] 先在 guard 作用域内同步提取 Send 的 writer 通道句柄（guard 语句结束即
@@ -772,12 +714,12 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
             (
                 messages,
                 // 跨 turn 快照只携带当前有效集合（与上面的 visible 出口同一范围）：
-                // 被 Full Compact 释放的 own 历史不在其中，完整历史走存储读取。
+                // 被异步压缩释放的 own 历史不在其中，完整历史走存储读取。
                 transcript.active_payloads(),
-                transcript.full_compaction_committed(),
+                transcript.async_compaction_committed(),
             )
         };
-    // 结果交接临时副本：Host 采纳的 payload 集与 AgentState 消息投影分别计量。
+    // 结果交接临时副本：Host 采纳的 payload 集与 可见消息投影分别计量。
     if memory_probe::observations_enabled() {
         let transcript = v2_out.session.transcript();
         transcript.read().sample_memory("turn_end", &req.session_id);
@@ -792,30 +734,11 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
             &memory_probe::message_set_snapshot(&messages, messages.capacity()),
         );
     }
-    let mut agent_state = AgentState::with_messages(req.cwd.clone(), messages);
-    agent_state.set_context("session_id", &req.session_id);
-    agent_state.set_context("run_id", uuid::Uuid::now_v7().to_string());
-    // 本轮真实累积的 tracker 随 StageContext 一起结束；回填到结果态，
-    // 让 collect_result 读到最近一次有效占用而不是默认空 tracker。
-    agent_state.token_tracker = token_tracker.read().clone();
-
-    // Phase 8.5: 把 v2 recall_buffer（middleware hook 期间累积）灌入 agent_state。
-    // 下游 collect_result() 调用 agent_state.drain_recall() 取出 recall_items，
-    // 必须先迁移到 agent_state 才能复用 v1 的 drain 路径。
-    //
-    // v2 路径下 middleware hook 在临时 AgentState 上 push_recall（见
-    // middleware_runner::restore_from_agent_state），restore 时 drain 到
-    // StageContext.recall_buffer；循环结束后（context 已被 run_react_loop
-    // 消费）从 Phase 6.5 clone 的 Arc 取回累积的 recall。
-    {
-        let recalls: Vec<String> = recall_buffer.write().drain(..).collect();
-        for r in recalls {
-            agent_state.push_recall(r);
-        }
-    }
+    let context_usage_tokens = token_tracker.read().estimated_context_tokens();
+    let recall_items = std::mem::take(&mut *recall_buffer.write());
 
     // Phase 9: 映射 LoopResult → ExecOutcome。cancel 在 transcript flush 之后
-    // 只采样一次，后续 failure / AttemptEnded / cascade / outcome 共用同一分类。
+    // 只采样一次，后续 failure / AttemptEnded / outcome 共用同一分类。
     let sampled_cancel = req.cancel.is_cancelled();
     let finalization_failed = persistence_failure.is_some() || forwarder_failure.is_some();
     let terminal = match persistence_failure.or(forwarder_failure) {
@@ -883,16 +806,6 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         );
     }
 
-    // Cancel cascade children when this agent is cancelled
-    let steer_interruption = req
-        .user_input_mailbox
-        .as_ref()
-        .zip(input_ticket.as_ref())
-        .is_some_and(|(mailbox, ticket)| mailbox.is_steer_interruption(ticket));
-    if terminal.stop_reason == PromptStopReason::Cancelled && !steer_interruption {
-        (req.cancel_cascade)(&req.session_id);
-    }
-
     ExecOutcome {
         execution_binding: Some(loop_turn.execution_binding()),
         ok: terminal.ok,
@@ -901,7 +814,9 @@ pub async fn build_and_execute_agent_v2(req: V2ExecuteRequest) -> ExecOutcome {
         history_replaced_by_compaction,
         persisted_payloads,
         persistence_inconsistent,
-        agent_state,
+        messages,
+        recall_items,
+        context_usage_tokens,
     }
 }
 
@@ -941,10 +856,6 @@ impl Debug for V2ExecuteRequest {
                 "user_input_mailbox_present",
                 &self.user_input_mailbox.is_some(),
             )
-            .field(
-                "async_result_mailbox_present",
-                &self.async_result_mailbox.is_some(),
-            )
             .field("cwd", &self.cwd)
             .field(
                 "session_resources_present",
@@ -964,10 +875,6 @@ impl Debug for V2ExecuteRequest {
             .field("auxiliary_model_present", &self.auxiliary_model.is_some())
             .field("goal_controller_present", &self.goal_controller.is_some())
             .field("on_bg_complete_present", &self.on_bg_complete.is_some())
-            .field(
-                "continuation_notify_present",
-                &self.continuation_notify.is_some(),
-            )
             .field("plugin_guidance_len", &self.plugin_guidance.len())
             .finish_non_exhaustive()
     }

@@ -23,7 +23,7 @@ fn test_find_marketplace_json_root() {
 #[test]
 fn test_find_marketplace_json_subdir() {
     let dir = tempfile::tempdir().unwrap();
-    let subdir = dir.path().join(".claude-plugin");
+    let subdir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::write(subdir.join("marketplace.json"), "{}").unwrap();
     let result = super::find_marketplace_json(dir.path());
@@ -40,7 +40,7 @@ fn test_find_marketplace_json_not_found() {
 #[test]
 fn test_find_marketplace_json_priority() {
     let dir = tempfile::tempdir().unwrap();
-    let subdir = dir.path().join(".claude-plugin");
+    let subdir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&subdir).unwrap();
     std::fs::write(dir.path().join("marketplace.json"), "root").unwrap();
     std::fs::write(subdir.join("marketplace.json"), "sub").unwrap();
@@ -84,7 +84,7 @@ fn test_fetch_github_cache_hit() {
     let dir = tempfile::tempdir().unwrap();
     let cache_base = dir.path().join("marketplaces");
     let cache_dir = cache_base.join("test-repo");
-    let plugin_dir = cache_dir.join(".claude-plugin");
+    let plugin_dir = cache_dir.join(".peri-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let json = r#"{"name":"cached-marketplace","plugins":[{"name":"p1","description":"d","source":"s","version":"1.0.0"}]}"#;
     std::fs::write(plugin_dir.join("marketplace.json"), json).unwrap();
@@ -130,7 +130,7 @@ fn test_read_directory_root() {
 #[test]
 fn test_read_directory_subdir() {
     let dir = tempfile::tempdir().unwrap();
-    let subdir = dir.path().join(".claude-plugin");
+    let subdir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&subdir).unwrap();
     let json = r#"{"name":"subdir-test","plugins":[]}"#;
     std::fs::write(subdir.join("marketplace.json"), json).unwrap();
@@ -174,30 +174,20 @@ async fn test_fetch_url_no_cache_no_server() {
 }
 
 #[tokio::test]
-async fn test_manager_auto_register_official() {
+async fn test_manager_no_implicit_marketplace() {
     let dir = tempfile::tempdir().unwrap();
     let (tx, _rx) = mpsc::channel(16);
     let mut manager = MarketplaceManager::new(Some(dir.path().to_path_buf()));
     let handles = manager.init(tx).await;
 
-    // Check that official marketplace was registered
-    let km_path = dir.path().join("known_marketplaces.json");
-    assert!(km_path.exists());
-    let known = crate::plugin::config::load_known_marketplaces(Some(&km_path)).unwrap();
-    assert!(known.iter().any(|km| match &km.source {
-        MarketplaceSource::GitHub { repo } => repo == "anthropics/claude-plugins-official",
-        _ => false,
-    }));
-
-    for h in handles {
-        h.abort();
-    }
+    assert!(handles.is_empty());
+    assert!(!dir.path().join("known_marketplaces.json").exists());
 }
 
 #[tokio::test]
 async fn test_manager_merge_extra_known_marketplaces() {
     let dir = tempfile::tempdir().unwrap();
-    let settings_path = dir.path().join("settings.json");
+    let settings_path = dir.path().join("plugin-settings.json");
     let settings = r#"{
             "extraKnownMarketplaces": [
                 {"source": {"source":"file","path":"/test/marketplace.json"}}
@@ -228,8 +218,7 @@ async fn test_manager_cache_loading() {
     std::fs::write(marketplaces_dir.join("test.json"), json).unwrap();
 
     let km_path = dir.path().join("known_marketplaces.json");
-    // 使用对象格式，包含必需的 installLocation 和 lastUpdated 字段
-    let known = r#"{"test": {"source":{"source":"url","url":"https://example.com/test.json"},"installLocation":"","lastUpdated":"2025-01-01T00:00:00Z"}}"#;
+    let known = r#"[{"source":{"source":"url","url":"https://example.com/test.json"},"installLocation":"","lastUpdated":"2025-01-01T00:00:00Z"}]"#;
     std::fs::write(&km_path, known).unwrap();
 
     let (tx, _rx) = mpsc::channel(16);

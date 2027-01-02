@@ -265,7 +265,6 @@ impl AcpTuiClient {
                 snapshot.effort.clear();
             }
             crate::kit::atoms::FILE_LIST.state().write().clear();
-            crate::kit::atoms::HOOK_LIST.state().write().clear();
             crate::kit::atoms::PLUGIN_LIST.state().write().clear();
             crate::kit::atoms::MCP_SERVERS.state().write().clear();
         }

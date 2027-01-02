@@ -56,6 +56,7 @@ pub enum AcpNotification {
     AgentDone {
         session_id: String,
         stop_reason: String,
+        pending_continuation: bool,
         request_id: Option<String>,
     },
     /// Prediction fork 完成后的建议文本与结构化动作。

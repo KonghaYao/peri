@@ -330,8 +330,8 @@ async fn deep_probes_when_deps_ok() {
 #[test]
 fn plugin_placeholders_are_not_host_required() {
     let mut cfg = blank_config();
-    cfg.command = Some("${CLAUDE_PLUGIN_ROOT}/bin/tool".into());
-    cfg.args = Some(vec!["--data".into(), "${CLAUDE_PLUGIN_DATA}".into()]);
+    cfg.command = Some("${PERI_PLUGIN_ROOT}/bin/tool".into());
+    cfg.args = Some(vec!["--data".into(), "${PERI_PLUGIN_DATA}".into()]);
     cfg.env = Some(HashMap::from([(
         "KEY".into(),
         "${user_config.apiKey}".into(),

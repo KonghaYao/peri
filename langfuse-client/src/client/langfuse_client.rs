@@ -55,6 +55,9 @@ impl LangfuseClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(30))
+            // 服务端/网关可能先于默认 90s 关闭空闲 keep-alive 连接；更短的
+            // 空闲回收减少复用已关闭连接导致的瞬时传输失败。
+            .pool_idle_timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()
@@ -264,10 +267,21 @@ impl LangfuseClient {
                     Err(_elapsed) => return retryable(retry::budget_error(), watermark),
                 };
             match outcome {
-                Attempt::Delivered => {
-                    return match send::settle(owner, deadline).await {
+                Attempt::SuccessHeaders(response) => {
+                    // 200 可能已接收部分 span。正文或读泵收尾即使超时，也不能跨周期整批重发。
+                    let read =
+                        response::read_success(response, self.export_config.max_response_bytes);
+                    let result = match peri_time::timeout_at(deadline, read).await {
+                        Ok(Ok(())) => send::settle(owner, deadline).await,
+                        Ok(Err(error)) => Err(error),
+                        Err(_) => Err(retry::budget_error()),
+                    };
+                    return match result {
                         Ok(()) => SendOutcome::Delivered,
-                        Err(error) => retryable(error, watermark),
+                        Err(error) => SendOutcome::Terminal {
+                            error,
+                            attempts: watermark,
+                        },
                     };
                 }
                 Attempt::Terminal(error) => {
@@ -287,7 +301,12 @@ impl LangfuseClient {
                     let delay = retry::delay(&self.export_config, retries, retry_after);
                     let remaining = deadline.saturating_duration_since(peri_time::monotonic_now());
                     if delay >= remaining {
-                        return retryable(retry::budget_error(), watermark);
+                        // 发送周期结束后，持久重试队列仍须遵守服务端的最短等待时间。
+                        return SendOutcome::Retryable {
+                            error: retry::budget_error(),
+                            retry_after: retry_after.unwrap_or(Duration::ZERO),
+                            attempts: watermark,
+                        };
                     }
                     retries = retries.saturating_add(1);
                     warn!(
@@ -304,18 +323,17 @@ impl LangfuseClient {
     }
 
     /// 单次 execute：429/502/503/504 与可恢复传输错误可重试，其余按终态返回；
-    /// 200 委托完整响应解析，部分拒收、无效/过大/截断响应都不会整批重发。
+    /// 200 响应头与正文分开处理，保留超时时已经观察到的 HTTP 状态。
     pub(super) async fn send_once(&self, request: reqwest::Request, retries: usize) -> Attempt {
         let response = match self.http.execute(request).await {
             Ok(response) => response,
             Err(error) => {
-                let recoverable = error.is_timeout()
-                    || error.is_connect()
-                    || error.is_request()
-                    || error.is_body();
+                let kind = transport_error_kind(&error);
+                let recoverable = matches!(kind, "timeout" | "connect" | "request" | "body");
                 let error = LangfuseError::IngestionApi(format!(
-                    "OTLP transport failed after {} retries",
-                    retries
+                    "OTLP transport failed after {} retries ({kind}: {})",
+                    retries,
+                    transport_error_detail(&error, kind)
                 ));
                 return if recoverable {
                     Attempt::Retry(error, None)
@@ -326,12 +344,7 @@ impl LangfuseClient {
         };
         let status = response.status();
         if status == reqwest::StatusCode::OK {
-            return match response::read_success(response, self.export_config.max_response_bytes)
-                .await
-            {
-                Ok(()) => Attempt::Delivered,
-                Err(error) => Attempt::Terminal(error),
-            };
+            return Attempt::SuccessHeaders(response);
         }
         let error = LangfuseError::IngestionApi(format!(
             "OTLP ingestion HTTP {} after {} retries",
@@ -357,6 +370,41 @@ pub(super) fn retryable(error: LangfuseError, attempts: u64) -> SendOutcome {
         error,
         retry_after: Duration::ZERO,
         attempts,
+    }
+}
+
+/// 传输错误分类；与日志/错误里保留的诊断细节共用同一判定。
+fn transport_error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_request() {
+        "request"
+    } else if error.is_body() {
+        "body"
+    } else {
+        "other"
+    }
+}
+
+/// 提取不含请求 URL 的错误原因链，保留传输失败诊断上下文。
+fn transport_error_detail(error: &reqwest::Error, kind: &str) -> String {
+    use std::error::Error as _;
+
+    let mut parts = Vec::new();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !parts.iter().any(|part| part == &text) {
+            parts.push(text);
+        }
+        source = cause.source();
+    }
+    if parts.is_empty() {
+        kind.to_string()
+    } else {
+        parts.join(": ")
     }
 }
 
@@ -395,7 +443,7 @@ pub(super) fn wall_ms() -> i64 {
 }
 
 pub(super) enum Attempt {
-    Delivered,
+    SuccessHeaders(reqwest::Response),
     Retry(LangfuseError, Option<Duration>),
     Terminal(LangfuseError),
 }

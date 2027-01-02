@@ -1,4 +1,4 @@
-use crate::agent::compact_v2::projection::MicroCompactPlan;
+use crate::agent::compact_v2::projection::FixturePlan;
 use crate::agent::compact_v2::projection::ProjectionAction;
 use crate::agent::compact_v2::projection::ProjectionActionEntry;
 use crate::agent::compact_v2::projection::ProjectionTarget;
@@ -146,8 +146,8 @@ fn canonical_reminder_renders_once_with_and_without_directives() {
     let normal_id = transcript.append(BaseMessage::human("normal"));
 
     for plan in [
-        MicroCompactPlan::default(),
-        MicroCompactPlan {
+        FixturePlan::default(),
+        FixturePlan {
             actions: vec![ProjectionActionEntry {
                 message_id: normal_id,
                 target: ProjectionTarget::Message,
@@ -182,9 +182,8 @@ fn test_blocks_image_projection_removes_base64() {
     let visible = transcript.visible_messages();
     let msg_id = visible[0].id();
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: msg_id,
             target: ProjectionTarget::ContentBlock { index: 1 },
@@ -192,9 +191,6 @@ fn test_blocks_image_projection_removes_base64() {
                 placeholder: "image".to_string(),
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -228,9 +224,8 @@ fn test_blocks_document_projection_removes_base64() {
     let visible = transcript.visible_messages();
     let msg_id = visible[0].id();
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: msg_id,
             target: ProjectionTarget::ContentBlock { index: 1 },
@@ -238,9 +233,6 @@ fn test_blocks_document_projection_removes_base64() {
                 placeholder: "doc".to_string(),
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -280,9 +272,8 @@ fn legacy_tool_input_projection_preserves_selected_long_fields_and_tool_use() {
     });
     let transcript = transcript_with_tool_exchange("tc_1", tool_input.clone(), "ok", false);
     let ai_msg_id = transcript.visible_messages()[0].id();
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: ai_msg_id,
             target: ProjectionTarget::ToolCall {
@@ -294,9 +285,6 @@ fn legacy_tool_input_projection_preserves_selected_long_fields_and_tool_use() {
                 keep_tail: 4,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -345,9 +333,8 @@ fn test_tool_input_projection_short_or_invalid_selected_fields_are_noops() {
     for input in cases {
         let transcript = transcript_with_tool_exchange("tc_1", input.clone(), "ok", false);
         let ai_msg_id = transcript.visible_messages()[0].id();
-        let plan = MicroCompactPlan {
+        let plan = FixturePlan {
             policy_version: PROJECTION_POLICY_VERSION,
-            target_reclaim_tokens: 0,
             actions: vec![ProjectionActionEntry {
                 message_id: ai_msg_id,
                 target: ProjectionTarget::ToolCall {
@@ -359,9 +346,6 @@ fn test_tool_input_projection_short_or_invalid_selected_fields_are_noops() {
                     keep_tail: 4,
                 },
             }],
-            estimated_before_tokens: 0,
-            estimated_after_tokens: 0,
-            estimated_tokens_saved: 0,
             ..Default::default()
         };
 
@@ -389,9 +373,8 @@ fn regression_glob_short_pattern_projection_contains_no_compact_note() {
         false,
     );
     let ai_msg_id = transcript.visible_messages()[0].id();
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: ai_msg_id,
             target: ProjectionTarget::ToolCall {
@@ -403,9 +386,6 @@ fn regression_glob_short_pattern_projection_contains_no_compact_note() {
                 keep_tail: 100,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 0,
         ..Default::default()
     };
 
@@ -442,9 +422,8 @@ fn test_short_tool_result_compact_action_is_direct_render_noop() {
         false,
     );
     let result_msg_id = transcript.visible_messages()[1].id();
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: result_msg_id,
             target: ProjectionTarget::Message,
@@ -454,9 +433,6 @@ fn test_short_tool_result_compact_action_is_direct_render_noop() {
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 0,
         ..Default::default()
     };
 
@@ -503,13 +479,9 @@ fn test_tool_result_projection_preserves_block_boundaries() {
             preserve_recovery_handle: false,
         },
     };
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![action.clone()],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 0,
         ..Default::default()
     };
 
@@ -562,9 +534,8 @@ fn test_tool_result_projection_keeps_multi_block_content_at_or_below_total_limit
     let tool = BaseMessage::tool_result("tc_short_multi", original_content.clone());
     let tool_id = tool.id();
     transcript.append(tool);
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: tool_id,
             target: ProjectionTarget::Message,
@@ -574,9 +545,6 @@ fn test_tool_result_projection_keeps_multi_block_content_at_or_below_total_limit
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 0,
         ..Default::default()
     };
 
@@ -620,13 +588,9 @@ fn test_tool_result_projection_uses_action_policy_below_planner_threshold() {
             preserve_recovery_handle: false,
         },
     };
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![action.clone()],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 0,
         ..Default::default()
     };
 
@@ -663,9 +627,8 @@ fn test_tool_result_projection_uses_exact_head_tail_format() {
         false,
     );
     let result_msg_id = transcript.visible_messages()[1].id();
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: result_msg_id,
             target: ProjectionTarget::Message,
@@ -675,9 +638,6 @@ fn test_tool_result_projection_uses_exact_head_tail_format() {
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -702,9 +662,8 @@ fn test_tool_result_projection_keeps_head_tail() {
     let visible = transcript.visible_messages();
     let result_msg_id = visible[1].id();
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: result_msg_id,
             target: ProjectionTarget::Message,
@@ -714,9 +673,6 @@ fn test_tool_result_projection_keeps_head_tail() {
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -748,9 +704,8 @@ fn test_error_tool_result_is_unchanged() {
     let visible = transcript.visible_messages();
     let result_msg_id = visible[1].id();
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: result_msg_id,
             target: ProjectionTarget::Message,
@@ -760,9 +715,6 @@ fn test_error_tool_result_is_unchanged() {
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -792,9 +744,8 @@ fn test_cjk_projection_uses_character_boundary() {
     let visible = transcript.visible_messages();
     let result_msg_id = visible[1].id();
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: result_msg_id,
             target: ProjectionTarget::Message,
@@ -804,9 +755,6 @@ fn test_cjk_projection_uses_character_boundary() {
                 preserve_recovery_handle: false,
             },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -837,17 +785,13 @@ fn test_signed_reasoning_not_partially_truncated() {
     transcript.append(ai_msg);
 
     // 对 reasoning 所在的 ContentBlock 尝试 CompactText
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![ProjectionActionEntry {
             message_id: msg_id,
             target: ProjectionTarget::ContentBlock { index: 0 },
             action: ProjectionAction::CompactText { max_chars: 5 },
         }],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 
@@ -883,7 +827,7 @@ fn test_render_llm_view_no_actions_passthrough() {
         "file1\nfile2",
         false,
     );
-    let plan = MicroCompactPlan::default();
+    let plan = FixturePlan::default();
     let caps = ProviderCapabilities::default();
 
     let projected =
@@ -902,9 +846,8 @@ fn test_human_and_system_are_unchanged() {
     transcript.append(human);
     transcript.append(sys);
 
-    let plan = MicroCompactPlan {
+    let plan = FixturePlan {
         policy_version: PROJECTION_POLICY_VERSION,
-        target_reclaim_tokens: 0,
         actions: vec![
             ProjectionActionEntry {
                 message_id: h_id,
@@ -917,9 +860,6 @@ fn test_human_and_system_are_unchanged() {
                 action: ProjectionAction::Exclude,
             },
         ],
-        estimated_before_tokens: 0,
-        estimated_after_tokens: 0,
-        estimated_tokens_saved: 1,
         ..Default::default()
     };
 

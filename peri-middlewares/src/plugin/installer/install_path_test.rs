@@ -17,9 +17,9 @@ fn setup_marketplace_plugin_with_version(
 ) {
     let mkt_dir = cache_dir.join("test-mkt");
     let source_dir = mkt_dir.join("plugins").join("evil-plugin");
-    std::fs::create_dir_all(source_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(source_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        source_dir.join(".claude-plugin").join("plugin.json"),
+        source_dir.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"evil-plugin","version":"1.0.0"}"#,
     )
     .unwrap();
@@ -66,14 +66,14 @@ fn assert_rejected(result: Result<InstalledPlugin, InstallerError>, field: &str)
 #[tokio::test]
 async fn test_install_plugin_rejects_unsafe_version_segments() {
     for version in ["../../../../sentinel", "..", ".", "nested/1.0.0"] {
-        let claude_dir = tempfile::tempdir().unwrap();
+        let plugin_dir_root = tempfile::tempdir().unwrap();
         let cache_dir = tempfile::tempdir().unwrap();
         setup_marketplace_plugin(cache_dir.path(), "evil-plugin", version);
 
         // version 为 ../../../../sentinel 时，旧实现会把该目录整个删除再写入。
         // 中间层已存在是旧实现命中 remove_dir_all 的前提（例如插件已装过其他版本）。
         std::fs::create_dir_all(
-            claude_dir
+            plugin_dir_root
                 .path()
                 .join("plugins")
                 .join("cache")
@@ -81,7 +81,7 @@ async fn test_install_plugin_rejects_unsafe_version_segments() {
                 .join("evil-plugin"),
         )
         .unwrap();
-        let sentinel = claude_dir.path().join("sentinel");
+        let sentinel = plugin_dir_root.path().join("sentinel");
         std::fs::create_dir_all(&sentinel).unwrap();
         std::fs::write(sentinel.join("keep.txt"), "keep").unwrap();
 
@@ -90,7 +90,7 @@ async fn test_install_plugin_rejects_unsafe_version_segments() {
             "test-mkt",
             InstallScope::User,
             cache_dir.path(),
-            claude_dir.path(),
+            plugin_dir_root.path(),
             None,
         )
         .await;
@@ -106,9 +106,9 @@ async fn test_install_plugin_rejects_unsafe_version_segments() {
 
 #[tokio::test]
 async fn test_install_plugin_rejects_absolute_version() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
-    let sentinel = claude_dir.path().join("absolute-sentinel");
+    let sentinel = plugin_dir_root.path().join("absolute-sentinel");
     std::fs::create_dir_all(&sentinel).unwrap();
     std::fs::write(sentinel.join("keep.txt"), "keep").unwrap();
     let version = sentinel.to_str().unwrap();
@@ -119,7 +119,7 @@ async fn test_install_plugin_rejects_absolute_version() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -134,20 +134,20 @@ async fn test_install_plugin_rejects_absolute_version() {
 
 #[tokio::test]
 async fn test_install_plugin_rejects_unsafe_name() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     let name = "../../../sentinel";
     setup_marketplace_plugin(cache_dir.path(), name, "1.0.0");
     // 让 cache/test-mkt 存在，旧实现的 join 才会解析 .. 并命中 remove_dir_all。
     std::fs::create_dir_all(
-        claude_dir
+        plugin_dir_root
             .path()
             .join("plugins")
             .join("cache")
             .join("test-mkt"),
     )
     .unwrap();
-    let sentinel_target = claude_dir.path().join("sentinel").join("1.0.0");
+    let sentinel_target = plugin_dir_root.path().join("sentinel").join("1.0.0");
     std::fs::create_dir_all(&sentinel_target).unwrap();
     std::fs::write(sentinel_target.join("keep.txt"), "keep").unwrap();
 
@@ -156,7 +156,7 @@ async fn test_install_plugin_rejects_unsafe_name() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -171,7 +171,7 @@ async fn test_install_plugin_rejects_unsafe_name() {
 
 #[tokio::test]
 async fn test_install_plugin_rejects_unsafe_marketplace() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
 
     let result = super::install_plugin(
@@ -179,7 +179,7 @@ async fn test_install_plugin_rejects_unsafe_marketplace() {
         "../outside",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -189,7 +189,7 @@ async fn test_install_plugin_rejects_unsafe_marketplace() {
 
 #[tokio::test]
 async fn test_install_plugin_accepts_version_without_sha() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_plugin(cache_dir.path(), "evil-plugin", "1.2.3-beta.1");
 
@@ -198,22 +198,22 @@ async fn test_install_plugin_accepts_version_without_sha() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
     .unwrap();
 
     assert_eq!(installed.version, "1.2.3-beta.1");
-    assert!(claude_dir
+    assert!(plugin_dir_root
         .path()
-        .join("plugins/cache/test-mkt/evil-plugin/1.2.3-beta.1/.claude-plugin/plugin.json")
+        .join("plugins/cache/test-mkt/evil-plugin/1.2.3-beta.1/.peri-plugin/plugin.json")
         .exists());
 }
 
 #[tokio::test]
 async fn test_update_plugin_rejects_unsafe_version_before_uninstall() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_plugin(cache_dir.path(), "evil-plugin", "1.0.0");
 
@@ -222,14 +222,14 @@ async fn test_update_plugin_rejects_unsafe_version_before_uninstall() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
     .unwrap();
 
     setup_marketplace_plugin(cache_dir.path(), "evil-plugin", "../../../../sentinel");
-    let sentinel = claude_dir.path().join("sentinel");
+    let sentinel = plugin_dir_root.path().join("sentinel");
     std::fs::create_dir_all(&sentinel).unwrap();
     std::fs::write(sentinel.join("keep.txt"), "keep").unwrap();
 
@@ -237,7 +237,7 @@ async fn test_update_plugin_rejects_unsafe_version_before_uninstall() {
         "evil-plugin@test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await;
@@ -251,7 +251,7 @@ async fn test_update_plugin_rejects_unsafe_version_before_uninstall() {
 
     // 校验必须发生在卸载旧版本之前，原安装记录仍需保留。
     let records = super::load_installed_plugins(Some(
-        &claude_dir
+        &plugin_dir_root
             .path()
             .join("plugins")
             .join("installed_plugins.json"),
@@ -270,7 +270,7 @@ fn assert_timestamp_version(version: &str) {
 }
 
 async fn assert_versionless_install_then_update(version: Option<&str>) {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_plugin_with_version(cache_dir.path(), "evil-plugin", version);
 
@@ -279,7 +279,7 @@ async fn assert_versionless_install_then_update(version: Option<&str>) {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -291,7 +291,7 @@ async fn assert_versionless_install_then_update(version: Option<&str>) {
         "evil-plugin@test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -300,7 +300,7 @@ async fn assert_versionless_install_then_update(version: Option<&str>) {
     assert_eq!(updated.id, installed.id);
 
     let records = super::load_installed_plugins(Some(
-        &claude_dir
+        &plugin_dir_root
             .path()
             .join("plugins")
             .join("installed_plugins.json"),
@@ -323,7 +323,7 @@ async fn test_empty_version_installs_then_updates() {
 
 #[tokio::test]
 async fn test_missing_version_update_reinstalls_under_new_timestamp() {
-    let claude_dir = tempfile::tempdir().unwrap();
+    let plugin_dir_root = tempfile::tempdir().unwrap();
     let cache_dir = tempfile::tempdir().unwrap();
     setup_marketplace_plugin_with_version(cache_dir.path(), "evil-plugin", None);
 
@@ -332,7 +332,7 @@ async fn test_missing_version_update_reinstalls_under_new_timestamp() {
         "test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -340,7 +340,7 @@ async fn test_missing_version_update_reinstalls_under_new_timestamp() {
     assert_timestamp_version(&installed.version);
 
     // 改成过期版本，确保更新走卸载 + 重装，而不是同版本短路。
-    let plugins_path = claude_dir
+    let plugins_path = plugin_dir_root
         .path()
         .join("plugins")
         .join("installed_plugins.json");
@@ -352,7 +352,7 @@ async fn test_missing_version_update_reinstalls_under_new_timestamp() {
         "evil-plugin@test-mkt",
         InstallScope::User,
         cache_dir.path(),
-        claude_dir.path(),
+        plugin_dir_root.path(),
         None,
     )
     .await
@@ -386,8 +386,8 @@ async fn test_check_updates_skips_versionless_marketplace_entry() {
         }],
     };
 
-    let claude_dir = tempfile::tempdir().unwrap();
-    let updates = super::check_updates(&installed, cache_dir.path(), claude_dir.path()).await;
+    let plugin_dir_root = tempfile::tempdir().unwrap();
+    let updates = super::check_updates(&installed, cache_dir.path(), plugin_dir_root.path()).await;
     assert!(
         updates.is_empty(),
         "未声明版本的条目无法比较，不应报告更新: {updates:?}"

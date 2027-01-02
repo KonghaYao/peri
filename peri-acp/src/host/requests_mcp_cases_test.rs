@@ -340,8 +340,10 @@ async fn test_available_commands_update_ui_entries_from_caps_details() {
     );
     // 基座内置仍在（注册表投影，Level1 裸名）
     assert!(
-        commands.iter().any(|c| c["name"] == "compact"),
-        "基座内置条目应保留"
+        commands
+            .iter()
+            .any(|c| c["name"] == "clear" && c["_meta"]["periKind"] == "command"),
+        "客户端面板协商后仍应保留内置 clear 命令"
     );
 }
 

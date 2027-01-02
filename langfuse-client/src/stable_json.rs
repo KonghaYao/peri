@@ -62,6 +62,12 @@ impl Stable for i32 {
     }
 }
 
+impl Stable for i64 {
+    fn stable<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(*self)
+    }
+}
+
 impl Stable for f64 {
     fn stable<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_f64(*self)

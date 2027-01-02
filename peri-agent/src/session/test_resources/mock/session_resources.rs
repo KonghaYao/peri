@@ -582,9 +582,12 @@ impl SessionResources for MockSessionResources {
         rows: &[peri_acp_types::session::MqEntry],
     ) -> SessionResourceResult<()> {
         self.ensure_writable()?;
-        // 内存后端用单把锁串行化：先落提醒，再物理删除 MQ 行；提醒按稳定 ID 幂等。
-        for reminder in reminders {
-            self.with_region(thread_id, |region| {
+        // 关闭按水位批量清理全部来源。mq_cancel 只处理用户撤回。
+        self.mq
+            .mq_receive(thread_id, Self::retained_selection(rows))
+            .await?;
+        self.with_region(thread_id, |region| {
+            for reminder in reminders {
                 if !region
                     .payloads
                     .iter()
@@ -595,11 +598,8 @@ impl SessionResources for MockSessionResources {
                         reminder: reminder.reminder.clone(),
                     });
                 }
-            });
-        }
-        for row in rows {
-            self.mq.mq_cancel(thread_id, row.id).await?;
-        }
+            }
+        });
         Ok(())
     }
 
@@ -907,7 +907,7 @@ impl SessionResources for MockSessionResources {
             .is_ok()
         {
             return Err(SessionResourceError::new(
-                SessionResourceErrorKind::Internal {
+                SessionResourceErrorKind::Unavailable {
                     detail: "injected finalize failure".into(),
                 },
             ));

@@ -25,8 +25,8 @@ struct SessionSteers {
     queued_at: HashMap<String, peri_time::Instant>,
     recovered: Vec<RecoveredInput>,
     delivered: HashSet<String>,
-    // 同一 input_id 只自动发送一次；重试沿用原 Dispatch 命令身份。
-    auto_dispatched: HashSet<String>,
+    // 已补发、正在核对旧回执或运行中追加的输入，都不能再生成自动 Dispatch。
+    auto_dispatch_blocked: HashSet<String>,
     // 仅影响待发送区展示；正式聊天气泡仍由 Delivered 确认。
     direct_submissions: HashSet<String>,
     // 已发出过至少一次请求的命令：重试据此区分首次拒绝与可能已受理的未知结果。
@@ -101,6 +101,7 @@ impl SessionSteers {
         for (input_id, state) in &terminal {
             if matches!(state, UserInputState::Delivered | UserInputState::Withdrawn) {
                 self.direct_submissions.remove(input_id);
+                self.auto_dispatch_blocked.remove(input_id);
             }
         }
         // 快照 items 出现该 ID，或终态给出 Delivered/Withdrawn，都是服务端正面
@@ -186,7 +187,7 @@ impl SteerState {
         session.snapshot = None;
         session.queued_at.clear();
         session.direct_submissions.clear();
-        session.auto_dispatched.clear();
+        session.auto_dispatch_blocked.clear();
         for recovered in &mut session.recovered {
             recovered.epoch = epoch;
         }
@@ -231,6 +232,10 @@ impl SteerState {
     }
 
     pub(crate) fn begin(&mut self, command: SteerCommand) {
+        self.begin_with_activity(command, false);
+    }
+
+    fn begin_with_activity(&mut self, command: SteerCommand, running: bool) {
         let session = self
             .sessions
             .entry(command.session_id.clone())
@@ -238,17 +243,17 @@ impl SteerState {
                 epoch: command.epoch,
                 ..SessionSteers::default()
             });
-        if let SteerCommandKind::Enqueue(input) = &command.kind
-            && session.pending.is_empty()
-            && session.direct_submissions.is_empty()
-            && session
-                .snapshot
-                .as_ref()
-                .map_or(command.session_id.is_empty(), |snapshot| {
-                    snapshot.active_request_id.is_none() && snapshot.items.is_empty()
-                })
-        {
-            session.direct_submissions.insert(input.input_id.clone());
+        if let SteerCommandKind::Enqueue(input) = &command.kind {
+            let idle = match &session.snapshot {
+                Some(queue) => queue.active_request_id.is_none() && queue.items.is_empty(),
+                None => command.session_id.is_empty(),
+            };
+            // 外部执行没有邮箱 request ID。提交时已在运行的输入不能补成 Force Steer。
+            if running {
+                session.auto_dispatch_blocked.insert(input.input_id.clone());
+            } else if idle && session.pending.is_empty() && session.direct_submissions.is_empty() {
+                session.direct_submissions.insert(input.input_id.clone());
+            }
         }
         session
             .queued_at
@@ -258,16 +263,24 @@ impl SteerState {
         session.pending.push(command);
     }
 
-    /// 为刚受理的 Enqueue 生成紧随其后的 Dispatch：Enter 与 ↑ 共用同一发送
-    /// 选择，服务端再按 loop 阶段决定打断模型还是只放行 MQ。
-    ///
-    /// 只有「这一轮的第一条」才补发送选择：接收快照没有活跃执行，且队列里
-    /// 只有它自己。执行中的后续输入必须留在 `Queued`，否则多个 Enqueue 各自
-    /// 自动 Dispatch 会一起进入下一次 Receive，合并成同一个模型请求；它们由
-    /// 工具边界或下一次 idle 按 FIFO 逐条抽取。
-    ///
-    /// 同一 `input_id` 只生成一次，且必须沿用入队时绑定的 generation；失败
-    /// 只影响这次发送选择，入队成功的待发送项仍在队列中。
+    /// Stop 也覆盖 Enqueue 尚未返回，以及已结算但尚未生成发送选择的窗口。
+    pub(crate) fn stop_pending_auto_dispatch(&mut self, session_id: &str) {
+        let Some(session) = self.sessions.get_mut(session_id) else {
+            return;
+        };
+        for command in &session.pending {
+            if let SteerCommandKind::Enqueue(input) = &command.kind {
+                session.auto_dispatch_blocked.insert(input.input_id.clone());
+            }
+        }
+        if let Some(snapshot) = &session.snapshot {
+            for item in &snapshot.items {
+                session.auto_dispatch_blocked.insert(item.input_id.clone());
+            }
+        }
+    }
+
+    /// 仅为空闲首条入队补一次发送选择。后续输入保持 Queued，避免合并进同一轮。
     pub(crate) fn begin_auto_dispatch(&mut self, source: &SteerCommand) -> Option<SteerCommand> {
         let SteerCommandKind::Enqueue(input) = &source.kind else {
             return None;
@@ -283,22 +296,12 @@ impl SteerState {
             {
                 return None;
             }
-            // 服务端可能已按 idle 调度选中或摄取这条输入；只有仍在待发的
-            // 输入才需要补一次明确的发送选择。
             let starts_turn = session.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot.active_request_id.is_none()
-                    && snapshot
-                        .items
-                        .iter()
-                        .all(|item| item.input_id == input.input_id)
-                    && snapshot.items.iter().any(|item| {
-                        item.input_id == input.input_id && item.state == UserInputState::Queued
-                    })
+                    && matches!(snapshot.items.as_slice(), [item]
+                        if item.input_id == input.input_id && item.state == UserInputState::Queued)
             });
-            if !starts_turn {
-                return None;
-            }
-            if !session.auto_dispatched.insert(input.input_id.clone()) {
+            if !starts_turn || !session.auto_dispatch_blocked.insert(input.input_id.clone()) {
                 return None;
             }
         }
@@ -326,8 +329,7 @@ impl SteerState {
             .find(|command| command.command_id == command_id)
     }
 
-    /// 把命令绑定的 generation 写回待结算命令；命令已被致命失败结算或
-    /// 会话重置时返回 `false`，调用方不得再发送该请求。
+    /// 绑定待结算命令。若命令已结算则不得重发。
     pub(crate) fn bind_command_generation(&mut self, command: &SteerCommand) -> bool {
         let Some(session) = self.sessions.get_mut(&command.session_id) else {
             return false;
@@ -339,6 +341,15 @@ impl SteerState {
         else {
             return false;
         };
+        // 重试只核对原结果，不能把 Stop 后的空闲快照当成新的发送。
+        if let SteerCommandKind::Enqueue(input) = &pending.kind
+            && (session.attempted_commands.contains(&command.command_id)
+                || session.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.active_request_id.is_some() || !snapshot.items.is_empty()
+                }))
+        {
+            session.auto_dispatch_blocked.insert(input.input_id.clone());
+        }
         pending.generation.clone_from(&command.generation);
         true
     }
@@ -363,6 +374,9 @@ impl SteerState {
                 }
                 // 旧实例结果仍展示以保留原稿；只有相同实例可重试原命令核对回执。
                 command.epoch = epoch;
+                session
+                    .attempted_commands
+                    .insert(command.command_id.clone());
                 (command.generation.as_deref() == Some(snapshot.generation.as_str()))
                     .then(|| command.clone())
             })
@@ -441,6 +455,11 @@ impl SteerState {
         if let SteerCommandKind::Enqueue(input) = &command.kind {
             // 超时/未知结果必须重新可见；明确拒绝则交给原稿恢复。
             session.direct_submissions.remove(&input.input_id);
+            if definitely_rejected {
+                session.auto_dispatch_blocked.remove(&input.input_id);
+            } else if was_pending {
+                session.auto_dispatch_blocked.insert(input.input_id.clone());
+            }
             if let Some(index) = session.unsettled.iter().position(|entry| {
                 entry.input.input_id == input.input_id && entry.command_id == command.command_id
             }) {
@@ -584,7 +603,7 @@ impl SteerState {
         let session = self.sessions.entry(session_id.to_owned()).or_default();
         let inserted = session.delivered.insert(input_id.to_owned());
         session.direct_submissions.remove(input_id);
-        session.auto_dispatched.remove(input_id);
+        session.auto_dispatch_blocked.remove(input_id);
         session
             .unsettled
             .retain(|entry| entry.input.input_id != input_id);
@@ -829,11 +848,9 @@ pub(crate) fn enqueue(
         auto_dispatch: false,
         kind: SteerCommandKind::Enqueue(input),
     };
-    {
-        let atom = STEERS.state();
-        let mut state = atom.write();
-        state.begin(command.clone());
-    }
+    let running = atoms::ACP_STATE.state().read().is_loading;
+    let atom = STEERS.state();
+    atom.write().begin_with_activity(command.clone(), running);
     if let Err(error) = send(command.clone()) {
         STEERS.state().write().reject(&command, true);
         return Err(error);

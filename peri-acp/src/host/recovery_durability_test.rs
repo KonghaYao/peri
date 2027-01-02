@@ -80,7 +80,7 @@ async fn committed_working_and_queue_recover_once_in_a_new_host() {
 ///
 /// 场景：进入时队列里已有一条 `ensure_processing` 的用户待发输入；`enter` 注入提醒后，
 /// 一次在 Receive 之前就失败的尝试把失败水位推到了提醒之后。`launch` 的 continuation
-/// 仍必须真的跑 turn（模型请求），提醒与用户输入按既有 MQ 语义被处理。
+/// 仍须发起模型请求并移交提醒。旧进程未移交的用户输入保留原 ID，等待用户重选。
 #[tokio::test]
 async fn recovery_reminder_survives_an_earlier_failed_attempt() {
     let workspace = tempfile::tempdir().unwrap();
@@ -88,7 +88,7 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
     exited.create_session().await;
     let thread_id = exited.thread_id.clone();
     exited.set_working(&thread_id).await;
-    exited
+    let pending = exited
         .queue(&thread_id)
         .enqueue(QueuedMessage::prompt(
             MessageSource::UserInput,
@@ -112,14 +112,13 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
     );
     // 失败水位是「该次尝试开始时的 MQ 水位」：一个在 Receive 之前失败的尝试
     // （例如 attach 被并发预留拒绝）会把刚注入的提醒也算作已尝试。
-    let watermark = host.queue(&thread_id).admission_watermark().await.unwrap();
-    assert!(watermark.is_some(), "提醒必须在队列中");
-    host.cfg
-        .session_manager
-        .get_session(&thread_id)
-        .expect("会话运行时仍在")
-        .activation
-        .record_failed_attempt(watermark);
+    let inputs = host.queue(&thread_id).activation_ids().await.unwrap();
+    assert!(!inputs.is_empty(), "提醒必须在队列中");
+    {
+        let runtime = host.cfg.session_manager.get_session(&thread_id).unwrap();
+        runtime.activation.admit(inputs.into());
+        runtime.activation.record_failed_attempt();
+    }
 
     recovery.launch(&report).await;
 
@@ -138,15 +137,28 @@ async fn recovery_reminder_survives_an_earlier_failed_attempt() {
         },
     )
     .await;
-    crate::host::requests::tests::recovery_tests::wait_for("用户待发输入被交付", || async {
-        host.recorded
+    host._mock.assert_async().await;
+    let queue = host.queue(&thread_id);
+    let drafts = queue
+        .query(peri_acp_types::session::MqFilter {
+            user_input_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(drafts.len(), 1, "恢复提醒不得带走旧进程的用户待发输入");
+    assert_eq!(drafts[0].id, pending.entry.id);
+    assert!(!queue.history_contains(pending.entry.id).await.unwrap());
+    assert!(
+        !host
+            .recorded
             .notifications()
             .iter()
             .any(|(method, params)| {
                 method == "peri/agent_event" && params["event"]["type"] == "user_input_delivered"
-            })
-    })
-    .await;
+            }),
+        "保留的草稿不能产生交付回执"
+    );
     assert!(
         host.recovery_rows(&thread_id).await.is_empty(),
         "失败水位不得让恢复重复注入提醒"
@@ -412,7 +424,6 @@ async fn busy_after_prepare_allows_explicit_reentry_with_the_same_reminder() {
         }
     };
     assert_eq!(request.session_id, id);
-    assert!(request.mq_steering && !request.pending_result);
     let epoch = continuation::take_continuation_for_request(
         host.sessions.lock().await.get_mut(&id).unwrap(),
         &request,
@@ -423,8 +434,6 @@ async fn busy_after_prepare_allows_explicit_reentry_with_the_same_reminder() {
         dispatch_prompt_turn(
             serde_json::json!({"sessionId": id, "message": {"role": "user", "content": []}}),
             PromptOrigin::Continuation {
-                mq_steering: request.mq_steering,
-                pending_result: request.pending_result,
                 recovery: request.recovery,
             },
             Some(epoch),

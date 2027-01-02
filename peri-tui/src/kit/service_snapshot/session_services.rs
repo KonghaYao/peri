@@ -1,7 +1,7 @@
 //! 会话服务协调器：查询 Plugin、MCP 和 Cron，并隔离各服务的本次错误。
 //!
 //! 同一 session-generation 保留 last-good；代次变化由 reset_services 清理缓存。
-//! 无可查询会话时只允许带启动提示的静态 hooks/plugins，不直接发布任何 atom。
+//! 无可查询会话时只允许带启动提示的静态 plugins，不直接发布任何 atom。
 //!
 //! 每个来源的失败只写回自己的字段：`plugin/list` 失败不证明 `cron/list` 失败，
 //! 反之亦然。Cron 另有读取阶段——空列表只有在成功快照里才表示「零项」。
@@ -12,7 +12,6 @@ use serde_json::json;
 use crate::acp_client::AcpTuiClient;
 
 pub(super) struct SessionServices {
-    pub hooks: Vec<HookSummary>,
     pub plugins: Vec<PluginSummary>,
     pub mcp_servers: Vec<McpServerSummary>,
     pub mcp: McpStatusSnapshot,
@@ -48,7 +47,6 @@ impl Default for CronObservation {
 impl Default for SessionServices {
     fn default() -> Self {
         Self {
-            hooks: Vec::new(),
             plugins: Vec::new(),
             mcp_servers: Vec::new(),
             mcp: McpStatusSnapshot {
@@ -61,7 +59,6 @@ impl Default for SessionServices {
 }
 
 pub(super) struct ServiceObservation {
-    pub hooks: Vec<HookSummary>,
     pub plugins: Vec<PluginSummary>,
     /// 会话不可用（启动、无客户端或切换中）——服务级状态，不属于任何单一来源。
     pub error: Option<String>,
@@ -202,7 +199,6 @@ impl SessionServices {
             // 能力事实的清除不在这里做：本批可能随后被提交门拒绝，而「更新时间」
             // 只能由发布决定（`commit_projection` 在成功批次通过门后按本批起始序号清除）。
             return ServiceObservation {
-                hooks: self.hooks.clone(),
                 plugins: self.plugins.clone(),
                 error: None,
                 plugin_error: errors.plugin,
@@ -217,13 +213,12 @@ impl SessionServices {
         } else {
             "service-projection-session-unavailable"
         }));
-        let (hooks, plugins) = if session_id.is_empty() {
-            (source.hooks.clone(), source.plugins.clone())
+        let plugins = if session_id.is_empty() {
+            source.plugins.clone()
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         ServiceObservation {
-            hooks,
             plugins,
             error,
             plugin_error: None,
@@ -234,7 +229,6 @@ impl SessionServices {
 
 #[derive(Deserialize)]
 struct Plugins {
-    hooks: Vec<HookSummary>,
     plugins: Vec<PluginSummary>,
 }
 
@@ -355,14 +349,6 @@ pub(super) async fn query(
     }) {
         Ok(plugins) => {
             result.plugins = plugins.plugins;
-            result.hooks = plugins
-                .hooks
-                .into_iter()
-                .map(|mut hook| {
-                    hook.event.make_ascii_lowercase();
-                    hook
-                })
-                .collect();
         }
         Err(error) => errors.plugin = Some(format!("plugin/list: {error}")),
     }
@@ -590,8 +576,6 @@ mod tests;
 use crate::kit::atoms::CronJobSummary;
 
 use crate::kit::atoms::CronProjectionPhase;
-
-use crate::kit::atoms::HookSummary;
 
 use crate::kit::atoms::McpInitPhase;
 

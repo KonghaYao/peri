@@ -5,7 +5,6 @@ use peri_acp_types::system_reminder::TrustedSystemReminder;
 use peri_acp_types::tasks::TaskTerminalDelivery;
 use sha2::{Digest, Sha256};
 
-use crate::session::async_result_mailbox::{AcceptOutcome, AsyncResultMailbox};
 use crate::session::MessageQueue;
 
 pub(crate) fn terminal_delivery_id(
@@ -27,22 +26,36 @@ pub(crate) fn terminal_delivery_id(
 
 pub(crate) struct SessionTerminalDelivery {
     queue: MessageQueue,
-    mailbox: Arc<AsyncResultMailbox>,
 }
 
 impl SessionTerminalDelivery {
-    /// 仅测试/无宿主回退：使用一次性 mailbox，不跨会话共享保护状态。
     pub(crate) fn for_queue(queue: MessageQueue) -> Arc<dyn TaskTerminalDelivery> {
-        Self::for_queue_with_mailbox(queue, Arc::new(AsyncResultMailbox::default()))
+        Arc::new(Self { queue })
     }
+}
 
-    /// 生产路径：投递责任与模型确认共用同一个会话级 owner。
-    pub(crate) fn for_queue_with_mailbox(
-        queue: MessageQueue,
-        mailbox: Arc<AsyncResultMailbox>,
-    ) -> Arc<dyn TaskTerminalDelivery> {
-        Arc::new(Self { queue, mailbox })
-    }
+pub(crate) fn block_on_delivery(
+    future: impl std::future::Future<Output = Result<(), String>> + Send,
+) -> Result<(), String> {
+    // 调用方可能是 runtime 线程（shell 监视线程不会），也可能完全没有 runtime
+    // （同步测试）。统一在独立线程的新 runtime 上等待真实提交：既不依赖调用
+    // 线程模型，也不允许先返回成功再 detached 写入。
+    //
+    // 这是同步能力面，等待期间占住调用线程。异步 owner 必须在阻塞池执行
+    // （`TaskManager::settle_completed_awaited`），或直接 await `deliver`；
+    // 不能在 Tokio worker 上调用本方法等待存储。
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                let bridge = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|error| format!("terminal delivery bridge runtime: {error}"))?;
+                bridge.block_on(future)
+            })
+            .join()
+            .map_err(|_| "terminal delivery bridge thread panicked".to_string())?
+    })
 }
 
 impl TaskTerminalDelivery for SessionTerminalDelivery {
@@ -53,25 +66,7 @@ impl TaskTerminalDelivery for SessionTerminalDelivery {
         source: MessageSource,
     ) -> Result<(), String> {
         let future = self.deliver(delivery_id, reminder, source);
-        // 调用方可能是 runtime 线程（shell 监视线程不会），也可能完全没有 runtime
-        // （同步测试）。统一在独立线程的新 runtime 上等待真实提交：既不依赖调用
-        // 线程模型，也不允许先返回成功再 detached 写入。
-        //
-        // 这是同步能力面，等待期间占住调用线程。异步 owner 必须在阻塞池执行
-        // （`TaskManager::settle_completed_awaited`），或直接 await `deliver`；
-        // 不能在 Tokio worker 上调用本方法等待存储。
-        std::thread::scope(|scope| {
-            scope
-                .spawn(move || {
-                    let bridge = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| format!("terminal delivery bridge runtime: {error}"))?;
-                    bridge.block_on(future)
-                })
-                .join()
-                .map_err(|_| "terminal delivery bridge thread panicked".to_string())?
-        })
+        block_on_delivery(future)
     }
 
     fn deliver<'a>(
@@ -81,33 +76,48 @@ impl TaskTerminalDelivery for SessionTerminalDelivery {
         source: MessageSource,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
-            // 先建立 Queued 责任，再让队列消息可见：消费者不可能看到一条
-            // “已入队但 mailbox 尚未登记”的终态通知。锁不跨 await。
-            //
-            // 已登记（包括上一次落库失败留下的 Queued）不等于已交付：落库是否成立
-            // 只由存储回答。同一稳定 ID 的重放会得到 Existing/AlreadyHandedOff，
-            // 所以每次都以存储事实为准入队，不把内存去重当成已投递。
-            let outcome = self.mailbox.accept(delivery_id, reminder, source.clone())?;
-            let enqueued = self
-                .queue
+            use peri_acp_types::session_resources::{
+                SessionResourceError, SessionResourceErrorKind,
+            };
+            use peri_acp_types::tasks::BgTaskKind;
+            // A committed reminder retains the producer identity even after
+            // its MQ envelope is gone. An old route cannot substitute a sender.
+            if [
+                BgTaskKind::Shell,
+                BgTaskKind::Agent,
+                BgTaskKind::Workflow,
+                BgTaskKind::Mcp,
+            ]
+            .iter()
+            .any(|kind| {
+                kind.reminder_source() == reminder.as_reminder().source.0
+                    && kind.completion_source() != source
+            }) {
+                return Err("conflicting terminal result identity: producer mismatch".into());
+            }
+            // Durable admission is the sole delivery acknowledgement. Reuse the
+            // same ID on a lost acknowledgement; never re-execute the task.
+            self.queue
                 .enqueue(QueuedMessage::system_reminder_with_delivery_id(
                     MessageKind::Defer,
                     source,
                     reminder.clone(),
                     delivery_id,
                 ))
-                .await;
-            match enqueued {
-                Ok(_) => Ok(()),
-                Err(error) => {
-                    // 没有可见通知就不保留接纳责任：同一 ID 的后续重试可能携带
-                    // 不同的放弃原因，fingerprint 冲突会永久阻止任务结算。
-                    if outcome == AcceptOutcome::Accepted {
-                        self.mailbox.discard_queued(delivery_id);
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    if matches!(
+                        error
+                            .downcast_ref::<SessionResourceError>()
+                            .map(SessionResourceError::kind),
+                        Some(SessionResourceErrorKind::Conflict { .. })
+                    ) {
+                        format!("conflicting terminal result identity: {error}")
+                    } else {
+                        error.to_string()
                     }
-                    Err(error.to_string())
-                }
-            }
+                })
         })
     }
 }

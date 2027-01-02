@@ -347,7 +347,7 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-hook-stop".into(),
             user_input_mailbox: None,
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -372,9 +372,7 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
             publisher: Arc::new(NoopPublisher),
             stage_build,
             store_llm: Arc::new(|_| {}),
-            cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
             plugin_guidance: Vec::new(),
         },
     )
@@ -392,18 +390,46 @@ async fn main_executor_hook_stop_finishes_done_without_panic() {
 /// 现在必须返回失败终态，并把本次 attempt 记为 Failed。
 #[tokio::test]
 async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
+    check_failed_admission(Vec::new(), "Initial prompt could not be admitted").await;
+}
+
+#[tokio::test]
+async fn failed_plugin_guidance_withdraws_only_its_direct_prompt() {
+    check_failed_admission(
+        vec!["use the selected plugin".into()],
+        "Plugin guidance could not be admitted",
+    )
+    .await;
+}
+
+async fn check_failed_admission(plugin_guidance: Vec<String>, expected_failure: &str) {
     use crate::session::test_resources::mock::MockSessionResources;
-    use peri_acp_types::session::{MessageQueue, SessionInbox};
+    use peri_acp_types::session::{MessageSource, QueuedMessage};
 
     let resources = MockSessionResources::new();
-    resources.fail_mq_enqueues();
-    let queue = MessageQueue::bind(resources, "main-enqueue-failed".into());
+    let queue = MessageQueue::bind(resources.clone(), "main-enqueue-failed".into());
     let inbox = Arc::new(SessionInbox::new(Arc::new(queue.clone())));
     let mailbox = UserInputMailbox::new("main-enqueue-failed".into(), inbox, Arc::new(|_| {}));
     mailbox
         .attach_external_attempt_sync(CancellationToken::new(), false)
         .expect("the attach external attempt sync fixture result is required for this assertion");
     let ticket = mailbox.active_run_ticket().expect("attempt attached");
+
+    let independent = if plugin_guidance.is_empty() {
+        resources.fail_mq_enqueues();
+        None
+    } else {
+        let other = queue
+            .enqueue_sent(QueuedMessage::prompt(
+                MessageSource::UserInput,
+                crate::messages::BaseMessage::human("independent prompt"),
+            ))
+            .await
+            .unwrap();
+        // 放行直发指令，插件指引落库后丢失回执。
+        resources.fail_mq_enqueue_uncertain_after_write(1);
+        Some(other.entry.id)
+    };
 
     let queue_for_build = queue.clone();
     let stage_build: crate::session::exec::executor_helpers::v2_execute::StageBuildFn = Arc::new(
@@ -452,7 +478,7 @@ async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-enqueue-failed".into(),
             user_input_mailbox: Some(mailbox.clone()),
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -477,23 +503,27 @@ async fn main_executor_fails_when_initial_prompt_cannot_be_admitted() {
             publisher: Arc::new(NoopPublisher),
             stage_build,
             store_llm: Arc::new(|_| {}),
-            cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
-            plugin_guidance: Vec::new(),
+            plugin_guidance,
         },
     )
     .await;
 
-    assert!(!outcome.ok, "初始指令未接纳时不得报告成功");
+    assert!(!outcome.ok, "准入失败时不得报告成功");
     let failure = outcome.failure.expect("必须给出失败原因");
     assert!(
-        failure
-            .public_message
-            .contains("Initial prompt could not be admitted"),
-        "失败原因应指认初始指令入队失败: {}",
+        failure.public_message.contains(expected_failure),
+        "失败原因应指认入队失败的消息: {}",
         failure.public_message
     );
+    if let Some(id) = independent {
+        let remaining = queue.snapshot().await.unwrap();
+        assert_eq!(remaining.len(), 2, "两条用户输入均应保留，指引已清理");
+        assert!(remaining
+            .iter()
+            .all(|item| item.source == MessageSource::UserInput));
+        assert_eq!(queue.activation_ids().await.unwrap(), [id]);
+    }
     assert_eq!(
         mailbox.recorded_attempt_outcome(&ticket),
         Some(crate::session::user_input_mailbox::UserInputAttemptOutcome::Failed),
@@ -596,7 +626,7 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
         crate::session::exec::executor_helpers::v2_execute::V2ExecuteRequest {
             session_id: "main-context-usage".into(),
             user_input_mailbox: None,
-            async_result_mailbox: None,
+
             cwd: "/tmp".into(),
             cancel: CancellationToken::new(),
             session_resources: None,
@@ -621,9 +651,7 @@ async fn prompt_result_reports_real_context_usage_after_one_turn() {
             publisher: Arc::new(NoopPublisher),
             stage_build,
             store_llm: Arc::new(|_| {}),
-            cancel_cascade: Arc::new(|_| {}),
             forwarder_launcher: draining_forwarder(),
-            continuation_notify: None,
             plugin_guidance: Vec::new(),
         },
     )

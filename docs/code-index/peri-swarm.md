@@ -137,6 +137,9 @@ Automation 的定时触发与投递租约由 `scheduler/` 独立负责。
 
 ## 执行运行时（actor）
 
+- `actor/runtime/tasks.rs` 读取宿主的未结项数量及 `retained` 标志。`actor/service/retirement.rs` 在空闲回收前复查；成功确认空闲后短期租约复用结果，探测失败不合成 `pendingBackground=1`，在重试预算内独立阻断并指数退避，连续失败达上限后升级关闭/刷新宿主。任务数为零时，仍需保留存在在线收件责任或无法确认可关闭的实例。
+- `actor/reader/frames.rs` 把本轮完成文本交给 `actor/reader/append.rs`。存储暂时不可用时按会话和原序号读回，逐行核对相同输出。确认未写入才按原身份补投一次。读取失败、内容冲突或无法证实成功时保留明确错误。回归用例见 `actor/reader_broadcast_test.rs`。
+
 - `bootstrap/modes.rs` 显式选择 `actor/runtime/capabilities.rs` 中的部署策略。启动和重附着共用 `actor/runtime/host_open.rs`。Cron 活动查询参与 `actor/service/retirement.rs` 的 Mini 空闲退役检查。
 - `actor/runtime/incoming.rs` 接收宿主请求，`domain/elicitation.rs` 约束 AskUserQuestion 表单与回复。标准 `session/update` 的 running / idle 由 `actor/projection.rs` 匹配根会话、执行身份和回合。
 
@@ -239,7 +242,7 @@ Cluster 允许多副本，跳过这把独占锁。
 | 池侧读取 per-server 策略（`configs` 是唯一合并事实） | [`peri-middlewares/src/mcp/client/queries.rs`](../../peri-middlewares/src/mcp/client/queries.rs) |
 | `allowed_tools` 形状与语义的**唯一**解析权威（含 `read_only_unavailable`） | [`peri-acp-types/src/mcp_tool_policy.rs`](../../peri-acp-types/src/mcp_tool_policy.rs) |
 | 能力协商名：`peri.tokenStats`、`peri.usageCoverage`、`peri.eventSchema: 2` 与 `tokensReported` 消费规则 | [`peri-acp-types/src/peri_caps.rs`](../../peri-acp-types/src/peri_caps.rs) |
-| ACP `session/bg-tasks` → Swarm 空闲退役：ACP 返回宿主未结算任务，Swarm 只在缓存的 `pendingTasks` 非零时探测；探测结果不得覆盖更新的 turn 快照，停止未确认不得报告为成功（ARC-HOST-SHUTDOWN-001） | [`peri-acp/src/host/requests/session_lifecycle.rs`](../../peri-acp/src/host/requests/session_lifecycle.rs)、[`peri-swarm/src/actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs) |
+| ACP `session/bg-tasks` → Swarm 空闲退役。在线宿主即使上轮 `pendingTasks` 为零也要复查。ACP 用 `unsettled` 报告活动任务数，`retained` 还覆盖任务树取消清理、在途投递和在线收件。探测失败保留宿主，旧探测不得覆盖更新的 turn 快照（ARC-HOST-SHUTDOWN-001） | [`peri-acp/src/host/requests/session_tasks.rs`](../../peri-acp/src/host/requests/session_tasks.rs)、[`peri-swarm/src/actor/service/retirement.rs`](../../peri-swarm/src/actor/service/retirement.rs) |
 | `usage_update._meta` 数值样本与 `tokensReported=false` 收据的发送点 | [`peri-acp/src/event/mapper.rs`](../../peri-acp/src/event/mapper.rs) |
 | 会话库 facade / 关闭权（`SessionResources`） | [`peri-acp-types/src/session_resources/session_resources.rs`](../../peri-acp-types/src/session_resources/session_resources.rs) |
 

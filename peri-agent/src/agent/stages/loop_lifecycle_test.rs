@@ -113,9 +113,9 @@ async fn test_e2e_final_answer_no_tools() {
     assert!(matches!(visible[1], BaseMessage::Ai { .. }));
 }
 
-/// [回归测试] loading 期间排队的两个 prompt 在后台任务仍活跃时逐条驱动真实 loop。
+/// 收尾时保留已排队的普通输入，交给 Runtime 调度下一次执行。
 #[tokio::test]
-async fn test_run_react_loop_idle_dispatches_queued_prompts_one_at_a_time() {
+async fn test_run_react_loop_returns_queued_prompts_to_runtime() {
     use crate::session::user_input_mailbox::UserInputMailbox;
     use peri_acp_types::session::{EnqueueUserInputRequest, SessionInbox, UserInputState};
     struct PausedFirstAnswerLLM {
@@ -163,11 +163,6 @@ async fn test_run_react_loop_idle_dispatches_queued_prompts_one_at_a_time() {
         seen: seen.clone(),
     });
     context.session.user_input_mailbox = Some(mailbox.clone());
-    context.async_ctx.idle_wait_enabled = true;
-    context.async_ctx.idle_should_wait = Some({
-        let seen = seen.clone();
-        Arc::new(move || seen.lock().len() < 3)
-    });
     let (bus, mut handles) = crate::agent::events_v2::EventBus::new(Default::default());
     context.runtime.event_bus = Arc::new(bus);
     context.session.queue.push_sync(QueuedMessage::prompt(
@@ -203,36 +198,25 @@ async fn test_run_react_loop_idle_dispatches_queued_prompts_one_at_a_time() {
     resume.notify_one();
     let result = tokio::time::timeout(std::time::Duration::from_secs(1), task)
         .await
-        .expect("已有队列必须在 idle 自动继续，无需再次提交或等待后台结果")
+        .expect("已有队列必须在收尾时 自动继续，无需再次提交或等待后台结果")
         .expect("the expect fixture result is required for this assertion");
     assert!(matches!(result, LoopResult::Completed));
+    assert_eq!(*seen.lock(), vec![vec!["初始任务"]]);
     assert_eq!(
-        *seen.lock(),
-        vec![
-            vec!["初始任务"],
-            vec!["初始任务", "A"],
-            vec!["初始任务", "A", "B"]
-        ],
-        "每次进入 idle 只交接 FIFO 队首"
+        mailbox
+            .snapshot_sync()
+            .items
+            .iter()
+            .map(|item| item.input_id.clone())
+            .collect::<Vec<_>>(),
+        input_ids
     );
-    assert!(mailbox.snapshot_sync().items.is_empty());
-    let mut delivered = Vec::new();
     while let Ok(event) = handles.render_rx.try_recv() {
-        assert!(
-            !matches!(
-                event,
-                crate::agent::events_v2::RenderEvent::AttemptSuspended { .. }
-            ),
-            "已有可执行 prompt 时不发布虚假的挂起状态"
-        );
-        if let crate::agent::events_v2::RenderEvent::UserInputDelivered { input_id, .. } = event {
-            delivered.push(input_id);
-        }
+        assert!(!matches!(
+            event,
+            crate::agent::events_v2::RenderEvent::UserInputDelivered { .. }
+        ));
     }
-    assert_eq!(
-        delivered, input_ids,
-        "聊天投递事件按稳定输入 ID 顺序发射且无重复"
-    );
 }
 
 /// [回归测试] Act 工具批次中放行的立即发送不取消执行；下一次 Receive 在
@@ -268,6 +252,13 @@ async fn test_enter_dispatch_during_tool_batch_does_not_cancel_the_batch() {
     assert_tool_boundary_steer(0, false, SteerMode::Enter).await;
 }
 
+#[tokio::test]
+async fn older_draft_selected_during_last_act_is_not_delivered_without_a_reason() {
+    for direct in [false, true] {
+        assert_tool_boundary_steer(0, false, SteerMode::AtLimit { direct }).await;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SteerMode {
     /// 普通入队后显式发送。
@@ -276,6 +267,8 @@ enum SteerMode {
     Boundary,
     /// Enter：按 toolBoundary 入队并立即发送。
     Enter,
+    /// 已有的待发输入在最后一次工具调用期间才获准发送。
+    AtLimit { direct: bool },
 }
 
 async fn assert_tool_boundary_steer(
@@ -284,7 +277,7 @@ async fn assert_tool_boundary_steer(
     mode: SteerMode,
 ) {
     use crate::agent::react::{Reasoning, ToolCall};
-    use crate::middleware::{capabilities::BeforeModelState, Middleware, MiddlewareChain};
+    use crate::middleware::{capabilities::CatalogState, Middleware, MiddlewareChain};
     use crate::session::tool_catalog::SessionToolCatalog;
     use crate::session::user_input_mailbox::UserInputMailbox;
     use crate::tools::BaseTool;
@@ -306,9 +299,9 @@ async fn assert_tool_boundary_steer(
         fn name(&self) -> &str {
             "pause-second-request"
         }
-        async fn before_model(
+        async fn before_reason_catalog(
             &self,
-            _: &mut dyn BeforeModelState,
+            _: &mut dyn CatalogState,
         ) -> crate::error::AgentResult<()> {
             if self.hooks.fetch_add(1, Ordering::SeqCst) == 1 {
                 self.entered.notify_one();
@@ -432,6 +425,63 @@ async fn assert_tool_boundary_steer(
         BaseMessage::human("初始任务"),
     ));
 
+    if let SteerMode::AtLimit { direct } = mode {
+        use crate::session::user_input_mailbox::UserInputAttemptOutcome;
+
+        let id = crate::messages::MessageId::default();
+        let input_id = id.as_uuid().to_string();
+        let draft = EnqueueUserInputRequest {
+            session_id: "session".into(),
+            generation: mailbox.generation().into(),
+            command_id: "enqueue-old-draft".into(),
+            input_id: input_id.clone(),
+            content: MessageContent::text("late selection"),
+            original_draft: "late selection".into(),
+            plugin_selections: Vec::new(),
+        };
+        let receipt = mailbox.enqueue(&draft).await.unwrap();
+        assert_eq!(receipt.results[0].state, UserInputState::Queued);
+        let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 1));
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+            .await
+            .expect("last tool started");
+        let send = DispatchUserInputsRequest {
+            session_id: draft.session_id,
+            generation: draft.generation,
+            command_id: "select-during-last-act".into(),
+            input_ids: vec![input_id.clone()],
+        };
+        if direct {
+            mailbox.dispatch_non_interrupting(&send).await.unwrap();
+        } else {
+            mailbox.dispatch(&send).await.unwrap();
+        }
+        release.notify_one();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            result,
+            LoopResult::Error(crate::error::AgentError::MaxIterationsExceeded(1))
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(session.transcript().read().get(id).is_none());
+        assert_eq!(session.queue().activation_ids().await.unwrap(), [id]);
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Failed)
+            .await;
+        assert!(mailbox.pending_delivery_notifications().is_empty());
+        let pending = mailbox.snapshot().await.items;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].input_id, input_id);
+        assert_eq!(mailbox.reserve_run().is_some(), direct);
+        if !direct {
+            assert_eq!(pending[0].state, UserInputState::Queued);
+            assert!(session.queue().activation_ids().await.unwrap().is_empty());
+        }
+        return;
+    }
     let task = tokio::spawn(crate::agent::stages::run_react_loop(context, 2));
     tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
         .await
@@ -682,53 +732,4 @@ async fn test_e2e_empty_queue_completes_immediately() {
         transcript.is_empty(),
         "expected empty transcript on immediate exit"
     );
-}
-
-#[tokio::test]
-async fn idle_suspension_waits_for_render_capacity() {
-    use crate::agent::events_v2::{EventBus, EventBusConfig, RenderEvent};
-    let mut context = make_stage_context();
-    let (bus, mut handles) = EventBus::new(EventBusConfig {
-        render_capacity: 1,
-        ..Default::default()
-    });
-    let bus = Arc::new(bus);
-    context.runtime.event_bus = bus.clone();
-    context.async_ctx.idle_wait_enabled = true;
-    context.async_ctx.idle_should_wait = Some(Arc::new(|| true));
-    let cancel = context.session.turn.cancel_token.clone();
-    bus.emit_render(RenderEvent::AttemptSuspended {
-        attempt_id: context.attempt_id().clone(),
-        agent_id: context.session.agent_id,
-    });
-    let running = crate::agent::stages::run_react_loop(context, 1);
-    tokio::pin!(running);
-    assert!(
-        std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(running.as_mut(), cx).is_pending())
-        })
-        .await
-    );
-    assert!(!bus.health().dirty);
-    handles
-        .render_rx
-        .recv()
-        .await
-        .expect("handles render rx producer must deliver the expected test event before closing");
-    assert!(
-        std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(running.as_mut(), cx).is_pending())
-        })
-        .await
-    );
-    assert!(matches!(
-        handles.try_render(),
-        Some(RenderEvent::AttemptSuspended { .. })
-    ));
-    assert!(!bus.health().dirty);
-    cancel.cancel();
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), running)
-        .await
-        .expect("the timeout fixture result is required for this assertion");
-    assert!(matches!(result, LoopResult::Interrupted));
 }

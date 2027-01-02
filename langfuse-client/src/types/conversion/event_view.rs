@@ -148,15 +148,26 @@ pub(crate) fn append_common_obs_attrs(
     Ok(())
 }
 
-/// 观测等级映射为 OTLP 状态：只有 Error 带 `code=2` 与可选消息。
-pub(crate) fn build_status<'event>(
+/// Langfuse 保留全部等级和消息；只有 ERROR 对应 OTLP 错误状态。
+pub(crate) fn end_observation(
+    sink: &mut OtlpSink<'_>,
     level: Option<&ObservationLevel>,
-    status_message: Option<&'event str>,
-) -> SpanStatus<'event> {
-    match level {
-        Some(ObservationLevel::Error) => SpanStatus::Error {
-            message: status_message,
-        },
-        _ => SpanStatus::Default,
+    status_message: Option<&str>,
+) -> Result<(), LangfuseError> {
+    let (name, status) = match level {
+        Some(ObservationLevel::Debug) => ("DEBUG", SpanStatus::Default),
+        Some(ObservationLevel::Warning) => ("WARNING", SpanStatus::Default),
+        Some(ObservationLevel::Error) => (
+            "ERROR",
+            SpanStatus::Error {
+                message: status_message,
+            },
+        ),
+        Some(ObservationLevel::Default) | None => ("DEFAULT", SpanStatus::Default),
+    };
+    sink.attr_str("langfuse.observation.level", name)?;
+    if let Some(message) = status_message {
+        sink.attr_str("langfuse.observation.status_message", message)?;
     }
+    sink.end_span(status)
 }

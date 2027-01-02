@@ -405,6 +405,8 @@ impl AcpTuiClient {
                                 AcpNotification::AgentDone {
                                     session_id,
                                     stop_reason,
+                                    pending_continuation: params["_meta"]["peri.pendingContinuation"]
+                                        == true,
                                     request_id,
                                 },
                             );

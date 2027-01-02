@@ -9,7 +9,7 @@
 //! 错误——技能内容与目录现在都经 MCP 侧，见 `crate::mcp::skill_discovery_test`
 //! 与 `peri-acp` 的会话端到端用例。
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::r#trait::Middleware;
 use tempfile;
 
@@ -273,8 +273,8 @@ async fn without_registry_cache_and_contribution_stay_empty() {
     // 读取 registry，未装配 ⇒ 目录不可用的稳定错误（见 tools_test）。
     let dir = tempfile::tempdir().unwrap();
     let mw = SkillsMiddleware::new();
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     assert!(mw.mcp_registry.is_none());
     assert!(contribution(&mw).is_none());
@@ -301,7 +301,7 @@ async fn tool_face_catalog(mw: &SkillsMiddleware) -> Vec<String> {
         .collect()
 }
 
-/// M8：工具面按调用时的 registry 投影工作——`before_agent` 只维护 prompt
+/// M8：工具面按调用时的 registry 投影工作——`before_reason_catalog` 只维护 prompt
 /// 贡献，不再把目录复制进任何中间缓存（避免「空投影 → None」的歧义）。
 #[tokio::test]
 async fn tool_face_reads_registry_projection_at_call_time() {
@@ -328,7 +328,7 @@ async fn tool_face_reflects_catalog_changes() {
     assert_eq!(
         tool_face_catalog(&mw).await,
         vec!["mcp__demo__beta"],
-        "工具面必须反映调用时投影，不依赖 before_agent 副本"
+        "工具面必须反映调用时投影，不依赖 before_reason_catalog 副本"
     );
 }
 
@@ -351,8 +351,8 @@ async fn unfrozen_contribution_uses_system_origins_only() {
     reg.mark_system_origins(&["workspace".to_string()]);
 
     let mw = SkillsMiddleware::new().with_mcp_registry(Some(Arc::clone(&reg)));
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let content = contribution(&mw).unwrap();
     assert!(
@@ -377,11 +377,28 @@ async fn frozen_summary_wins_over_current_projection() {
     let mw = SkillsMiddleware::new()
         .with_mcp_registry(Some(reg))
         .with_frozen_summary("FROZEN CATALOG".to_string());
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    mw.before_agent(&mut state).await.unwrap();
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    mw.before_reason_catalog(&mut state).await.unwrap();
 
     let content = contribution(&mw).unwrap();
     assert_eq!(content, "FROZEN CATALOG");
+}
+
+#[tokio::test]
+async fn frozen_empty_summary_stays_empty_across_catalog_refreshes() {
+    let reg = registry_with(
+        "workspace",
+        vec![fake_skill("workspace", "project", "late")],
+    );
+    reg.mark_system_origins(&["workspace".to_string()]);
+    let mw = SkillsMiddleware::new()
+        .with_mcp_registry(Some(reg))
+        .with_frozen_summary(String::new());
+    let mut state = TestAgentState::new("/tmp");
+    for _ in 0..2 {
+        mw.before_reason_catalog(&mut state).await.unwrap();
+        assert!(contribution(&mw).is_none());
+    }
 }
 
 // ─── 工具面与段落声明 ────────────────────────────────────────────────────
@@ -488,7 +505,7 @@ fn discovery_protocol_describes_mcp_sources_without_local_paths() {
 }
 
 #[test]
-fn resume_with_restricted_skills_preserves_frozen_identity_and_rejects_ambiguous_overrides() {
+fn resume_with_restricted_skills_preserves_frozen_identity_and_degrades_unmatched_override() {
     use peri_acp_types::meta_harness::{sections, MetaHarnessState};
     use peri_acp_types::skills::SkillToolAccess;
 
@@ -532,14 +549,19 @@ fn resume_with_restricted_skills_preserves_frozen_identity_and_rejects_ambiguous
         sections::SKILLS.id.into(),
         "private skill at {{cwd}}".into(),
     );
-    assert!(SkillsMiddleware::project_resumed_identity(
-        "frozen persona\n\nprivate skill at /workspace",
-        Some(SkillToolAccess::Full),
-        Some(&frozen),
-        SkillToolAccess::None,
-        None,
-    )
-    .is_err());
+    // 模板渲染结果无法定位时降级：保留 identity 原文并按 recorded ceiling 投影。
+    let identity = "frozen persona\n\nprivate skill at /workspace";
+    assert_eq!(
+        SkillsMiddleware::project_resumed_identity(
+            identity,
+            Some(SkillToolAccess::Full),
+            Some(&frozen),
+            SkillToolAccess::None,
+            None,
+        )
+        .unwrap(),
+        (identity.to_owned(), SkillToolAccess::None)
+    );
 }
 
 #[test]
@@ -690,14 +712,29 @@ fn historical_custom_skills_need_a_recorded_ceiling() {
     }
 
     let malformed = format!("frozen persona\n\n{custom}\n\n{custom}");
-    assert!(SkillsMiddleware::project_resumed_identity(
-        &malformed,
-        Some(SkillToolAccess::Full),
-        Some(&frozen),
-        SkillToolAccess::Full,
-        None,
-    )
-    .is_err());
+    // 无法唯一定位段落的旧 identity 降级保留，不永久拒绝恢复。
+    assert_eq!(
+        SkillsMiddleware::project_resumed_identity(
+            &malformed,
+            Some(SkillToolAccess::Full),
+            Some(&frozen),
+            SkillToolAccess::Full,
+            None,
+        )
+        .unwrap(),
+        (malformed.clone(), SkillToolAccess::Full)
+    );
+    assert_eq!(
+        SkillsMiddleware::project_resumed_identity(
+            &malformed,
+            None,
+            Some(&frozen),
+            SkillToolAccess::Full,
+            None,
+        )
+        .unwrap(),
+        (malformed, SkillToolAccess::None)
+    );
 }
 
 #[test]
@@ -743,10 +780,97 @@ fn modern_rendered_skills_override_resumes_with_full_or_restricted_access() {
     assert!(restricted.ends_with("\n\nlanguage"));
     assert!(restricted.contains("DiscoverSkillsTool"));
     assert!(!restricted.contains(rendered));
-    assert!(project(&format!("{identity}\n\n{rendered}"), SkillToolAccess::Full).is_err());
-    assert!(project(
-        &identity.replace("/workspace/child", "/wrong"),
-        SkillToolAccess::Full
-    )
-    .is_err());
+    // 重复/无法匹配的旧模板降级保留 identity，并按 recorded ceiling 投影。
+    let duplicated = format!("{identity}\n\n{rendered}");
+    assert_eq!(
+        project(&duplicated, SkillToolAccess::Full).unwrap(),
+        (duplicated, SkillToolAccess::Full)
+    );
+    let mismatched = identity.replace("/workspace/child", "/wrong");
+    assert_eq!(
+        project(&mismatched, SkillToolAccess::Full).unwrap(),
+        (mismatched, SkillToolAccess::Full)
+    );
+}
+
+#[test]
+fn frozen_summary_restricted_access_strips_only_unsupported_tool_lines() {
+    let summary =
+        "Intro line\nUse DiscoverSkillsTool to list skills.\nCustom note stays\nMore guidance";
+    let mw = SkillsMiddleware::new().with_frozen_summary(summary.to_string());
+    mw.set_prompt_access(SkillToolAccess::LoadOnly);
+    let content = contribution(&mw).expect("summary contribution");
+    assert!(content.contains("Intro line"), "{content}");
+    assert!(content.contains("Custom note stays"), "{content}");
+    assert!(content.contains("More guidance"), "{content}");
+    assert!(!content.contains("DiscoverSkillsTool"), "{content}");
+
+    let discover_summary = "Intro line\nUse SkillTool(name) to load skills.\nCustom note stays";
+    let mw = SkillsMiddleware::new().with_frozen_summary(discover_summary.to_string());
+    mw.set_prompt_access(SkillToolAccess::DiscoverOnly);
+    let content = contribution(&mw).expect("summary contribution");
+    assert!(content.contains("Intro line"), "{content}");
+    assert!(content.contains("Custom note stays"), "{content}");
+    assert!(!content.contains("Use SkillTool"), "{content}");
+}
+
+fn registry_with_failed_server(server: &str) -> Arc<McpSkillRegistry> {
+    use peri_acp_types::mcp_skills::{HandleToken, McpSkillRegistry};
+    let reg = Arc::new(McpSkillRegistry::new());
+    let handle: HandleToken = Arc::new(server.to_string());
+    reg.mark_discovery_started(server, handle.clone());
+    reg.mark_discovery_failed(server, handle);
+    reg
+}
+
+#[test]
+fn failed_provider_does_not_append_blocking_prompt_when_summary_exists() {
+    let reg = registry_with_failed_server("broken");
+    let mw = SkillsMiddleware::new()
+        .with_mcp_registry(Some(reg))
+        .with_frozen_summary("FROZEN CATALOG".to_string());
+    mw.set_prompt_access(SkillToolAccess::Full);
+    let content = contribution(&mw).expect("frozen summary");
+    assert_eq!(content, "FROZEN CATALOG");
+}
+
+#[test]
+fn failed_catalog_prompt_is_shown_only_without_available_skills_and_clears_on_success() {
+    use peri_acp_types::mcp_skills::HandleToken;
+    let reg = registry_with_failed_server("broken");
+    reg.mark_system_origins(&["broken".to_string()]);
+    let mw = SkillsMiddleware::new().with_mcp_registry(Some(Arc::clone(&reg)));
+    mw.set_prompt_access(SkillToolAccess::Full);
+
+    let failed = contribution(&mw).expect("failure notice only when no skills are available");
+    assert!(failed.contains("could not be read"), "{failed}");
+    assert!(
+        failed.contains("Keep skill-dependent work blocked"),
+        "{failed}"
+    );
+
+    // 另一台 server 成功发现技能后，可用技能存在，不再注入全局阻塞提示。
+    let good_handle: HandleToken = Arc::new("workspace".to_string());
+    reg.mark_discovery_started("workspace", good_handle.clone());
+    reg.mark_discovery_completed(
+        "workspace",
+        good_handle,
+        vec![fake_skill("workspace", "user", "ok")],
+    );
+    reg.mark_system_origins(&["broken".to_string(), "workspace".to_string()]);
+    let available = contribution(&mw).expect("catalog summary");
+    assert!(available.contains("mcp__workspace__ok"), "{available}");
+    assert!(!available.contains("could not be read"), "{available}");
+
+    // 失败来源重试成功：失败状态清除，提示消失并投影新目录。
+    let retry_handle: HandleToken = Arc::new("retry".to_string());
+    reg.mark_discovery_started("broken", retry_handle.clone());
+    reg.mark_discovery_completed(
+        "broken",
+        retry_handle,
+        vec![fake_skill("broken", "user", "recovered")],
+    );
+    let recovered = contribution(&mw).expect("recovered summary");
+    assert!(recovered.contains("mcp__broken__recovered"), "{recovered}");
+    assert!(!recovered.contains("could not be read"), "{recovered}");
 }

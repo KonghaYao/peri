@@ -129,15 +129,14 @@ struct RivetHandoff {
 impl crate::actor::service::handoff::TurnHandoff for RivetHandoff {
     fn hand_off(&self, job: crate::actor::service::turn_job::TurnJob) {
         // 在 action 返回前取得保活，消除受理结束到 turn 首次被 poll 的窗口。
-        let awake = self.ctx.keep_awake_region();
-        self.ctx.wait_until(async move {
-            let _awake = awake;
-            job.run().await;
-        });
+        let job = job.with_host_lease(self.ctx.keep_awake_region());
+        self.ctx.wait_until(job.run());
     }
 
     async fn run(&self, job: crate::actor::service::turn_job::TurnJob) -> Result<(), SwarmError> {
-        job.run_inline().await
+        job.with_host_lease(self.ctx.keep_awake_region())
+            .run_inline()
+            .await
     }
 }
 

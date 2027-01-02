@@ -210,7 +210,7 @@ async fn test_session_creation_does_not_scan_disk_for_skill_commands() {
     );
     // 内置命令照常注册（命令面本身可用）。
     assert_eq!(
-        reg.resolve("/compact").unwrap().entry.kind,
+        reg.resolve("/clear").unwrap().entry.kind,
         CommandEntryKind::Command
     );
 }
@@ -240,9 +240,9 @@ async fn test_session_creation_register_order_builtin_then_plugin() {
     mgr.ensure_session("s1", tmp.path().to_str().unwrap());
 
     let reg = mgr.command_registry_for("s1").expect("session 注册表存在");
-    // 内置（core:compact）与插件（plugin:ecc:deploy）共存。
+    // 内置（core:clear）与插件（plugin:ecc:deploy）共存。
     assert_eq!(
-        reg.resolve("/compact").unwrap().entry.kind,
+        reg.resolve("/clear").unwrap().entry.kind,
         CommandEntryKind::Command
     );
     assert_eq!(
@@ -251,8 +251,8 @@ async fn test_session_creation_register_order_builtin_then_plugin() {
     );
 }
 
-/// F6 冲突裁决（registry 层，不依赖磁盘）：内置 compact 先注册 → 同名
-/// `core:compact` 技能条目被纯拒绝，注册表保持内置条目（不覆盖、不静默）。
+/// F6 冲突裁决（registry 层，不依赖磁盘）：内置 clear 先注册 → 同名
+/// `core:clear` 技能条目被纯拒绝，注册表保持内置条目（不覆盖、不静默）。
 #[tokio::test]
 async fn test_builtin_command_wins_over_same_name_skill_projection() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -264,7 +264,7 @@ async fn test_builtin_command_wins_over_same_name_skill_projection() {
     let (removed, added) = reg.reconcile(
         &[],
         vec![RouteEntry {
-            fullname: "core:compact".into(),
+            fullname: "core:clear".into(),
             aliases: vec![],
             description: "same-name skill".into(),
             kind: CommandEntryKind::Skill,
@@ -284,22 +284,22 @@ async fn test_builtin_command_wins_over_same_name_skill_projection() {
     );
 
     let snap = reg.snapshot();
-    let compact = snap
+    let builtin = snap
         .iter()
-        .find(|e| e.fullname == "core:compact")
-        .expect("内置 core:compact 存在");
+        .find(|e| e.fullname == "core:clear")
+        .expect("内置 core:clear 存在");
     assert_eq!(
-        compact.kind,
+        builtin.kind,
         CommandEntryKind::Command,
         "注册表保持内置条目"
     );
     assert!(
         !snap
             .iter()
-            .any(|e| e.fullname == "core:compact" && e.kind == CommandEntryKind::Skill),
-        "Skill 形态的 core:compact 不得存在（不覆盖）"
+            .any(|e| e.fullname == "core:clear" && e.kind == CommandEntryKind::Skill),
+        "Skill 形态的 core:clear 不得存在（不覆盖）"
     );
-    let resolved = reg.resolve("/compact").expect("裸名命中内置");
+    let resolved = reg.resolve("/clear").expect("裸名命中内置");
     assert_eq!(resolved.entry.kind, CommandEntryKind::Command);
 }
 

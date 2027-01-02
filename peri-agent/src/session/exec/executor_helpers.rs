@@ -20,16 +20,13 @@
 //! - stage 装配经注入的 `StageBuildFn`（ACP 侧从 `SessionContext` 投影
 //!   `StageBuildInput` 并补齐注入面）；Langfuse tracer 由 ACP 闭包捕获，
 //!   本模块不触碰观测实现
-//! - cancel cascade 经注入的 `cancel_cascade` 闭包（ACP 侧 `SessionManager`）
 //!
 //! # Cancel 语义保持
 //!
 //! - `intercept_immediate_command` 显式优先处理 cancel；compact 已确认提交时
 //!   恢复 durable history，提交结果不确定时返回 Internal 并要求冷恢复。
 //!   命令返回路径均发送 `push_done`。
-//! - `build_and_execute_agent_v2` 末尾的 cancel cascade 仍在循环失败后触发，
-//!   且与 failure / `AttemptEnded` 共用一次 post-flush cancel 采样的
-//!   单一终态分类；顺序保持 failure 事件 → `AttemptEnded` → cascade
+//! - `build_and_execute_agent_v2` 按本轮取消事实结算，已交接的任务独立收尾。
 //! - `collect_result` 严格 "close → wait_for_pump(10s timeout) → drain recall"，
 //!   顺序不变（pump 必须先 close sender 才能退出 recv 循环）；泵未送达终态时
 //!   本轮按失败结算，避免客户端缺 `done` 停在 loading
@@ -37,8 +34,6 @@
 use peri_acp_types::command::PromptStopReason;
 use peri_acp_types::session::ExecutionFailure;
 use std::fmt::{self, Debug, Formatter};
-
-use crate::agent::state::AgentState;
 
 mod collect;
 mod event_pump;

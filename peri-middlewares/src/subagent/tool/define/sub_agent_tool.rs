@@ -1,7 +1,6 @@
 use super::{
-    async_trait, fmt, AgentCancellationToken, AgentEventHandler, AgentId, Arc, BaseMessage,
-    BaseTool, Debug, Formatter, InvocationArgs, McpAgentRegistry, RegisteredHook, RwLock,
-    SubagentHost, TOOL_AGENT,
+    async_trait, fmt, AgentCancellationToken, AgentEventHandler, AgentId, Arc, BaseTool, Debug,
+    Formatter, InvocationArgs, McpAgentRegistry, RwLock, SubagentHost, TOOL_AGENT,
 };
 
 /// SubAgentTool - implements the `Agent` tool, allowing LLM to delegate sub-tasks to specialized sub-agents
@@ -22,7 +21,7 @@ pub struct SubAgentTool {
     pub(crate) parent_tools: Arc<Vec<Arc<dyn BaseTool>>>,
     /// Parent agent event handler (transparent forwarding of sub-agent events)
     pub(crate) event_handler: Option<Arc<dyn AgentEventHandler>>,
-    /// Parent agent working directory (inherited when LLM does not specify cwd)
+    /// Parent agent working directory (always inherited; LLM `cwd` input ignored)
     pub(crate) parent_cwd: String,
     /// 子模型工厂（H1）：只产出模型来源；身份 system 与请求时 contribution
     /// provider 由 Agent 层 session factory 在子链装配点统一装上。
@@ -34,18 +33,6 @@ pub struct SubAgentTool {
     pub(crate) system_builder: Option<peri_agent::session::factory::SystemPromptBuilder>,
     /// Optional cancellation token for interrupting sub-agent execution
     pub(crate) cancel: Option<AgentCancellationToken>,
-    /// Shared reference to parent agent message snapshot (used by Fork path)
-    pub(crate) parent_messages: Option<Arc<RwLock<Vec<BaseMessage>>>>,
-    /// 子 agent 生命周期 hook（SubagentStart/SubagentStop；构造 lifecycle 闭包用）
-    pub(crate) registered_hooks: Arc<Vec<RegisteredHook>>,
-    /// 生命周期 hook 分发器（懒建，由父 middleware 共享给每次目录重绑的工具）。
-    ///
-    /// [TRAP] 不能按 spawn 新建：`once:true` 的 SubagentStart/Stop 依赖共享
-    /// [`OnceTracker`](crate::hooks::once_tracker::OnceTracker)，每次 spawn 新建
-    /// dispatcher 会让 once 随每个子 agent 重新触发。独立构造的工具持有自己的 cell。
-    /// `None` = registered_hooks 为空。
-    pub(crate) lifecycle_dispatcher:
-        Arc<std::sync::OnceLock<Option<Arc<crate::hooks::dispatcher::HookDispatcher>>>>,
     /// Per-child event handler factory
     #[allow(clippy::type_complexity)]
     pub(crate) child_handler_factory:
@@ -122,7 +109,7 @@ impl BaseTool for SubAgentTool {
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Task instructions for a new or resumed sub-agent. With resume_thread_id targeting an active background sub-agent, this is a required non-empty supplemental message, queued as Defer to drive a subsequent model call without interrupting or restarting it. For new sub-agents, include all necessary context"
+                    "description": "Task instructions for a new or resumed sub-agent. With resume_thread_id targeting an active background sub-agent, this is a required non-empty supplemental message, queued as Defer to drive a subsequent model call without interrupting or restarting it. When wrapping up an active background sub-agent, ask it to immediately return confirmed findings plus explicit unknowns without calling more tools; do not request additional evidence or line-number proof. For new sub-agents, include all necessary context"
                 },
                 "resume_thread_id": {
                     "type": "string",
@@ -131,7 +118,7 @@ impl BaseTool for SubAgentTool {
                 "send_only": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, only queue a non-empty prompt to the live background sub-agent identified by resume_thread_id. If it has no live receiver, fail without loading or resuming a persisted thread."
+                    "description": "When true, only queue a non-empty prompt to the live background sub-agent identified by resume_thread_id. If it has no live receiver, fail without loading or resuming a persisted thread. Use it to wrap up an active review: instruct the child to immediately return confirmed findings plus explicit unknowns with no further tool calls."
                 },
                 "description": {
                     "type": "string",
@@ -143,11 +130,7 @@ impl BaseTool for SubAgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
-                },
-                "cwd": {
-                    "type": "string",
-                    "description": "默认继承父 Agent 的 cwd。显式路径必须存在，且 canonicalization 后与父 cwd 相同（允许 symlink、dotdot、尾部斜杠等价路径）；不同目录会被拒绝，包括 resume 调用。不支持独立子 Workspace 重绑定"
+                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Omit it by default; override only when the user explicitly requests a specific model. Keep a role's declared model for normal work — explorer and other read-only review roles rely on their own definition model such as haiku with a large context window; do not override them with a small-window profile like sonnet unless the user explicitly requests that model. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
                 },
                 "fork": {
                     "type": "boolean",
@@ -185,11 +168,11 @@ impl BaseTool for SubAgentTool {
             prompt,
             subagent_type,
             model,
-            cwd,
             is_fork,
             ..
         } = InvocationArgs::parse(&input)?;
-        let cwd = self.validate_cwd(cwd.as_deref()).await?;
+        // 子 Agent 恒绑定父 Workspace：忽略显式 cwd（不重绑定、不因不同目录拒绝）。
+        let cwd = self.parent_cwd.clone();
         if send_only {
             let thread_id = resume_thread_id.expect("send_only parsing requires resume_thread_id");
             let prompt = prompt.expect("send_only parsing requires a non-empty prompt");
@@ -236,13 +219,8 @@ impl BaseTool for SubAgentTool {
             return Err("Error: missing required parameter prompt".into());
         };
 
-        // ── Fork 上下文门（启动前，所有 fork 共用同一决策点）──
-        // 父会话上下文使用率高于上限时 fork 不可用：拒绝并引导改用非 fork
-        // 子 agent（subagent_type）或 resume。resume 分支已先返回，不经过本门。
-        if is_fork {
-            crate::subagent::fork::fork_context_usage_gate(ctx.context_usage)?;
-        }
-
+        // ── Fork ──
+        // fork 继承父历史（长会话也允许 fork；不设父上下文使用率硬门）。
         // Agent 调用恒后台（Issue #450）：没有同步分支，也没有模式参数。
         // 旧客户端发送的 `run_in_background` 仅在解析层记录并忽略。
         if is_fork {

@@ -85,3 +85,31 @@ async fn cancelling_a_pending_request_drops_its_outcome() {
     assert!(!active());
     assert_eq!(take_outcome(), None);
 }
+
+tokio::task_local! {
+    static UNCONFIRMED: Cell<Option<String>>;
+}
+
+/// 故障限定在当前请求。记录被关闭的会话，防止误把源会话的关闭当作目标失败。
+pub(crate) async fn with_unconfirmed_shutdown<F: Future>(request: F) -> (F::Output, String) {
+    UNCONFIRMED
+        .scope(Cell::new(None), async {
+            let result = request.await;
+            let id = UNCONFIRMED
+                .with(Cell::take)
+                .expect("request never reached shutdown");
+            (result, id)
+        })
+        .await
+}
+
+pub(super) fn report_unconfirmed_shutdown(id: &str) -> bool {
+    UNCONFIRMED
+        .try_with(|slot| {
+            assert!(
+                slot.replace(Some(id.to_owned())).is_none(),
+                "shutdown called twice"
+            );
+        })
+        .is_ok()
+}

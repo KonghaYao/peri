@@ -256,9 +256,8 @@ fn make_session_context(session_id: &str) -> SessionContext {
         session_id: session_id.to_string(),
         attempt_id: peri_acp_types::identity::AttemptId::new(),
         user_input_mailbox: None,
-        async_result_mailbox: None,
+
         pending_compact: None,
-        compact_exposure: Arc::default(),
         cancel: AgentCancellationToken::new(),
         broker: Arc::new(NoopBroker),
         permission_mode: SharedPermissionMode::new(PermissionMode::Bypass),
@@ -267,7 +266,6 @@ fn make_session_context(session_id: &str) -> SessionContext {
         thread_id: None,
         plugin_skill_roots: vec![],
         plugin_loaded: vec![],
-        hook_groups: vec![],
         cron_scheduler: None,
         mcp_pool: None,
         session_mcp_catalog: None,
@@ -281,8 +279,7 @@ fn make_session_context(session_id: &str) -> SessionContext {
         tool_invocation_resolver: Arc::new(DirectToolInvocationResolver),
         session_start_source: None,
         request_id: None,
-        allow_await_wake: false,
-        continuation_notify: None,
+
         frozen_fallback_builder: None,
     }
 }
@@ -327,10 +324,6 @@ impl SessionAccessPort for FailingQueueAccess {
         None
     }
 
-    fn idle_suspended_flag(&self, _session_id: &str) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        None
-    }
-
     fn task_manager(
         &self,
         _session_id: &str,
@@ -358,8 +351,6 @@ impl SessionAccessPort for FailingQueueAccess {
     ) -> Option<peri_acp_types::frozen::DeregisterRuntimeFn> {
         None
     }
-
-    fn cancel_cascade_children(&self, _session_id: &str) {}
 
     fn cron_bridge_for(&self, _session_id: &str) -> bool {
         false
@@ -566,7 +557,7 @@ include!("executor_keepgoing_cases_test.rs");
 // executor_helpers_test 的 intercept_immediate_command 层，本层测可端到端
 // 验证的短路分支；noop_stage_build 被调用即 panic——见 noop_stage_build 注释）。
 
-/// 构造「命中 Done handler」的 command_lookup（/compact 形态，恒 Done）。
+/// 构造「命中 Done handler」的 command_lookup（/fixture 形态，恒 Done）。
 fn done_command_lookup() -> crate::session::exec::executor_helpers::CommandLookupFn {
     use peri_acp_types::command::command_route::{
         CommandEntryKind, CommandLifecycle, CommandProvenance, CommandSource, RouteEntry,
@@ -584,12 +575,12 @@ fn done_command_lookup() -> crate::session::exec::executor_helpers::CommandLooku
         }
     }
     Arc::new(move |text: &str| {
-        if text == "compact" {
+        if text == "fixture" {
             Some(ResolvedCommand {
                 entry: Arc::new(RouteEntry {
-                    fullname: "core:compact".to_string(),
+                    fullname: "core:fixture".to_string(),
                     aliases: vec![],
-                    description: "compact for executor dispatch test".to_string(),
+                    description: "fixture for executor dispatch test".to_string(),
                     kind: CommandEntryKind::Command,
                     category: None,
                     args_schema: None,
@@ -618,7 +609,7 @@ async fn test_run_session_loop_intercept_handled_short_circuits() {
     ctx.command_lookup = done_command_lookup();
     let turn = make_turn_input(
         Arc::clone(&mock_sink) as Arc<dyn EventSink>,
-        MessageContent::text("/compact"),
+        MessageContent::text("/fixture"),
         false,
         vec![BaseMessage::human("hello")],
     );
@@ -658,12 +649,12 @@ async fn test_run_session_loop_intercept_cancel_returns_cancelled() {
         }
     }
     let lookup: crate::session::exec::executor_helpers::CommandLookupFn = Arc::new(|text: &str| {
-        if text == "compact" {
+        if text == "fixture" {
             Some(ResolvedCommand {
                 entry: Arc::new(RouteEntry {
-                    fullname: "core:compact".to_string(),
+                    fullname: "core:fixture".to_string(),
                     aliases: vec![],
-                    description: "compact for executor cancel test".to_string(),
+                    description: "fixture for executor cancel test".to_string(),
                     kind: CommandEntryKind::Command,
                     category: None,
                     args_schema: None,
@@ -686,7 +677,7 @@ async fn test_run_session_loop_intercept_cancel_returns_cancelled() {
     ctx.cancel.cancel();
     let turn = make_turn_input(
         Arc::clone(&mock_sink) as Arc<dyn EventSink>,
-        MessageContent::text("/compact"),
+        MessageContent::text("/fixture"),
         false,
         vec![BaseMessage::human("hello")],
     );
@@ -819,7 +810,14 @@ async fn test_run_session_loop_intercept_inject_enters_agent_pipeline() {
         1,
         "Inject 分发必须构建 agent 管线（stage_build 被调用一次）"
     );
-    let queued = session_arc.queue().drain_all_sync();
+    // Stop revokes this run's selection, but preserves the original payload.
+    assert!(session_arc
+        .queue()
+        .activation_ids()
+        .await
+        .unwrap()
+        .is_empty());
+    let queued = session_arc.queue().snapshot_sync();
     let injected = queued.iter().find(|q| q.kind == MessageKind::Prompt);
     assert!(
         matches!(injected, Some(q) if q.message().expect("the fixture entry must contain a message payload").content().contains("/skill tdd")),

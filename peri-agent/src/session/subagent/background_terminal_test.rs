@@ -43,7 +43,8 @@ async fn persisted(store: &MockSessionResources, status: AgentStatus) -> Backgro
             "child",
             status,
             &mut outcome,
-            None
+            None,
+            &mut None,
         )
         .await,
         "有存储时终态兜底必须成功"
@@ -91,7 +92,8 @@ async fn background_without_resources_fails_closed() {
             "child",
             AgentStatus::Done,
             &mut outcome,
-            None
+            None,
+            &mut None,
         )
         .await
     );
@@ -151,4 +153,205 @@ fn child_run_replies_omit_inherited_and_previous_execution_text() {
     after.drain(..before.len());
     after.push(before.last().expect("earlier child message").clone());
     assert_eq!(recovered.latest_active_text(&after), "current child answer");
+}
+
+#[tokio::test]
+async fn finalization_replays_the_original_result_on_transient_errors_and_lost_replies() {
+    use super::TerminalMqRoute;
+    use peri_acp_types::session::MqFilter;
+    for lost_reply in [false, true] {
+        let store = resources();
+        let target = ThreadId::from("parent");
+        store.register_bound_session(&target, "/tmp");
+        if lost_reply {
+            store.fail_mq_enqueue_uncertain_after_write(0);
+        } else {
+            store.fail_next_finalizations(1);
+        }
+        let route = TerminalMqRoute {
+            store: store.clone(),
+            target: target.clone(),
+        };
+        let mut value = result();
+        assert!(
+            super::persist_background_terminal(
+                Some(store.as_ref()),
+                "child",
+                AgentStatus::Done,
+                &mut value,
+                Some(&route),
+                &mut None,
+            )
+            .await
+        );
+        let rows = store.mq_query(&target, MqFilter::default()).await.unwrap();
+        assert!(value.success);
+        assert_eq!(value.output, "done");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(store.finalized_message_ids(), [rows[0].id; 2]);
+        assert_eq!(
+            store
+                .load_session_meta(&ThreadId::from("child"))
+                .await
+                .unwrap()
+                .agent_status,
+            AgentStatus::Done
+        );
+    }
+}
+
+#[tokio::test]
+async fn parent_cancellation_cannot_rewrite_an_atomically_published_child_result() {
+    use crate::agent::async_tasks::TaskManager;
+    use crate::session::bg_complete::{queue_terminal_delivery, task_bg_complete_callback};
+    use crate::session::MessageQueue;
+    use peri_acp_types::tasks::{LiveAgentRegistration, TaskManager as _};
+
+    for status in [AgentStatus::Done, AgentStatus::Cancelled] {
+        let store = resources();
+        store.register_bound_session("parent", "/tmp");
+        let route = super::TerminalMqRoute {
+            store: store.clone(),
+            target: "parent".into(),
+        };
+        let queue = MessageQueue::bind(store.clone(), route.target.clone());
+        let mut delivery = Some(task_bg_complete_callback(queue_terminal_delivery(
+            queue.clone(),
+        )));
+        let manager = Arc::new(TaskManager::new());
+        let mut value = result();
+        let ticket = manager
+            .register_live_agent(LiveAgentRegistration {
+                task_id: value.task_id.clone(),
+                child_thread_id: "child".into(),
+                summary: "task".into(),
+                queue: MessageQueue::bind(store.clone(), "child".into()),
+                cancel: Default::default(),
+            })
+            .expect("register active child");
+        if status == AgentStatus::Cancelled {
+            manager
+                .cancel(ticket.task_id())
+                .expect("cancel running task");
+            value.success = false;
+            value.output = "Background sub-agent was interrupted".into();
+        }
+        assert!(
+            super::persist_background_terminal(
+                Some(store.as_ref()),
+                "child",
+                status,
+                &mut value,
+                Some(&route),
+                &mut delivery,
+            )
+            .await
+        );
+        if status == AgentStatus::Done {
+            manager
+                .cancel(ticket.task_id())
+                .expect("cancel before the registry claims delivery");
+        }
+        manager.confirm_external_execution_stopped(&ticket);
+        super::settle_background_terminal(&manager, &ticket, value, delivery).await;
+        assert!(
+            ticket.is_settled(),
+            "已提交的结果不能因迟到取消而产生正文冲突"
+        );
+        assert_eq!(manager.snapshot().tasks[0].status, "cancelled");
+        assert!(!manager.has_pending_deliveries());
+        assert!(!manager.requires_live_host());
+        assert_eq!(queue.snapshot().await.unwrap().len(), 1);
+        assert_eq!(
+            store
+                .load_session_meta(&"child".into())
+                .await
+                .unwrap()
+                .agent_status,
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn delayed_publication_retries_only_the_atomic_commit_before_notifying() {
+    use super::TerminalMqRoute;
+    use peri_acp_types::session::MqFilter;
+    use peri_acp_types::tasks::{BgTaskKind, OnBgCompleteFn};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = resources();
+    let target = ThreadId::from("parent");
+    store.register_bound_session(&target, "/tmp");
+    store.fail_next_finalizations(2);
+    let route = TerminalMqRoute {
+        store: store.clone(),
+        target: target.clone(),
+    };
+    let notified = Arc::new(AtomicUsize::new(0));
+    let calls = notified.clone();
+    let mut notify: Option<OnBgCompleteFn> = Some(Arc::new(move |value, _| {
+        assert!(value.success);
+        assert_eq!(value.output, "done");
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }));
+    let mut value = result();
+    assert!(
+        !super::persist_background_terminal(
+            Some(store.as_ref()),
+            "child",
+            AgentStatus::Done,
+            &mut value,
+            Some(&route),
+            &mut notify,
+        )
+        .await
+    );
+    let retry = notify.expect("the original delivery must be retained");
+    assert!(retry(&value, BgTaskKind::Agent).is_err());
+    assert_eq!(notified.load(Ordering::SeqCst), 0);
+    assert!(store
+        .mq_query(&target, MqFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
+    tokio::task::spawn_blocking(move || retry(&value, BgTaskKind::Agent))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = store.mq_query(&target, MqFilter::default()).await.unwrap();
+    assert_eq!(notified.load(Ordering::SeqCst), 1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(store.finalized_message_ids(), [rows[0].id; 3]);
+}
+
+#[test]
+fn early_or_repeated_retry_confirmation_only_releases_the_original_permit() {
+    use crate::session::subagent::resource_owner::{ParkedChildOwner, TerminalRetry};
+    use peri_acp_types::tasks::{BgTaskKind, OnBgCompleteFn};
+
+    let owner = ParkedChildOwner::new(
+        "child".into(),
+        "parent".into(),
+        Arc::default(),
+        crate::session::MessageQueue::new(),
+        None,
+        None,
+    );
+    let execution = || peri_acp_types::session::ExecutionBinding {
+        turn_id: Default::default(),
+        attempt_id: Default::default(),
+    };
+    let permit = owner.acquire(execution()).unwrap();
+    let mut retry: OnBgCompleteFn = Arc::new(|_, _| Ok(()));
+    let receipt = TerminalRetry::track(&mut retry);
+    retry(&result(), BgTaskKind::Agent).unwrap();
+    assert!(owner.check_resume().is_err(), "旧执行尚未完成收尾");
+    receipt.lock().finish_after_delivery(permit);
+    let later = owner.acquire(execution()).expect("新执行可准入");
+    retry(&result(), BgTaskKind::Agent).unwrap();
+    assert!(owner.check_resume().is_err(), "旧投递回执不能结束新执行");
+    later.finish(Ok(()));
+    assert!(!owner.requires_live_host());
 }

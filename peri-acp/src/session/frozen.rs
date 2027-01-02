@@ -8,7 +8,7 @@ use peri_acp_types::agents::AgentOverrides;
 use super::SessionManager;
 
 impl SessionManager {
-    /// Full Compact 提交后的整份快照重建。
+    /// 异步摘要发布后的整份快照重建。
     ///
     /// 只替换内容字段；外部指令、关闭集合、beta flags、builtin 装配模式与行为开关
     /// 从旧快照复制。产出统一使用 V5 布局，V1/V2 的嵌入标记不再保留。
@@ -35,12 +35,10 @@ impl SessionManager {
             .map(|(key, body)| (key, Arc::from(body)))
             .collect();
         let collected = build_collected_sections(state, None, language.as_deref());
+        // 非法覆盖仅移除自身并回落内置段，单个工作区段落被拒不得使整份刷新失败。
         let rejected =
             crate::prompt::section_validation::sanitize_section_overrides(state, &collected);
-        if !rejected.is_empty() {
-            crate::prompt::section_validation::log_rejections(&rejected);
-            return Err("workspace section rejected".into());
-        }
+        crate::prompt::section_validation::log_rejections(&rejected);
         let template = crate::prompt::PromptTemplate::new(state, &collected);
         context.date = Arc::from(
             peri_time::calendar_date(
@@ -421,7 +419,10 @@ pub(crate) fn policy_from_settings(
                 tracing::warn!(owner = capability.name, alias = %key,
                     "duplicate builtin switch; either spelling set to false closes the capability");
             }
-        } else if !*enabled && MIDDLEWARE_NAMES.contains(&key.as_str()) {
+        } else if !*enabled
+            && (MIDDLEWARE_NAMES.contains(&key.as_str())
+                || key == peri_acp_types::meta_harness::PLUGIN_SOURCE_KEY)
+        {
             state.disabled_middlewares.insert(key.clone());
         }
     }

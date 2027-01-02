@@ -66,7 +66,7 @@ impl Middleware for GoalMiddleware {
             self.controller.acknowledge_recovery().await;
         }
 
-        // 1. 前面已有 block_continue（如 HookMiddleware stop block）→ 不干预
+        // 1. 前面已有 block_continue（如已投递的待办提醒）→ 不干预
         if output.block_continue.is_some() {
             return Ok(output.clone());
         }

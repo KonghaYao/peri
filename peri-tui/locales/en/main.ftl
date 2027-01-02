@@ -27,8 +27,7 @@ command-loop-description = Register scheduled loop task (natural language descri
 command-cron-list-description = View and manage scheduled tasks
 command-tasks-description = View agent threads and scheduled tasks
 command-plugin-description = Manage plugins (browse, install, uninstall)
-command-config-description = Global configuration (autocompact, language, system prompt overrides)
-command-hooks-description = View Hook configuration
+command-config-description = Global configuration (async compact, language, system prompt overrides)
 command-effort-description = View or set reasoning effort (low/medium/high/xhigh/max)
 command-rename-description = View or modify current session title
 command-lang-description = Switch interface language (e.g. /lang zh-CN)
@@ -221,7 +220,7 @@ setup-preset-prompt =   Choose a provider preset:
 config-panel-title =  /config — Configuration
 config-beta-section = Beta · new sessions unless marked restart
 beta-lifecycle-restart = restart required
-config-field-autocompact = Autocompact
+config-field-autocompact = Async Compact
 config-field-compact-threshold = Compact Threshold
 config-field-language = Language
 config-field-persona = Persona
@@ -247,8 +246,8 @@ config-group-general = General
 config-group-prompt-overrides = Prompt Overrides
 
 # Config field descriptions
-config-desc-autocompact = (ON/OFF — auto-compact context when full)
-config-desc-threshold = 50-99% — trigger threshold for auto-compact
+config-desc-autocompact = (ON/OFF — async compact context when full)
+config-desc-threshold = 50-99% — trigger threshold for async compact
 config-desc-language = en, zh-CN, or leave empty for auto
 config-desc-persona = Override system prompt persona (empty = default)
 config-desc-tone = Override system prompt tone (empty = default)
@@ -426,7 +425,7 @@ app-agent-switched = Agent switched to: { $name } ({ $id })
 app-agent-disconnected = Agent connection lost, please retry sending
 app-compact-no-context = No compressible context (history is empty)
 app-compact-no-provider = Compact failed: No LLM Provider configured in settings
-app-compact-compressing = Compressing context
+app-compact-compressing = Compressing context…
 app-compact-done = Context compressed
 app-compact-failed = Compact failed: { $error }
 app-compact-auto-cleared = Auto cleanup: freed { $count } tool call results
@@ -565,9 +564,6 @@ hint-history-confirm-delete = :Confirm delete
 hint-history-exit-search = :Exit search
 hint-history-close = :Close
 
-# Hooks panel
-hint-hooks-navigate = :Navigate
-hint-hooks-close = :Close
 
 # Memory panel
 hint-memory-select = :Select
@@ -664,15 +660,7 @@ agent-collapsed =  (collapsed)
 agent-expanded =  (expanded)
 agent-message-count =   { $count } msgs
 
-# ---- Hooks Panel ----
 
-hooks-panel-title-none =  Hooks (none configured) 
-hooks-panel-title =  Hooks 
-hooks-configured-count = { $count } hooks configured
-hooks-readonly-hint = This panel is read-only. To add or modify hooks, edit plugin hooks.json.
-hooks-no-hooks =   No hooks configured.
-hooks-no-hooks-hint =   Hooks can be added via plugin hooks/hooks.json.
-panel-hooks-nav-hint =   ↑/↓::navigate  Enter::close  Esc::close
 hook-event-before-tool = Before tool execution
 hook-event-after-tool = After tool execution
 hook-event-after-tool-fail = After tool execution fails
@@ -1039,7 +1027,6 @@ common-off = OFF
 panel-title-model = Model
 panel-title-login = Login
 panel-title-agent = Agent
-panel-title-hooks = Hooks
 panel-title-config = Config
 panel-title-threads = Threads
 panel-title-mcp = MCP
@@ -1059,7 +1046,6 @@ panel-title-goal = Goal
 panel-desc-model = Model alias selection
 panel-desc-login = Provider credentials
 panel-desc-agent = Subagent definitions
-panel-desc-hooks = Hook events
 panel-desc-config = PeriConfig editor
 panel-desc-threads = Thread history browser
 panel-desc-mcp = MCP server pool
@@ -1115,7 +1101,7 @@ workflow-run-not-synced = Selected workflow run is not in the current snapshot (
 
 # ---- Cron Panel ----
 panel-cron-stats =   { $configured } configured, { $enabled } enabled
-service-projection-startup = Showing startup plugins and hooks; session MCP and cron data require an active session.
+service-projection-startup = Showing startup plugins. Session MCP and cron data require an active session.
 service-projection-no-client = Service data is unavailable: no ACP client is connected.
 service-projection-session-unavailable = Service data is unavailable while the session is changing or has not become active.
 service-projection-failed = Service data could not be refreshed: { $detail }
@@ -1559,14 +1545,17 @@ popup-download-finished-notify = Theme download complete: { $success }/{ $total 
 # ---- System Notes (app message stream) ----
 app-note-budget-warning = Context usage { NUMBER($pct, maximumFractionDigits: 0) }% ({ $used }/{ $limit })
 app-note-compact-completed = { $type } completed { $detail }
-app-note-compact-completed-summary = { $type } completed { $detail } — { $summary }
-app-note-compact-detail = ({ $messages } messages, ~{ $tokens } tokens saved, { $files } files, { $skills } skills)
+app-note-compact-detail = ({ $messages } messages, ~{ $tokens } tokens saved (est.), { $files } files, { $skills } skills)
+app-note-compact-detail-usage = ({ $messages } messages, ~{ $tokens } tokens saved (est.), context { $before }% → { $after }%, { $files } files, { $skills } skills)
 app-note-compact-detail-full = ({ $messages } messages, token saving unmeasured, { $files } files, { $skills } skills)
+app-note-compact-detail-full-usage = ({ $messages } messages, token saving unmeasured, context { $before }% → { $after }%, { $files } files, { $skills } skills)
 app-note-compact-error = Context compaction failed: { $message }
 app-note-rewind-error = Rewind failed: { $message }
 app-note-compact-type-full = Full compaction
+app-note-compact-type-async = Async compaction
 app-note-compact-type-micro = Micro compaction
 app-note-compact-type-smart = Smart compaction
+app-note-compact-type-legacy = Legacy compaction
 app-note-agent-failed = Agent execution failed: { $message }
 app-note-cache-hit-low = Prompt cache coverage {$pct}% < 80% (req: { $req_id })
 app-note-cache-coverage-low = Prompt cache coverage {$pct}% < 80% — cached {$cached} / input {$input}, uncached {$uncached} (req: {$req_id})

@@ -93,9 +93,9 @@ fn validate_marketplace(marketplace: &str) -> Result<(), InstallerError> {
 fn canonical_marketplace_name(
     name: &str,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
 ) -> Result<String, InstallerError> {
-    let registry = claude_dir.join("plugins/known_marketplaces.json");
+    let registry = plugin_dir_root.join("plugins/known_marketplaces.json");
     let known = config::load_known_marketplaces(Some(&registry))?;
     let index = crate::plugin::marketplace::registered_index(name, &known, marketplace_cache_dir)
         .map_err(|error| InstallerError::SettingsError(error.to_string()))?;
@@ -105,10 +105,10 @@ fn canonical_marketplace_name(
     ))
 }
 
-pub(super) async fn lock_installations(claude_dir: &Path) -> Result<fs::File, InstallerError> {
-    let claude_dir = claude_dir.to_owned();
+pub(super) async fn lock_installations(plugin_dir_root: &Path) -> Result<fs::File, InstallerError> {
+    let plugin_dir_root = plugin_dir_root.to_owned();
     tokio::task::spawn_blocking(move || {
-        let lock = config::installation_lock_file(&claude_dir)?;
+        let lock = config::installation_lock_file(&plugin_dir_root)?;
         lock.lock()?;
         Ok(lock)
     })
@@ -173,7 +173,7 @@ pub async fn install_plugin(
     marketplace: &str,
     scope: InstallScope,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<InstalledPlugin, InstallerError> {
     install_version(
@@ -181,7 +181,7 @@ pub async fn install_plugin(
         marketplace,
         scope,
         marketplace_cache_dir,
-        claude_dir,
+        plugin_dir_root,
         project_dir,
         false,
     )
@@ -192,7 +192,7 @@ pub async fn update_plugin(
     plugin_id: &str,
     scope: InstallScope,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
 ) -> Result<InstalledPlugin, InstallerError> {
     let (name, marketplace) = plugin_id.split_once('@').unwrap_or((plugin_id, ""));
@@ -201,7 +201,7 @@ pub async fn update_plugin(
         marketplace,
         scope,
         marketplace_cache_dir,
-        claude_dir,
+        plugin_dir_root,
         project_dir,
         true,
     )
@@ -213,17 +213,17 @@ async fn install_version(
     marketplace: &str,
     scope: InstallScope,
     marketplace_cache_dir: &Path,
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     project_dir: Option<&Path>,
     updating: bool,
 ) -> Result<InstalledPlugin, InstallerError> {
-    super::enabled_plugins_settings_path(scope, claude_dir, project_dir)?;
+    super::enabled_plugins_settings_path(scope, plugin_dir_root, project_dir)?;
     validate_cache_path_segment("名称", name)?;
     validate_marketplace(marketplace)?;
     // 展示名（清单 name）与注册键可能不同；持久化统一用注册键，避免出现两条同源记录。
     let typed_marketplace = marketplace;
     let canonical_marketplace =
-        canonical_marketplace_name(typed_marketplace, marketplace_cache_dir, claude_dir)?;
+        canonical_marketplace_name(typed_marketplace, marketplace_cache_dir, plugin_dir_root)?;
     validate_marketplace(&canonical_marketplace)?;
     let marketplace = canonical_marketplace.as_str();
     let project_dir = if scope == InstallScope::User {
@@ -235,7 +235,7 @@ async fn install_version(
     // 旧版本可能已按展示名写入记录；迁移时沿用并替换那一行。
     let alias_id =
         (typed_marketplace != marketplace).then(|| format!("{name}@{typed_marketplace}"));
-    let plugins_path = claude_dir.join("plugins/installed_plugins.json");
+    let plugins_path = plugin_dir_root.join("plugins/installed_plugins.json");
     let selected = |records: &InstalledPlugins| {
         let record = match super::installation_for_mutation(records, &plugin_id, scope, project_dir)
         {
@@ -256,7 +256,7 @@ async fn install_version(
     };
     let starting = selected(&config::load_installed_plugins(Some(&plugins_path))?)?;
     let (manifest, market_root) =
-        super::get_marketplace_manifest(marketplace, marketplace_cache_dir, claude_dir)?;
+        super::get_marketplace_manifest(marketplace, marketplace_cache_dir, plugin_dir_root)?;
     let plugin = manifest
         .plugins
         .into_iter()
@@ -274,7 +274,7 @@ async fn install_version(
     {
         // Updating a fixed version is also safe offline. Recheck under the lock
         // before reporting the installation that is still active.
-        let _lock = lock_installations(claude_dir).await?;
+        let _lock = lock_installations(plugin_dir_root).await?;
         let current = config::load_installed_plugins(Some(&plugins_path))?;
         let current = selected(&current)?
             .ok_or_else(|| InstallerError::SettingsError("安装记录已变更，请重试".into()))?;
@@ -306,7 +306,7 @@ async fn install_version(
     };
     // URL fetches run outside the registry lock. Re-read all scopes and check
     // that the selected installation has not been replaced or uninstalled.
-    let lock = lock_installations(claude_dir).await?;
+    let lock = lock_installations(plugin_dir_root).await?;
     let mut installed = config::load_installed_plugins(Some(&plugins_path))?;
     let previous = selected(&installed)?;
     if starting.as_ref().map(|p| (&p.install_path, &p.version))
@@ -316,13 +316,13 @@ async fn install_version(
             "安装记录已变更，请重试".into(),
         ));
     }
-    let claude_dir = claude_dir.to_owned();
+    let plugin_dir_root = plugin_dir_root.to_owned();
     let project_dir = project_dir.map(Path::to_path_buf);
     let mut record = InstalledPlugin {
         id: plugin_id.clone(),
         name: name.into(),
         marketplace: marketplace.into(),
-        install_path: claude_dir
+        install_path: plugin_dir_root
             .join("plugins/cache")
             .join(marketplace)
             .join(name)
@@ -338,7 +338,7 @@ async fn install_version(
 
     tokio::task::spawn_blocking(move || {
         let (_lock, _checkout) = (lock, checkout);
-        let cache_root = claude_dir.join("plugins/cache");
+        let cache_root = plugin_dir_root.join("plugins/cache");
         fs::create_dir_all(&cache_root)?;
         let cache_root = cache_root.canonicalize()?;
         ensure_within_cache_root(&cache_root, &record.install_path)?;
@@ -363,21 +363,19 @@ async fn install_version(
                 source,
             }
         })?;
-        if staging.path().join(".claude-plugin/plugin.json").try_exists()? {
+        if staging.path().join(".peri-plugin/plugin.json").try_exists()? {
             config::load_plugin_manifest(staging.path())?;
         } else {
             super::generate_synthetic_manifest(staging.path(), &plugin)?;
         }
         if let Some(old) = &previous {
-            if !old.origin.is_external() {
                 ensure_within_cache_root(&cache_root, &old.install_path)?;
-                let data = old.install_path.join(".claude-plugin/data");
+                let data = old.install_path.join(".peri-plugin/data");
                 match data.symlink_metadata() {
-                    Ok(_) => copy_data(&data, &staging.path().join(".claude-plugin/data"))?,
+                    Ok(_) => copy_data(&data, &staging.path().join(".peri-plugin/data"))?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e.into()),
                 }
-            }
         }
 
         // Other scopes or a previous attempt may own this version directory.
@@ -404,7 +402,7 @@ async fn install_version(
         }
         if !updating {
             if let Err(error) =
-                super::update_enabled_plugins(&plugin_id, scope, &claude_dir, project_dir.as_deref())
+                super::update_enabled_plugins(&plugin_id, scope, &plugin_dir_root, project_dir.as_deref())
             {
                 // 启用失败会把安装留在"已登记但未启用"的半状态，且该版本树无法被回收。
                 // 先恢复替换前的登记，再删除刚发布的树。
@@ -419,7 +417,7 @@ async fn install_version(
             }
         }
         if let Some(old) = previous {
-            if !old.origin.is_external() && !installed.plugins.iter().any(|p| p.install_path == old.install_path) {
+            if !installed.plugins.iter().any(|p| p.install_path == old.install_path) {
                 if let Err(error) = super::uninstall::mark_orphaned(&old.install_path) {
                     tracing::warn!(path = %old.install_path.display(), %error, "previous plugin cache could not be marked for cleanup");
                 }
@@ -430,7 +428,7 @@ async fn install_version(
     .await.map_err(|e| InstallerError::SettingsError(format!("spawn_blocking 失败: {e}")))?
 }
 
-// Runtime hooks write into .claude-plugin/data inside the installed version.
+// Plugin tools write into .peri-plugin/data inside the installed version.
 // Preserve user files (including dotfiles) over packaged defaults during a switch.
 fn copy_data(source: &Path, destination: &Path) -> std::io::Result<()> {
     let kind = fs::symlink_metadata(source)?.file_type();

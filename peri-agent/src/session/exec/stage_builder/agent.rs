@@ -49,7 +49,7 @@ pub(crate) fn build_agent(
     crate::session::exec::stage_builder::StageBuildError,
 > {
     // FrozenContext 中的空字符串是“冻结缺席”，仍须投影为 Some("")，
-    // 防止 AgentsMd/Skills middleware 在 before_agent 阶段重读晚到文件。
+    // 防止 AgentsMd/Skills middleware 在首次输入准备期间重读晚到文件。
     let frozen = frozen_session.v2_frozen();
     let frozen_claude_md = Some(frozen.claude_md.to_string());
     let frozen_claude_local_md = frozen_session.claude_local_md().map(ToString::to_string);
@@ -82,7 +82,7 @@ pub(crate) fn build_agent(
 
     // 提前提取模型实例（chain 构建完成后才组装 AgentModelBridge，
     // 以便 bridge provider 与 StageContext 共享同一 Arc<MiddlewareChain>；
-    // contribution 在 before_agent 后按 ModelRequest 同步收集）。
+    // contribution 在 before_reason_catalog 后按 ModelRequest 同步收集）。
     // 与 SubAgent 模型共享 session 级 LLM 缓存（同一 fingerprint）：
     // 跨 turn / 跨 agent 实例复用 reqwest::Client（连接池 + TLS session cache），
     // 避免每轮重建 ~1-2 MB HTTP client。烘焙的 observer 是 session 级转发器
@@ -108,8 +108,7 @@ pub(crate) fn build_agent(
     let context_window = input.context_window;
     let compact_config = input.compact_config.clone();
     let context_budget = ContextBudget::new(context_window)
-        .with_auto_compact_threshold(compact_config.auto_compact_threshold)
-        .with_warning_threshold(compact_config.micro_compact_threshold);
+        .with_async_compact_threshold(compact_config.async_compact_threshold);
 
     // Git Attribution 已迁移到 GitAttributionMiddleware::prompt_contribution()，
     // 不再手动拼接到 system_prompt。
@@ -146,7 +145,7 @@ pub(crate) fn build_agent(
         ),
     )?;
 
-    // bridge 与 StageContext 必须共享同一条 middleware chain：before_agent
+    // bridge 与 StageContext 必须共享同一条 middleware chain：before_reason_catalog
     // 填充的 session-local cache 由下一个 ModelRequest 在同步构造阶段读取。
     let mut chain = chain;
     chain.bind_frozen_refresh(frozen_session.refresh.clone());
@@ -267,7 +266,6 @@ fn project_assembly(input: &StageBuildInput, turn: TurnAssembly) -> AssemblyCont
         plugin_skill_roots: input.plugin_skill_roots.clone(),
         agent_catalog: Arc::clone(&input.agent_catalog),
         plugin_loaded: input.plugin_loaded.clone(),
-        hook_groups: input.hook_groups.clone(),
         session_start_source: input.session_start_source.clone(),
         mcp_skill_registry: input.mcp_skill_registry.clone(),
         command_registry: input.command_registry.clone(),

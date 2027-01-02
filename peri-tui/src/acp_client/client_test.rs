@@ -60,7 +60,7 @@ async fn pump_matches_idle_terminal_with_request_metadata() {
         .expect("send idle state update");
     assert!(matches!(
         rx.recv().await,
-        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: Some(request_id) })
+        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: Some(request_id), pending_continuation: false })
             if session_id == "s1" && stop_reason == "cancelled" && request_id == "rid-1"
     ));
     client.close();
@@ -94,13 +94,14 @@ async fn pump_ignores_nonterminal_snapshots_and_accepts_idle_without_request_id(
             json!({
                 "sessionId":"s1",
                 "update":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"},
+                "_meta":{"peri.pendingContinuation":true},
             }),
         )
         .await
         .expect("send completed turn");
     assert!(matches!(
         rx.recv().await,
-        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: None })
+        Some(AcpNotification::AgentDone { session_id, stop_reason, request_id: None, pending_continuation: true })
             if session_id == "s1" && stop_reason == "end_turn"
     ));
     client.close();

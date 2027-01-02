@@ -14,7 +14,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::command::command_route::RouteEntry;
-use crate::hooks::{HooksConfig, RegisteredHook};
 use crate::skills::SkillRoot;
 
 /// MCP 服务器配置来源
@@ -743,7 +742,7 @@ where
     }
 }
 
-/// 兼容 Claude Code 的插件清单
+/// Peri 原生插件清单
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
     #[serde(default)]
@@ -757,8 +756,6 @@ pub struct PluginManifest {
     pub agents: Option<Vec<PluginAgent>>,
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub skills: Option<Vec<String>>,
-    /// 插件 hooks 配置
-    pub hooks: Option<HooksConfig>,
     #[serde(rename = "mcpServers")]
     pub mcp_servers: Option<HashMap<String, McpServerEntry>>,
     #[serde(rename = "outputStyles")]
@@ -786,15 +783,6 @@ pub enum PluginOrigin {
     /// Peri 从 marketplace 安装的（默认）
     #[default]
     PeriInstalled,
-    /// Claude Code CLI 原生安装的（通过 migration backfill 发现或直接读取）
-    #[serde(rename = "claude-installed")]
-    ClaudeCodeInstalled,
-    /// 用户级 ~/.claude/plugins/（CLI 安装）
-    #[serde(rename = "claude-user")]
-    UserClaude,
-    /// 项目级 `<project>/.claude/plugins/`（CLI 安装）
-    #[serde(rename = "claude-project")]
-    ProjectClaude,
 }
 
 /// 来源作用域身份（M6，实现见 `plugin_scope.rs`）。
@@ -812,7 +800,7 @@ pub struct InstalledPlugin {
     /// 项目路径 (仅用于 project/local scope)
     #[serde(default, rename = "projectPath")]
     pub project_path: Option<String>,
-    /// 插件来源（Peri 安装 vs Claude Code CLI 安装）
+    /// 插件安装来源
     #[serde(default)]
     pub origin: PluginOrigin,
 }
@@ -846,14 +834,12 @@ pub struct LoadedPlugin {
     pub skills_roots: Vec<SkillRoot>,
     pub agents_dirs: Vec<PathBuf>,
     pub mcp_servers: HashMap<String, McpServerConfig>,
-    /// 插件数据目录（install_path/.claude-plugin/data），供 ${CLAUDE_PLUGIN_DATA} 展开
+    /// 插件数据目录（install_path/.peri-plugin/data），供 ${PERI_PLUGIN_DATA} 展开
     pub data_path: PathBuf,
-    /// 插件 hooks 配置（从 hooks/hooks.json 或 plugin.json hooks 字段提取）
-    pub hooks_config: Option<HooksConfig>,
     /// 插件来源 marketplace（如 "claude-plugins-official"），用于追踪插件来源
     pub marketplace: String,
     /// 来源作用域身份（M6）：显式元数据，供「用户全局 vs 项目声明」区分与
-    /// hook 来源身份匹配使用；不靠名称或路径猜。
+    /// 按安装范围匹配；不靠名称或路径猜。
     pub scope: PluginScope,
 }
 
@@ -870,7 +856,6 @@ pub struct PluginLoadResult {
     pub all_mcp_servers: HashMap<String, McpServerConfig>,
     pub all_agent_dirs: Vec<PathBuf>,
     pub all_commands: Vec<CommandEntry>,
-    pub all_hooks: Vec<RegisteredHook>,
 }
 
 // ─── 插件管理端口（波 2 装配注入）────────────────────────────
@@ -888,7 +873,7 @@ pub trait PluginManagerPort: Send + Sync {
         marketplace: &str,
         scope: InstallScope,
         cache_dir: &Path,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String>;
 
@@ -897,13 +882,13 @@ pub trait PluginManagerPort: Send + Sync {
         &self,
         plugin_id: &str,
         scope: InstallScope,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<(), String>;
 
     fn installation_scope(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         plugin: &LoadedPlugin,
     ) -> Result<Option<InstallScope>, String>;
 
@@ -912,7 +897,7 @@ pub trait PluginManagerPort: Send + Sync {
         &self,
         plugin_id: &str,
         scope: InstallScope,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
         enable: bool,
     ) -> Result<(), String>;
@@ -926,7 +911,7 @@ pub trait PluginManagerPort: Send + Sync {
         plugin_id: &str,
         scope: InstallScope,
         cache_dir: &Path,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String>;
 
@@ -934,7 +919,7 @@ pub trait PluginManagerPort: Send + Sync {
     async fn refresh_marketplace(&self, name: &str) -> Result<usize, String>;
 
     /// 清理孤儿插件文件（`plugin/cleanup` 命令面；返回清理数量）。
-    async fn cleanup(&self, claude_dir: &Path) -> Result<usize, String>;
+    async fn cleanup(&self, plugin_dir_root: &Path) -> Result<usize, String>;
 
     /// 注册 marketplace（解析 source → 加载/去重 known_marketplaces →
     /// clone/fetch），返回 marketplace 显示名。
@@ -957,21 +942,21 @@ pub trait PluginManagerPort: Send + Sync {
     /// 聚合快照：已启用插件 × 已安装记录 → 协议快照条目（plugin-snapshot 事件）。
     fn snapshot(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Vec<crate::event_data::PluginSnapshotEntry>;
 
     /// `~/.claude` 根目录（插件布局的用户级根，由实现方给出部署默认）。
     ///
-    /// 替代 ACP 侧对 middlewares `plugin::claude_home` 的静态直调
+    /// 替代 ACP 侧对 middlewares `plugin::plugin_home` 的静态直调
     /// （W3 端口补全）。
-    fn claude_home(&self) -> PathBuf;
+    fn plugin_home(&self) -> PathBuf;
 
-    /// 已启用插件的命令清单（`claude_dir` 下 enabledPlugins；`cwd` 提供项目级
+    /// 已启用插件的命令清单（`plugin_dir_root` 下 enabledPlugins；`cwd` 提供项目级
     /// 覆盖，`None` 仅用户级）。失败以 `String` 呈现（调用方按需降级）。
     fn enabled_plugin_commands(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Vec<CommandEntry>, String>;
 
@@ -980,7 +965,7 @@ pub trait PluginManagerPort: Send + Sync {
     fn plugin_route_entries(&self, entries: &[CommandEntry]) -> Vec<RouteEntry>;
 
     /// marketplace 缓存目录内的 manifest 定位（`marketplace.json` 或
-    /// `.claude-plugin/marketplace.json` 两形态），未找到返回 `None`。
+    /// `.peri-plugin/marketplace.json` 两形态），未找到返回 `None`。
     fn find_marketplace_json(&self, dir: &Path) -> Option<PathBuf>;
 }
 

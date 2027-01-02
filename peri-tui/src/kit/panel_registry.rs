@@ -28,7 +28,6 @@ use crate::kit::panels::config::ConfigPanel;
 use crate::kit::panels::cron::CronPanel;
 use crate::kit::panels::goal::GoalPanel;
 use crate::kit::panels::history_detail::HistoryDetailPanel;
-use crate::kit::panels::hooks::HooksPanel;
 use crate::kit::panels::login::LoginPanel;
 use crate::kit::panels::mcp::McpPanel;
 use crate::kit::panels::memory::MemoryPanel;
@@ -107,10 +106,6 @@ fn render_agent_panel() -> AnyElement<'static> {
     element!(AgentPanel()).into()
 }
 
-fn render_hooks_panel() -> AnyElement<'static> {
-    element!(HooksPanel()).into()
-}
-
 fn render_config_panel() -> AnyElement<'static> {
     element!(ConfigPanel()).into()
 }
@@ -183,7 +178,6 @@ fn render_mermaid_diagram_panel() -> AnyElement<'static> {
 /// - Ctrl+R = Cron
 /// - Ctrl+S = Status
 /// - Ctrl+L = Login
-/// - Ctrl+H = Hooks
 /// - Ctrl+J = Tasks
 /// - Ctrl+P = Plugin
 /// - Ctrl+G = Agent
@@ -198,7 +192,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'm',
         slash_command: "model",
         description: "Model alias selection",
-        priority: 2,
+        priority: 1,
         mutex_group: MutexGroup::Settings,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
@@ -210,7 +204,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'l',
         slash_command: "login",
         description: "Provider credentials",
-        priority: 3,
+        priority: 2,
         mutex_group: MutexGroup::Settings,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
@@ -229,24 +223,12 @@ pub const PANELS: &[PanelMeta] = &[
         render: render_agent_panel,
     },
     PanelMeta {
-        kind: PanelKind::Hooks,
-        title: "Hooks",
-        shortcut_letter: 'h',
-        slash_command: "hooks",
-        description: "Hook events",
-        priority: 1,
-        mutex_group: MutexGroup::Agent,
-        scope: PanelScope::Session,
-        layout: PanelLayout::fixed(60, 18),
-        render: render_hooks_panel,
-    },
-    PanelMeta {
         kind: PanelKind::Config,
         title: "Config",
         shortcut_letter: 'f',
         slash_command: "config",
         description: "PeriConfig editor",
-        priority: 4,
+        priority: 3,
         mutex_group: MutexGroup::Settings,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
@@ -258,7 +240,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 't',
         slash_command: "threads",
         description: "Thread history browser",
-        priority: 5,
+        priority: 4,
         mutex_group: MutexGroup::Thread,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
@@ -270,7 +252,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'x',
         slash_command: "mcp",
         description: "MCP server pool",
-        priority: 6,
+        priority: 5,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(60, 18),
@@ -282,7 +264,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "plugin",
         description: "Installed plugins",
-        priority: 7,
+        priority: 6,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(80, 24),
@@ -294,7 +276,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'r',
         slash_command: "cron-list",
         description: "Scheduled tasks",
-        priority: 8,
+        priority: 7,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(60, 18),
@@ -306,7 +288,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 's',
         slash_command: "status",
         description: "Service snapshot",
-        priority: 9,
+        priority: 8,
         mutex_group: MutexGroup::Info,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(60, 18),
@@ -318,7 +300,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'n',
         slash_command: "memory",
         description: "Persisted memory",
-        priority: 10,
+        priority: 9,
         mutex_group: MutexGroup::Info,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(60, 18),
@@ -330,7 +312,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'j',
         slash_command: "tasks",
         description: "Background tasks",
-        priority: 11,
+        priority: 10,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(60, 18),
@@ -342,7 +324,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'w',
         slash_command: "workflows",
         description: "Workflow runs",
-        priority: 12,
+        priority: 11,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(90, 14),
@@ -354,7 +336,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Agent user questions (auto-open)",
-        priority: 13,
+        priority: 12,
         mutex_group: MutexGroup::AskUser,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(60, 18),
@@ -366,7 +348,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: 'e',
         slash_command: "theme",
         description: "Color theme selection",
-        priority: 14,
+        priority: 13,
         mutex_group: MutexGroup::Settings,
         scope: PanelScope::Global,
         layout: PanelLayout::fixed(50, 24),
@@ -378,7 +360,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Subagent nested transcript detail",
-        priority: 15,
+        priority: 14,
         mutex_group: MutexGroup::Agent,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(90, 20),
@@ -390,7 +372,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Background shell task detail",
-        priority: 16,
+        priority: 15,
         mutex_group: MutexGroup::Tools,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(90, 20),
@@ -402,7 +384,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Current goal detail",
-        priority: 17,
+        priority: 16,
         mutex_group: MutexGroup::Info,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(70, 18),
@@ -414,7 +396,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Oversized history entry detail",
-        priority: 18,
+        priority: 17,
         mutex_group: MutexGroup::Info,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(80, 24),
@@ -426,7 +408,7 @@ pub const PANELS: &[PanelMeta] = &[
         shortcut_letter: '\0',
         slash_command: "",
         description: "Mermaid diagram overview, groups and source",
-        priority: 19,
+        priority: 18,
         mutex_group: MutexGroup::Info,
         scope: PanelScope::Session,
         layout: PanelLayout::fixed(90, 22),
@@ -439,7 +421,6 @@ pub fn panel_title(kind: PanelKind) -> String {
         PanelKind::Model => "panel-title-model",
         PanelKind::Login => "panel-title-login",
         PanelKind::Agent => "panel-title-agent",
-        PanelKind::Hooks => "panel-title-hooks",
         PanelKind::Config => "panel-title-config",
         PanelKind::ThreadBrowser => "panel-title-threads",
         PanelKind::Mcp => "panel-title-mcp",
@@ -490,7 +471,6 @@ pub fn panel_description(kind: PanelKind) -> String {
         PanelKind::Model => "panel-desc-model",
         PanelKind::Login => "panel-desc-login",
         PanelKind::Agent => "panel-desc-agent",
-        PanelKind::Hooks => "panel-desc-hooks",
         PanelKind::Config => "panel-desc-config",
         PanelKind::ThreadBrowser => "panel-desc-threads",
         PanelKind::Mcp => "panel-desc-mcp",

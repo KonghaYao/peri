@@ -70,6 +70,7 @@ impl CurrentTurn {
                 text: note.text,
                 level: note.level,
                 content_hash: note.content_hash,
+                standalone: note.standalone,
             });
         }
         self.invalidate_cache();
@@ -87,6 +88,7 @@ impl CurrentTurn {
                     text: note.text,
                     level: note.level,
                     content_hash: note.content_hash,
+                    standalone: note.standalone,
                 })
             })
             .collect()
@@ -285,6 +287,26 @@ impl CurrentTurn {
     /// 无流式文本时保持立即落段，note 天然位于已产出 AI 内容之后、后续内容之前，
     /// 不再依赖 `flush_current_turn()` 及其 `has_running_subagent` 守卫。
     pub fn push_system_note(&mut self, text: String, level: TuiNoteLevel, content_hash: u64) {
+        self.push_system_note_with_standalone(text, level, content_hash, false);
+    }
+
+    /// 注入独立展示的系统提示（不折进正文空档过程组），用于压缩状态等本地状态行。
+    pub fn push_standalone_system_note(
+        &mut self,
+        text: String,
+        level: TuiNoteLevel,
+        content_hash: u64,
+    ) {
+        self.push_system_note_with_standalone(text, level, content_hash, true);
+    }
+
+    fn push_system_note_with_standalone(
+        &mut self,
+        text: String,
+        level: TuiNoteLevel,
+        content_hash: u64,
+        standalone: bool,
+    ) {
         if self.text.len() > self.last_text_flush
             || self.reasoning.len() > self.last_reasoning_flush
         {
@@ -292,6 +314,7 @@ impl CurrentTurn {
                 text,
                 level,
                 content_hash,
+                standalone,
             });
             self.active = true;
             self.invalidate_cache();
@@ -302,6 +325,7 @@ impl CurrentTurn {
             text,
             level,
             content_hash,
+            standalone,
         });
         self.active = true;
         self.invalidate_cache();

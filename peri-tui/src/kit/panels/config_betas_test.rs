@@ -3,16 +3,16 @@
 //! 渲染输出本身不测（testing.md「不测 TUI 渲染输出」）；这里锁行模型派生、
 //! 切换写入的候选快照与保存失败回滚。
 //!
-//! ACP 注册表当前只含 `async-compact-v1`，面板按注册表渲染 beta 区块；切换机制用
-//! TUI 本地 beta 键与注册表键分别验证，保证新增 flag 时行模型、写入路径与生命周期
+//! 面板按注册表渲染 beta 区块；切换机制用
+//! TUI 本地 beta 键验证，保证新增 flag 时行模型、写入路径与生命周期
 //! 标注可用。
 
 use super::*;
 use crate::kit::atoms::{NOTIFICATION, PERI_CONFIG_HANDLE};
-use peri_acp_types::beta_flags::{ASYNC_COMPACT_V1, BETA_FLAGS};
+use peri_acp_types::beta_flags::BETA_FLAGS;
 use peri_config::betas::HISTORY_WINDOW_V1;
 
-const FLAG: &str = ASYNC_COMPACT_V1;
+const FLAG: &str = HISTORY_WINDOW_V1;
 
 /// 确保配置句柄存在（OnceLock：其他用例可能已建立，此处只保证非空）。
 pub(super) fn ensure_config_handle()
@@ -158,51 +158,10 @@ fn test_toggle_beta_flag_save_failure_rolls_back_memory_view() {
     );
 }
 
-/// `async-compact-v1` 出现在注册表驱动行模型中，经真实行激活写入
-/// `config.betas["async-compact-v1"]` 并更新内存视图。
+/// A local setting still survives a save/reload even with no session beta rows.
 #[test]
 #[serial_test::serial]
-fn registered_beta_row_switches_and_persists_registry_key() {
-    let handle = ensure_config_handle();
-    let previous = handle.read().config.betas.get(FLAG);
-    handle.write().config.betas.overrides.remove(FLAG);
-
-    let index = BETA_FLAGS
-        .iter()
-        .position(|flag| flag.id == FLAG)
-        .expect("async-compact-v1 必须登记在 BETA_FLAGS");
-    let row = CONFIG_ROWS.len() + 1 + index;
-    assert_eq!(
-        config_rows().get(row),
-        Some(&ConfigRow::BetaFlag(index)),
-        "行顺序必须与 BETA_FLAGS 一致"
-    );
-
-    let saved = std::sync::Arc::new(parking_lot::Mutex::new(None));
-    let captured = std::sync::Arc::clone(&saved);
-    super::activate_row_with(PERI_CONFIG_HANDLE.get(), row, true, move |candidate| {
-        *captured.lock() = Some(candidate.config.betas.get(FLAG));
-        Ok(())
-    });
-
-    assert_eq!(*saved.lock(), Some(Some(true)), "保存入口收到切换");
-    assert!(
-        super::read_beta_toggle(FLAG),
-        "保存成功后内存视图必须显示开启"
-    );
-
-    match previous {
-        Some(value) => handle.write().config.betas.set(FLAG, value),
-        None => {
-            handle.write().config.betas.overrides.remove(FLAG);
-        }
-    }
-}
-
-/// ConfigPanel 对 `async-compact-v1` 的切换经真实配置源落盘；重新加载后仍能识别该覆盖。
-#[test]
-#[serial_test::serial]
-fn registered_beta_toggle_persists_and_reloads_via_config_source() {
+fn local_beta_toggle_persists_and_reloads_via_config_source() {
     use crate::config::ConfigSource;
 
     let handle = ensure_config_handle();

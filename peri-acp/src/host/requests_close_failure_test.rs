@@ -22,8 +22,8 @@ use peri_acp_types::history_window::{
 };
 use peri_acp_types::messages::{MessageContent, MessageId};
 use peri_acp_types::session::{
-    EnqueueUserInputRequest, MqCancelOutcome, MqEnqueueOutcome, MqEntry, MqFilter, MqInput,
-    MqReceiveOutcome, MqReceiveSelection,
+    EnqueueUserInputRequest, MqCancelOutcome, MqEnqueueOutcome, MqEntry, MqFilter, MqHeader,
+    MqInput, MqReceiveOutcome, MqReceiveSelection,
 };
 use peri_acp_types::session_resources::BindingState;
 use peri_acp_types::session_resources::FrozenState;
@@ -68,12 +68,46 @@ struct FaultSwitch {
 struct FlakyResources {
     inner: Arc<dyn SessionResources>,
     switch: Arc<FaultSwitch>,
+    recovery: Option<Arc<RecoveryFault>>,
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryFault {
+    pub(super) child: String,
+    pub(super) fail_writes: usize,
+    pub(super) writes: parking_lot::Mutex<Vec<MessageId>>,
+    pub(super) fail_read: std::sync::atomic::AtomicBool,
+    pub(super) read_failed: std::sync::atomic::AtomicBool,
+    /// 对默认过滤的 `mq_headers`（激活资格查询）注入瞬时故障的剩余次数。
+    pub(super) fail_mq_headers: std::sync::atomic::AtomicUsize,
+    /// 实际发生的注入失败次数，用于断言查询确实被尝试。
+    pub(super) mq_header_failures: std::sync::atomic::AtomicUsize,
+}
+
+impl RecoveryFault {
+    pub(super) fn wrap(
+        self: &Arc<Self>,
+        inner: Arc<dyn SessionResources>,
+    ) -> Arc<dyn SessionResources> {
+        Arc::new(FlakyResources {
+            inner,
+            switch: Arc::new(FaultSwitch {
+                kind: CloseFault::None,
+                armed: std::sync::atomic::AtomicBool::new(false),
+            }),
+            recovery: Some(self.clone()),
+        })
+    }
 }
 
 macro_rules! forward_session_resources_except_close {
     ($( $method:ident ( $( $argument:ident : $kind:ty ),* ) -> $output:ty; )*) => {
         #[async_trait]
         impl SessionResources for FlakyResources {
+            fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
+                self.inner.local_dispatch_namespace()
+            }
+
             fn oauth_credentials(
                 &self,
             ) -> Option<Arc<dyn peri_acp_types::oauth_credentials::OAuthCredentialPort>> {
@@ -99,10 +133,54 @@ macro_rules! forward_session_resources_except_close {
                 self.inner.$method($( $argument ),*).await
             })*
 
+            async fn mq_headers(
+                &self,
+                thread_id: &ThreadId,
+                filter: MqFilter,
+            ) -> SessionResourceResult<Vec<MqHeader>> {
+                let default_filter = !filter.user_input_only
+                    && filter.selected_user_inputs.is_none()
+                    && filter.sources.is_empty()
+                    && filter.kinds.is_empty()
+                    && filter.after.is_none()
+                    && filter.limit.is_none();
+                if default_filter {
+                    if let Some(fault) = self.recovery.as_ref() {
+                        use std::sync::atomic::Ordering;
+                        let mut remaining = fault.fail_mq_headers.load(Ordering::Acquire);
+                        while remaining > 0 {
+                            match fault.fail_mq_headers.compare_exchange_weak(
+                                remaining,
+                                remaining - 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    fault.mq_header_failures.fetch_add(1, Ordering::AcqRel);
+                                    return Err(SessionResourceError::new(
+                                        SessionResourceErrorKind::Unavailable {
+                                            detail: "injected: mq headers unavailable".to_owned(),
+                                        },
+                                    ));
+                                }
+                                Err(actual) => remaining = actual,
+                            }
+                        }
+                    }
+                }
+                self.inner.mq_headers(thread_id, filter).await
+            }
+
             async fn load_session_meta(
                 &self,
                 id: &ThreadId,
             ) -> SessionResourceResult<ThreadMeta> {
+                if let Some(fault) = self.recovery.as_ref().filter(|fault| &fault.child == id) {
+                    if fault.fail_read.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        fault.read_failed.store(true, std::sync::atomic::Ordering::Release);
+                        return Err(SessionResourceError::new(SessionResourceErrorKind::Timeout));
+                    }
+                }
                 if self.switch.kind == CloseFault::ReadMeta
                     && self.switch.armed.load(std::sync::atomic::Ordering::Acquire)
                 {
@@ -113,6 +191,31 @@ macro_rules! forward_session_resources_except_close {
                     ));
                 }
                 self.inner.load_session_meta(id).await
+            }
+
+            async fn finalize_child_terminal(
+                &self,
+                child: &ThreadId,
+                status: AgentStatus,
+                work_state: WorkState,
+                target: &ThreadId,
+                message: MqInput,
+            ) -> SessionResourceResult<MqEnqueueOutcome> {
+                let fault = self.recovery.as_ref().filter(|fault| &fault.child == child);
+                if let Some(fault) = fault {
+                    let mut writes = fault.writes.lock();
+                    writes.push(message.id);
+                    if writes.len() <= fault.fail_writes {
+                        return Err(SessionResourceError::new(SessionResourceErrorKind::Timeout));
+                    }
+                }
+                let outcome = self.inner.finalize_child_terminal(
+                    child, status, work_state, target, message,
+                ).await?;
+                if let Some(fault) = fault.filter(|fault| fault.fail_writes == 0) {
+                    fault.fail_read.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(outcome)
             }
 
             async fn mark_session_closing(&self, id: &ThreadId) -> SessionResourceResult<()> {
@@ -149,15 +252,18 @@ forward_session_resources_except_close! {
     load_frozen_state(id: &ThreadId) -> FrozenState;
     load_session_binding(id: &ThreadId) -> BindingState;
     validate_bound_workspace(id: &ThreadId, check: BindingRecheck) -> ResolvedWorkspace;
+    set_title_if_absent(id: &ThreadId, title: &str) -> bool;
     load_session_history(id: &ThreadId) -> Vec<PersistedPayload>;
     load_rewind_candidates(id: &ThreadId, limit: usize) -> Vec<RewindCandidate>;
     load_history_page(id: &ThreadId, cursor: Option<&HistoryCursor>, limit: usize, byte_budget: usize) -> HistoryPage;
     load_history_segment(id: &ThreadId, cursor: Option<&HistoryForwardCursor>, limit: usize, byte_budget: usize) -> HistorySegment;
     history_page_bounds(id: &ThreadId) -> HistoryPageBounds;
+    initial_history_anchor(id: &ThreadId) -> (HistoryPageBounds, Option<MessageId>);
     history_window_bounds(id: &ThreadId) -> SessionHistoryWindowBounds;
     load_history_window_page(id: &ThreadId, plan: &HistoryWindowPagePlan) -> HistoryWindowRows;
     seek_history_window(id: &ThreadId, source: HistorySource, anchor: MessageId, before_limit: usize, after_limit: usize, byte_budget: usize, committed_tail: &HistoryCommittedTail) -> HistoryWindowRows;
     load_history_body_chunk(id: &ThreadId, source: HistorySource, entry_id: MessageId, offset: u64, max_bytes: u32, committed_tail: Option<&HistoryCommittedTail>, read_ticket: &HistoryReadTicket) -> HistoryBodyChunk;
+    read_history_entry_metadata(id: &ThreadId, source: HistorySource, entry_id: MessageId, committed_tail: Option<&HistoryCommittedTail>, read_ticket: &HistoryReadTicket) -> peri_acp_types::session_resources::HistoryEntryMetadata;
     load_entry_positions(id: &ThreadId) -> HashMap<MessageId, u64>;
     inherited_archive_root(id: &ThreadId, source: &ThreadId, anchor: MessageId) -> peri_acp_types::context_archive::ArchiveRoot;
     read_archive_metadata(id: &ThreadId, query: &peri_acp_types::context_archive::ArchiveMetadataQuery) -> peri_acp_types::context_archive::ArchiveMetadataPage;
@@ -188,6 +294,7 @@ forward_session_resources_except_close! {
     remove_history_entries(id: &ThreadId, ids: &[MessageId]) -> ();
     update_session_meta(id: &ThreadId, patch: &SessionMetaPatch) -> ();
     set_work_state(id: &ThreadId, state: WorkState) -> ();
+    try_begin_automatic_work(id: &ThreadId) -> bool;
     settle_work_state_after_turn(id: &ThreadId) -> bool;
     set_context_usage(id: &ThreadId, tokens: Option<u64>) -> ();
     delete_session_tree(id: &ThreadId) -> ();
@@ -199,7 +306,6 @@ forward_session_resources_except_close! {
     mq_receive(thread_id: &ThreadId, selection: MqReceiveSelection) -> MqReceiveOutcome;
     mq_clear(thread_id: &ThreadId) -> ();
     mq_history_contains(thread_id: &ThreadId, id: MessageId) -> bool;
-    finalize_child_terminal(child: &ThreadId, status: AgentStatus, work_state: WorkState, target: &ThreadId, message: MqInput) -> MqEnqueueOutcome;
     settle_terminal_without_result(child: &ThreadId, status: AgentStatus, work_state: WorkState) -> TerminalSettlementOutcome;
     settle_retained_mq(thread_id: &ThreadId, reminders: &[peri_acp_types::session::RetainedReminder], rows: &[MqEntry]) -> ();
 }
@@ -251,6 +357,7 @@ impl CloseHarness {
         let resources: Arc<dyn SessionResources> = Arc::new(FlakyResources {
             inner,
             switch: Arc::clone(&switch),
+            recovery: None,
         });
         let cfg = Arc::new(
             crate::host::requests::tests::build_server_config(

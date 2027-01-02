@@ -55,29 +55,31 @@ impl PluginSourceAdmission {
         }
     }
 
-    /// 会话准备（严格只读）聚合：`Closed` ⇒ `Ok(None)` 且**不读插件目录**
+    /// 会话准备（只读）聚合：`Closed` ⇒ `Ok(None)` 且**不读插件目录**
     /// （不产生清单解析副作用，也不留下可被照抄的候选内容）。
+    /// 开启时单个插件的清单/配置错误只跳过该插件并记录诊断，其余插件返回。
     pub fn load_aggregated_readonly(
         self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Option<PluginLoadResult>, LoaderError> {
         if self.is_closed() {
             return Ok(None);
         }
-        loader::load_enabled_plugins_aggregated_readonly(claude_dir, cwd).map(Some)
+        loader::load_enabled_plugins_aggregated_readonly(plugin_dir_root, cwd).map(Some)
     }
 
-    /// MCP 合并的插件输入：`Closed` ⇒ 空列表且**不读插件目录**（严格 MCP 路径
-    /// 的失败也不会被触发——关闭的会话不因插件 MCP 配置而启动失败）。
+    /// MCP 合并的插件输入：`Closed` ⇒ 空列表且**不读插件目录**（关闭的会话
+    /// 不因插件配置读取而触发解析）；开启时按插件独立校验，非法插件 MCP
+    /// 声明只跳过该插件，不连坐其他插件。
     pub fn load_for_mcp(
         self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Vec<LoadedPlugin>, LoaderError> {
         if self.is_closed() {
             return Ok(Vec::new());
         }
-        loader::load_enabled_plugins_for_mcp(claude_dir, cwd)
+        loader::load_enabled_plugins_for_mcp(plugin_dir_root, cwd)
     }
 }

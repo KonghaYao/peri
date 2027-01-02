@@ -45,9 +45,6 @@ pub trait SessionResources: Send + Sync {
     fn local_dispatch_namespace(&self) -> Option<&Path> {
         None
     }
-    fn compact_slots(&self) -> Option<&dyn super::CompactSlotWriter> {
-        None
-    }
     fn oauth_credentials(
         &self,
     ) -> Option<std::sync::Arc<dyn crate::oauth_credentials::OAuthCredentialPort>> {
@@ -177,7 +174,13 @@ pub trait SessionResources: Send + Sync {
         &self,
         id: &ThreadId,
     ) -> SessionResourceResult<ActiveSessionSnapshot> {
-        self.load_session_snapshot(id).await.map(Into::into)
+        let mut active: ActiveSessionSnapshot = self.load_session_snapshot(id).await?.into();
+        crate::store::history::restore_compact_order_read(
+            &mut active.payloads,
+            &active.flags,
+            PersistedPayload::id,
+        );
+        Ok(active)
     }
 
     /// Read the frozen inherited context and active own projections at the same storage
@@ -194,7 +197,7 @@ pub trait SessionResources: Send + Sync {
         })
     }
 
-    /// Full compact 提交后按旧字节替换，冲突不得覆盖其他宿主的更新。
+    /// 异步摘要发布后按旧字节替换，冲突不得覆盖其他宿主的更新。
     async fn replace_frozen_if_equal(
         &self,
         _id: &ThreadId,
@@ -254,7 +257,7 @@ pub trait SessionResources: Send + Sync {
     /// 有界读取会话级回退候选：只返回 `Human` 且剥离 `system-reminder` 后仍有用户文本的
     /// 条目，最新在前，最多 `limit` 条。
     ///
-    /// - **不过滤 `excluded`**：被 Full Compact 归档的 user 消息仍是合法回退目标。
+    /// - **不过滤 `excluded`**：被历史版本归档的 user 消息仍是合法回退目标。
     /// - 返回的 `text` 是原始正文，预览清洗（剥离注入块、200 字符截断）留给 ACP。
     /// - 实现**不得**为了取出 user 行而解码 Ai/Tool 正文；生产后端必须用读取条件把
     ///   非 user 行挡在解码之前。
@@ -308,7 +311,7 @@ pub trait SessionResources: Send + Sync {
     /// 标准客户端完整回放的读取入口（需求 §5.3）。
     ///
     /// 与 [`Self::load_history_page`]（向「更早」翻页、读归档区）是两条读取，方向与过滤规则
-    /// 都不同：这条读的是**完整历史**（继承区 + 全部自有行，含 Full 归档原文），核心不必
+    /// 都不同：这条读的是**完整历史**（继承区 + 全部自有行，含异步压缩归档原文），核心不必
     /// 重新持有整份历史，出口按段流式投影。
     ///
     /// - `cursor = None`：本次回放的**首段**。返回**全部继承区 payload**（来自单行
@@ -768,6 +771,15 @@ pub trait SessionResources: Send + Sync {
         Err(SessionResourceError::unsupported())
     }
 
+    /// 只撤销已准入身份的执行资格。其他首次接纳的输入与判断必须在同一事务中核对。
+    async fn stop_work_for_inputs(
+        &self,
+        _id: &ThreadId,
+        _inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        Err(SessionResourceError::unsupported())
+    }
+
     /// 自动准入原子地把活动线程的 idle 或 working 写为 working。仅命中并提交返回 true，
     /// stopped 或终态不变并返回 false。会话缺失或无法确认命中时返回错误。
     async fn try_begin_automatic_work(&self, _id: &ThreadId) -> SessionResourceResult<bool> {
@@ -908,12 +920,10 @@ pub trait SessionResources: Send + Sync {
 
     /// 本地 child 终态结算：终态、工作意图与结果消息的 MQ 接纳一次提交。
     ///
-    /// 语义要求：三条事实都生效才返回成功。幂等判据是「这次结算是否已落地」：child
-    /// 已是终态 **且** 结果消息的稳定 ID 已在目标 thread 的 MQ 或历史里时，重复结算
-    /// 必须返回成功的 no-op（child 状态、`work_state` 与目标 MQ 都不变）；同 ID 但尚未
-    /// 落地的重试继续走写入路径。`target` 必须与 `child` 同属一棵会话树（通常是父会话，
-    /// 恢复期可能是 child 自己）。消息以稳定 ID 幂等接纳，重复提交得到
-    /// `Existing`/`AlreadyHandedOff`。
+    /// 同一结果 ID 的重复结算要核对目标 MQ 或历史中的原正文。相同内容返回
+    /// `Existing`/`AlreadyHandedOff`，不授予额外资格。不同内容明确报告冲突。
+    /// child 终态只能写一次，迟到的其他结果不能改写已提交终态。
+    /// `target` 必须与 `child` 同属一棵会话树。
     ///
     /// 后端必须覆写为单事务/单批；没有原子结算能力时返回 `Unsupported`，不写部分事实。
     async fn finalize_child_terminal(

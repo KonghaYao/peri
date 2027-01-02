@@ -211,11 +211,7 @@ pub(super) async fn run_prompt_attempt(
     input_ticket: Option<super::super::user_input::UserInputRun>,
     completion: Option<crate::session::event_sink::AttemptCompletion>,
     notifications: &super::super::execution::ExecutionNotifications,
-    attempt_activation: Option<&(
-        Arc<crate::session::SessionActivation>,
-        Option<peri_acp_types::session::MqWatermark>,
-        u64,
-    )>,
+    attempt_activation: Option<&Arc<crate::session::SessionActivation>>,
 ) -> Result<outcome::PromptOutcome, AcpError> {
     // Borrow deployment services; turn-owned callbacks clone only their existing handles.
     // Provider/config snapshots remain below, after the session snapshot is captured.
@@ -227,7 +223,6 @@ pub(super) async fn run_prompt_attempt(
     let cron_scheduler = deployment.cron_scheduler.clone();
     let plugin_skill_roots = deployment.plugin_skill_roots.as_slice();
     let plugin_loaded = deployment.plugin_loaded.as_slice();
-    let hook_groups = deployment.hook_groups.as_slice();
     let mcp_pool = deployment.mcp_pool.clone();
     let tool_search_index = deployment.tool_search_index.clone();
     let agent_catalog = deployment.agent_catalog.clone();
@@ -300,6 +295,12 @@ pub(super) async fn run_prompt_attempt(
         Arc::clone(&user_input_mailbox),
         input_attempt.clone(),
     );
+    if session_manager
+        .get_session(&session_id)
+        .is_some_and(|runtime| runtime.recovery_parent().is_some())
+    {
+        user_input_mailbox.bind_recovered_child_prompt(&input_attempt);
+    }
     if managed_input {
         super::super::user_input::publish_run_started(
             &session_id,
@@ -364,11 +365,6 @@ pub(super) async fn run_prompt_attempt(
     // activation 监听器必须在移交正文**之前**建立：它是可失败的启动步骤，
     // 失败时 Host 仍持有有效上下文，下一次使用不受影响。
     if let Some(sender) = &cont_tx {
-        if !continuation || managed_input {
-            if let Some(runtime) = session_manager.get_session(&session_id) {
-                runtime.activation.allow();
-            }
-        }
         super::super::activation::ensure_listener(&session_id, sessions, deployment, sender)?;
     }
     // Read session data under lock, then release immediately.
@@ -626,7 +622,6 @@ pub(super) async fn run_prompt_attempt(
         thread_id: Some(thread_id.clone()),
         plugin_skill_roots: plugin_skill_roots.to_vec(),
         plugin_loaded: plugin_loaded.to_vec(),
-        hook_groups: hook_groups.to_vec(),
         cron_scheduler,
         mcp_pool,
         session_mcp_catalog,
@@ -644,16 +639,7 @@ pub(super) async fn run_prompt_attempt(
             None
         },
         request_id,
-        allow_await_wake: true,
-        continuation_notify: cont_tx,
         user_input_mailbox: Some(Arc::clone(&user_input_mailbox)),
-        async_result_mailbox: session_manager
-            .get_session(&session_id)
-            .map(|session| Arc::clone(&session.async_result_mailbox)),
-        compact_exposure: session_manager
-            .get_session(&session_id)
-            .map(|session| Arc::clone(&session.compact_exposure))
-            .unwrap_or_default(),
         pending_compact: session_manager
             .get_session(&session_id)
             .map(|session| Arc::clone(&session.pending_compact)),
@@ -722,41 +708,18 @@ pub(super) async fn run_prompt_attempt(
     let steered = result.stop_reason == executor::PromptStopReason::Cancelled
         && user_input_mailbox.is_steer_interruption(&input_attempt);
     if !result.ok || result.failure.is_some() {
-        if let Some((activation, watermark, result_watermark)) = attempt_activation {
+        if let Some(activation) = attempt_activation {
             if result.stop_reason == executor::PromptStopReason::Cancelled {
-                if steered {
-                    // 模型调用/流式期间的显式发送打断当前 turn：MQ 已放行输入，
-                    // 收尾后必须继续调度。工具批次/空闲阶段的立即发送走软注入，
-                    // 不会进入取消分支。
-                    tracing::debug!(
-                        session_id = %session_id,
-                        thread_id = %thread_id,
-                        attempt_id = %notifications.attempt_id,
-                        reason = "steer",
-                        "steer interruption keeps activation armed"
-                    );
-                } else {
-                    activation.suppress();
-                }
-                // Stop 优先：未覆盖结果暂停，新完成通知也不能绕过显式继续。
-                if let Some(runtime) = deployment.session_manager.get_session(&session_id) {
-                    runtime.async_result_mailbox.suspend_scope("cancelled");
+                if !steered {
+                    // Act may finish registering an accepted task while Stop is draining.
+                    let existing = session_manager
+                        .get_session(&session_id)
+                        .filter(|runtime| Arc::ptr_eq(&runtime.activation, activation))
+                        .map(|runtime| runtime.task_manager.registrations());
+                    activation.stop_turn(existing);
                 }
             } else {
-                activation.record_failed_attempt(watermark.clone());
-                activation.record_failed_result_watermark(*result_watermark);
-                // 阶段内部已按阶段记录；这里是未进入阶段或早退失败的兜底：未覆盖
-                // 结果保留为 Blocked，不自动重试。
-                if let Some(runtime) = deployment.session_manager.get_session(&session_id) {
-                    let summary = result
-                        .failure
-                        .as_ref()
-                        .map(|failure| failure.public_message.clone())
-                        .unwrap_or_else(|| format!("{:?}", result.stop_reason));
-                    runtime
-                        .async_result_mailbox
-                        .block_uncovered("prompt", &summary);
-                }
+                activation.record_failed_attempt();
             }
         }
     }
@@ -780,6 +743,7 @@ pub(super) async fn run_prompt_attempt(
         &session_id,
         continuation && !managed_input,
         steered,
+        attempt_activation.map(|a| a.inputs()).unwrap_or_default(),
         result,
         Some(deployment.session_resources.clone()),
     )
@@ -801,6 +765,7 @@ pub(in super::super) async fn finish_prompt_turn(
     session_id: &str,
     continuation: bool,
     steered: bool,
+    inputs: Arc<[peri_acp_types::messages::MessageId]>,
     result: executor::PromptResult,
     session_resources: Option<Arc<dyn peri_acp_types::session_resources::SessionResources>>,
 ) -> Result<Value, AcpError> {
@@ -835,7 +800,7 @@ pub(in super::super) async fn finish_prompt_turn(
                 );
                 // The writer barrier completes before PromptResult is built, even on cancel
                 // or model/forwarder failure. The snapshot carries the effective payload set
-                // only: bodies released by a successful Full Compact are absent (excluded).
+                // only: bodies released by a successful compaction are absent (excluded).
                 // Full canonical history is reconstructed from storage.
                 if peri_agent::session::memory_probe::observations_enabled() {
                     adoption_memory = Some((
@@ -864,7 +829,7 @@ pub(in super::super) async fn finish_prompt_turn(
     if let Some((before, after)) = adoption_memory {
         peri_agent::session::memory_probe::log_payload_adoption(session_id, &before, &after);
     }
-    // Full compact 的 durable 确认已经在 PromptResult 构造前完成；这里只读取**存储事实**
+    // 异步压缩的 durable 确认已经在 PromptResult 构造前完成；这里只读取**存储事实**
     // 更新轻量 checkpoint/tail，不由 UI 事件反推提交成功。失败只撤销窗口可信元数据，
     // 不把已经提交成功的 turn 改成失败。
     if let (Some(resources), Some(thread_id), Some(generation), Some(structure)) = (
@@ -906,9 +871,9 @@ pub(in super::super) async fn finish_prompt_turn(
             }
         }
     }
-    // 用户 Stop 写 stopped。发送新输入打断旧请求时，wire 仍回 cancelled，
-    // 但工作意图按普通收尾裁决。MQ 中待处理的输入保持 working，并发 Stop
-    // 已写入的 stopped 也不会被解除。提交结果不确定时不写（设计 §5.1）。
+    // 用户 Stop 写 stopped。Force Steer 只中断旧模型请求，原工作仍需重算。
+    // 发送选择只在线有效，不能从持久 MQ 中的草稿反推。保留原有工作意图，
+    // 直到后续执行收尾，同时避免覆盖并发 Stop 已写入的 stopped。
     //
     // 冷 child 恢复的本轮跳过工作意图：终态与 `work_state` 由 prompt dispatch 的
     // `finalize_child_terminal` 与结果消息一次提交（设计 §5.3），这里只更新占用快照。
@@ -921,11 +886,10 @@ pub(in super::super) async fn finish_prompt_turn(
             let thread_id = ThreadId::from(thread_id.clone());
             if !recovery_settlement_pending {
                 let written = match work_state {
-                    WorkState::Stopped if !steered => {
-                        super::super::work_state::set_work_state_with_retry(
-                            resources,
-                            &thread_id,
-                            WorkState::Stopped,
+                    WorkState::Stopped if steered => Ok(()),
+                    WorkState::Stopped => {
+                        super::super::work_state::stop_work_with_retry(
+                            resources, &thread_id, &inputs,
                         )
                         .await
                     }

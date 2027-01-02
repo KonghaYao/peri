@@ -1,8 +1,8 @@
-use super::{async_trait, hook_state, AgentResult, Arc, Middleware, RwLock};
+use super::{async_trait, Arc, Middleware, RwLock};
 
 /// AgentsMdMiddleware - 注入项目指引文件（AGENTS.md / CLAUDE.md）
 ///
-/// 内容来自会话冻结的项目指令（Full Compact 刷新后的整份快照同样经
+/// 内容来自会话冻结的项目指令（摘要发布后刷新得到的整份快照同样经
 /// `frozen_contribution` 提供）；本类型不执行文件系统 I/O。
 pub struct AgentsMdMiddleware {
     /// 无刷新快照时的贡献文本（构造时由冻结内容合成；只读使用）。
@@ -82,10 +82,5 @@ impl Middleware for AgentsMdMiddleware {
             .filter(|p| !p.trim().is_empty())
             .collect();
         (!parts.is_empty()).then(|| parts.join("\n\n"))
-    }
-
-    async fn before_agent(&self, _state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        // 内容由冻结快照或其提交后的整份刷新提供，不在普通 Reason 重读 workspace。
-        Ok(())
     }
 }

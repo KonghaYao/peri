@@ -210,35 +210,7 @@ impl LangfuseTracer {
             .expect("generation existence checked before removal");
 
         let end_time = crate::langfuse::tracer::event_builder::now_rfc3339();
-        let usage_details: Option<std::collections::HashMap<String, i32>> =
-            usage.map(usage::build_usage_details);
-        let usage_map: Option<std::collections::HashMap<String, serde_json::Value>> =
-            usage.map(|u| {
-                let mut map = std::collections::HashMap::new();
-                map.insert("input".to_string(), serde_json::json!(u.input_tokens));
-                map.insert("output".to_string(), serde_json::json!(u.output_tokens));
-                map.insert(
-                    "total".to_string(),
-                    serde_json::json!(u.input_tokens + u.output_tokens),
-                );
-                // 缓存 token 必须加入 usage map，否则 OTEL 转换后
-                // langfuse.observation.usage_details 不含 cache，Tokens 面板不显示
-                if let Some(cache_read) = u.cache_read_input_tokens {
-                    map.insert(
-                        "cache_read_input_tokens".to_string(),
-                        serde_json::json!(cache_read),
-                    );
-                }
-                if let Some(cache_create) = u.cache_creation_input_tokens {
-                    map.insert(
-                        "cache_creation_input_tokens".to_string(),
-                        serde_json::json!(cache_create),
-                    );
-                }
-                map
-            });
-
-        // parent 已在消费 tracker state 前解析，避免 ownership 暂不可用时永久丢失。
+        let usage_details = usage.map(usage::build_usage_details);
 
         // 合并 retry metadata + token 用量到 metadata 字段（Langfuse UI 可见）
         let mut meta = gen_end.retry_metadata.unwrap_or(serde_json::json!({}));
@@ -274,8 +246,11 @@ impl LangfuseTracer {
                 );
                 obj.insert(
                     "total_tokens".to_string(),
-                    serde_json::json!(u.input_tokens + u.output_tokens),
+                    serde_json::json!(u64::from(u.input_tokens) + u64::from(u.output_tokens)),
                 );
+                if !usage::valid_cache_counts(u) {
+                    obj.insert("inconsistent_cache_counts".into(), serde_json::json!(true));
+                }
                 // 历史 TokenUsage 曾携带 first_token_time（TTFB 指标），
                 // 但 v2 路径（ObserveEvent::LlmCallEnd）迁移前就恒为 None；peri_model::TokenUsage
                 // 不包含该字段。TTFB 随旧 LLM facade 一并退役，此处不再计算。
@@ -341,7 +316,7 @@ impl LangfuseTracer {
             model: Some(model.to_string()),
             model_parameters: None,
             usage_details,
-            usage: usage_map,
+            usage: None,
             cost_details: None,
             prompt_name: None,
             prompt_version: None,
@@ -402,17 +377,16 @@ impl LangfuseTracer {
     /// 缓存命中率过低时创建 Warning Event
     fn emit_cache_warning_if_needed(&mut self, step: usize, usage: &TokenUsage) {
         let input_tokens = usage.input_tokens as f64;
-        let cache_read = usage.cache_read_input_tokens.unwrap_or(0) as f64;
+        // 未报告缓存读取与明确报告 0 次命中是两种不同的观测。
+        let Some(cache_read) = usage.cache_read_input_tokens else {
+            return;
+        };
 
         // 仅在输入 token > 10000 且缓存命中率 < 20% 时告警
-        if input_tokens < 10000.0 {
+        if input_tokens <= 10000.0 || !usage::valid_cache_counts(usage) {
             return;
         }
-        let hit_rate = if input_tokens > 0.0 {
-            cache_read / input_tokens
-        } else {
-            1.0
-        };
+        let hit_rate = f64::from(cache_read) / input_tokens;
         if hit_rate >= 0.2 {
             return;
         }

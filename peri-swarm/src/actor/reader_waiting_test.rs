@@ -56,6 +56,10 @@ async fn waiting_attempt_preserves_turn_state_and_continues_output_index_and_usa
     assert_eq!(waiting.completed_at, None);
     assert_eq!(waiting.error, None);
     assert!(log.has_open_turn());
+    let lease = Arc::new(());
+    let retained = Arc::downgrade(&lease);
+    log.retain_open_turn("turn_1", lease);
+    assert!(retained.upgrade().is_some());
 
     log.ingest("session/update", &running("req-2", "continuation"))
         .await;
@@ -71,6 +75,7 @@ async fn waiting_attempt_preserves_turn_state_and_continues_output_index_and_usa
         .await;
     let completed = turn(store.as_ref()).await;
     assert_eq!(completed.status, TurnStatus::Completed);
+    assert!(retained.upgrade().is_none());
     assert!(completed.completed_at.is_some());
     assert_eq!(completed.started_at, started.started_at);
     assert_eq!(completed.usage.unwrap()["input_tokens"], 14);
@@ -94,6 +99,25 @@ async fn waiting_attempt_preserves_turn_state_and_continues_output_index_and_usa
             .count(),
         2
     );
+}
+
+#[tokio::test]
+async fn cancellation_releases_the_waiting_turn_lease_and_rejects_late_handoff() {
+    let Fixture { log, .. } = fixture().await;
+    log.begin_turn("req-1", "turn_1").await.unwrap();
+    log.ingest("session/update", &idle("req-1", "end_turn", true))
+        .await;
+    let lease = Arc::new(());
+    let retained = Arc::downgrade(&lease);
+    log.retain_open_turn("turn_1", lease);
+    assert!(retained.upgrade().is_some());
+    assert!(log.cancel_waiting_turn("turn_1").await.unwrap());
+    assert!(retained.upgrade().is_none());
+
+    let late = Arc::new(());
+    let released = Arc::downgrade(&late);
+    log.retain_open_turn("turn_1", late);
+    assert!(released.upgrade().is_none());
 }
 
 #[tokio::test]

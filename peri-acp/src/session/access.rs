@@ -1,7 +1,6 @@
 //! executor 所需的会话访问端口与共享句柄投影。
 
 use std::str::FromStr;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use peri_acp_types::command_registry::CommandRegistry;
@@ -100,7 +99,7 @@ impl SessionManager {
             .map(|s| s.v2_message_queue.clone())
     }
 
-    /// 获取指定 session 的 SessionInbox（await-wake wrapper）。
+    /// 获取指定 session 的 SessionInbox。
     ///
     /// Lazy-init：首次调用时创建 `SessionInbox` 包装该 session 的
     /// `v2_message_queue`，存入 `AcpSession.session_inbox` 后续调用直接返回。
@@ -125,19 +124,6 @@ impl SessionManager {
             None
         }
     }
-
-    /// 读取 session 的 idle-suspended 标志（await_wake 挂起期间为 true）。
-    ///
-    /// 宿主 `dispatch_prompt_turn` 在等待 per-session prompt lock 之前检查：
-    /// 挂起中到达的用户 prompt 应注入 inbox 唤醒 loop，而不是在锁上阻塞
-    /// 至当前 turn 完成。session 不存在时返回 false（走正常排队路径）。
-    pub fn is_idle_suspended(&self, session_id: &str) -> bool {
-        self.inner
-            .sessions
-            .get(session_id)
-            .map(|s| s.idle_suspended.load(std::sync::atomic::Ordering::Acquire))
-            .unwrap_or(false)
-    }
 }
 impl SessionAccessPort for SessionManager {
     fn task_terminal_delivery(
@@ -148,12 +134,9 @@ impl SessionAccessPort for SessionManager {
         if session.cancel_token.is_cancelled() {
             return None;
         }
-        Some(
-            peri_agent::session::bg_complete::queue_terminal_delivery_with_mailbox(
-                session.v2_message_queue.clone(),
-                Arc::clone(&session.async_result_mailbox),
-            ),
-        )
+        Some(peri_agent::session::bg_complete::queue_terminal_delivery(
+            session.v2_message_queue.clone(),
+        ))
     }
 
     fn v2_message_queue(&self, session_id: &str) -> Option<peri_acp_types::session::MessageQueue> {
@@ -165,13 +148,6 @@ impl SessionAccessPort for SessionManager {
         session_id: &str,
     ) -> Option<Arc<peri_acp_types::session::SessionInbox>> {
         self.session_inbox_for(session_id)
-    }
-
-    fn idle_suspended_flag(&self, session_id: &str) -> Option<Arc<AtomicBool>> {
-        self.inner
-            .sessions
-            .get(session_id)
-            .map(|s| s.idle_suspended.clone())
     }
 
     fn task_manager(
@@ -232,10 +208,6 @@ impl SessionAccessPort for SessionManager {
                 session.active_agents.remove(thread_id);
             }
         }))
-    }
-
-    fn cancel_cascade_children(&self, session_id: &str) {
-        self.cancel_cascade_children_for(session_id);
     }
 
     fn cron_bridge_for(&self, session_id: &str) -> bool {

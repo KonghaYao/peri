@@ -119,7 +119,12 @@ async fn mcp_info_is_visible_without_starting_a_model_iteration() {
     let result = crate::agent::stages::run_react_loop(context.clone(), 1).await;
     assert!(matches!(result, LoopResult::Completed));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(context.session.async_result_mailbox.pending_count(), 0);
+    assert!(context
+        .session
+        .transcript
+        .read()
+        .compact_protected_ids()
+        .is_empty());
     let messages = session
         .transcript()
         .read()
@@ -195,16 +200,16 @@ async fn test_run_react_loop_empty_queue_with_zero_budget_completes_in_receive()
 /// [回归测试] 有待处理 prompt 但语义预算为零时，只允许 Receive 消费消息。
 ///
 /// 历史背景：预算检查需要位于 Receive 与语义阶段之间，既不能跳过消息消费，也不能
-/// 推进 step、运行 before_agent、调用模型或工具。
+/// 推进 step、运行 before_input、调用模型或工具。
 #[tokio::test]
 async fn test_run_react_loop_prompt_with_zero_budget_returns_max_iterations() {
-    let before_agent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let before_input_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prompt_visible = Arc::new(std::sync::Mutex::new(Vec::new()));
     let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let tool_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut chain = crate::middleware::MiddlewareChain::new();
     chain.add(Box::new(IterationBudgetProbe {
-        calls: Arc::clone(&before_agent_calls),
+        calls: Arc::clone(&before_input_calls),
         prompt_visible: Arc::clone(&prompt_visible),
         prompt_marker: "zero budget prompt",
         recall_marker: "zero budget recall",
@@ -242,7 +247,7 @@ async fn test_run_react_loop_prompt_with_zero_budget_returns_max_iterations() {
     ));
     assert_eq!(llm_calls.load(Ordering::SeqCst), 0);
     assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(before_agent_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(before_input_calls.load(Ordering::SeqCst), 0);
     assert!(prompt_visible
         .lock()
         .expect("prompt visible lock mutex must remain unpoisoned throughout the test")
@@ -313,20 +318,14 @@ async fn test_run_react_loop_required_reason_beyond_limit_returns_max_iterations
     assert_single_turn_completed(&mut handles, 1);
 }
 
-/// [回归测试] idle await_wake 与随后重试的 Receive 不得消耗语义迭代预算。
-///
-/// 历史背景：旧外层 `for` 把首次空 Receive 的 idle 挂起算作一次迭代，limit=1 时
-/// prompt 唤醒后尚未运行 Reason 就误报超限；before_agent 也不得在挂起前提前执行。
 #[tokio::test]
-async fn test_run_react_loop_idle_wake_does_not_consume_iteration_budget() {
-    let before_agent_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+async fn first_prompt_after_exit_receives_a_fresh_iteration_budget() {
+    let before_input_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let prompt_visible = Arc::new(std::sync::Mutex::new(Vec::new()));
     let llm_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let should_wait = Arc::new(AtomicBool::new(true));
-    let suspended = Arc::new(AtomicBool::new(false));
     let mut chain = crate::middleware::MiddlewareChain::new();
     chain.add(Box::new(IterationBudgetProbe {
-        calls: Arc::clone(&before_agent_calls),
+        calls: Arc::clone(&before_input_calls),
         prompt_visible: Arc::clone(&prompt_visible),
         prompt_marker: "idle wake prompt",
         recall_marker: "idle wake recall",
@@ -349,38 +348,17 @@ async fn test_run_react_loop_idle_wake_does_not_consume_iteration_budget() {
         }))
         .with_middleware_chain(Arc::new(chain))
         .with_event_bus(Arc::new(bus))
-        .with_idle_waiting()
-        .with_idle_should_wait({
-            let should_wait = Arc::clone(&should_wait);
-            Arc::new(move || should_wait.load(Ordering::Acquire))
-        })
-        .with_idle_suspended_flag(Arc::clone(&suspended))
         .build();
-    let loop_context = context.clone();
-    let loop_task =
-        tokio::spawn(async move { crate::agent::stages::run_react_loop(loop_context, 1).await });
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !suspended.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("循环必须进入可观测的 idle suspended 状态");
-    assert_eq!(before_agent_calls.load(Ordering::SeqCst), 0);
-    should_wait.store(false, Ordering::Release);
+    assert_eq!(before_input_calls.load(Ordering::SeqCst), 0);
     handle.push_prompt_sync(
         MessageSource::UserInput,
         BaseMessage::human("idle wake prompt"),
     );
 
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), loop_task)
-        .await
-        .expect("唤醒后的循环必须在有界时间内结束")
-        .expect("循环任务不得 panic");
-
+    let result = crate::agent::stages::run_react_loop(context.clone(), 1).await;
     assert!(matches!(result, LoopResult::Completed));
     assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(before_agent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(before_input_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         *prompt_visible
             .lock()
@@ -392,12 +370,10 @@ async fn test_run_react_loop_idle_wake_does_not_consume_iteration_budget() {
         ["idle wake recall"]
     );
     assert_eq!(context.session.turn.current_step(), 1);
-    assert!(!suspended.load(Ordering::Acquire));
     let events = drain_loop_observe_events(&mut handles);
     assert_eq!(
         events.stage_lifecycle,
         expected_stage_lifecycle(&[
-            Stage::Receive,
             Stage::Receive,
             Stage::Compact,
             Stage::Reason,

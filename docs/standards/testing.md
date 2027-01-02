@@ -313,6 +313,7 @@ impl ReactLLM for EchoLLM {
 | 初始化 | `mise trust`、`mise install --locked`。Debian/Ubuntu 首次编译可先用 `mise bootstrap packages apply --manager apt` 安装宿主构建依赖 |
 | 启动 TUI / 组件预览 | `mise run dev -- --cwd=examples/minimal` / `mise run dev:tui -- --dump` |
 | 本地编译 / 带补丁的 Cargo | `mise run build` / `mise run cargo -- check --locked -p peri-tui` |
+| 编辑后快速反馈 | `mise run quick` 检查直接改动包的库单元测试目标。用 `mise run quick -- -p peri-agent --test-only user_input_mailbox` 筛选用例。[目标范围和缓存](../reference/dev-build-cache.md#quick) |
 | 本地检查 | `mise run check:changed`、`mise run hooks:install`、`mise run hooks` |
 | Linux 原生 Mini 与 Sandbox 发行 | `python3 scripts/test-mini.py`、`python3 scripts/test-mini-native.py`。按[原生发布路径](../reference/mini-native.md)解压后在两个服务目录分别执行 `mise install --locked`，运行 `python3 scripts/verification/mini_native.py --profiles <解压目录>` 校验连接和重启。 |
 | 本地 Rust 沙箱与 TypeScript SDK 联测（Linux / macOS） | `mise run test:sandbox-sdk`。可用 `PERI_SANDBOX_TEST_BIN` 指定已有二进制。覆盖范围见[验收记录](../verification/peri-sandbox-native-v1.md)。 |
@@ -441,9 +442,9 @@ npm --prefix ../peri-e2e run e2e:replay:record
 不启动录制上游、不生成缺失 cassette、不回退在线模型。fixture 的 seed/configure 约束、
 每场景报告与终态断言以新仓 README 为准。未指定输出路径时，报告落在新仓 `results/replay-v2/`。
 
-运行回放时，`TMPDIR` 应指向仓库外的可写目录。Peri 会沿工作目录向上查找 `.git`，
-工作树中的临时目录会改变请求中的 Git 状态，导致封存的 `/system/1/text` 不匹配。
-遇到这类失败先核对实际请求的环境段和临时目录，保留原始录制和匹配规则。
+运行回放时，`TMPDIR` 应指向可写目录。回放进程通过 `GIT_CEILING_DIRECTORIES` 将 Git
+仓库探测限制在隔离环境内，避免临时目录上层的工作树改变 `/system/1/text` 中的 Git 状态。
+遇到这类失败先核对实际请求的环境段和搜索上界，保留原始录制和匹配规则。
 
 CI 使用 runner 临时目录，逐次分配空的报告目录。回放失败后仍运行目录核验并上传本轮证据。
 本地复跑也要保留首次失败报告，给下一次运行另建目录。验收同时看测试进程退出码、报告和阻塞项。
@@ -509,11 +510,11 @@ Linux 的 PostgreSQL 18 契约复用同一构建，另加三次 `--run-ignored=o
 
 配置见 [.config/nextest.toml](../../.config/nextest.toml)。`[profile.ci]` 继承 `[profile.default]` 的 `default-filter`、`overrides` 与 `test-groups`，只追加护栏：
 
-- `slow-timeout = { period = "60s", terminate-after = 2, grace-period = "10s" }`：单测试超过 60s 标记 slow，累计约 120s 后终止，再留 10s 收集输出（Windows 忽略 grace）。挂起用例按失败暴露，不等到 job 的 `timeout-minutes`。
+- `slow-timeout = { period = "60s" }`：单测试超过 60s 仅标记 slow，不终止测试；挂起用例的最终收口由 `global-timeout` 与 job 的 `timeout-minutes` 兜底。
 - `global-timeout = "50m"`：**单次 nextest 运行**的上限。每次 nextest 调用独立计时，包含 Linux 的三组 PostgreSQL 契约。job 的 `timeout-minutes: 60` 覆盖整个 job（含上述全部步骤），才是最后兜底。
 - `retries = 0`、`fail-fast = false`：不用重试掩盖 flake，一次挂起也不遮蔽其余用例的失败。
 
-已确认超过 120s 的用例在 `[[profile.ci.overrides]]` 放宽到 2×120s，按测试名精确匹配（`#[path]` 引入的模块名不等于文件名，例如 `kit::steer_consumer::tests`）。新增 override 前先确认过滤器实际命中的测试，不要按包整体放宽。
+`[profile.ci]` 不按测试名设置 `[[profile.ci.overrides]]`；`slow-timeout` 仅标记 slow，不提供按测试名延长的白名单。
 
 隔离：`serial-process-state`（middlewares lib + 6 个 MCP 能力包）与 `process-isolation`（`peri-process` 与 `peri-swarm` 中绑定真实监听器的集成目标）都是 `max-threads = 1` 的互斥组。nextest 一个测试一个进程，`#[serial]` 只保护本地 `cargo test` 的进程内并发，在 CI 下是 no-op；跨进程共享资源（文件锁、固定端口）仍需代码自身保证。
 

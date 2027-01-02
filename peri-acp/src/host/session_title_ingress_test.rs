@@ -783,48 +783,6 @@ async fn two_failures_keep_first_fallback_and_ignore_duplicate_text() {
 }
 
 #[tokio::test]
-async fn idle_suspended_input_triggers_naming() {
-    use peri_acp_types::session::SessionAccessPort;
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counted = calls.clone();
-    let mut server = mockito::Server::new_async().await;
-    let mock = server
-        .mock("POST", mockito::Matcher::Any)
-        .with_header("content-type", "text/event-stream")
-        .with_body_from_request(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-            sse_reply(&json!({"title": TITLE}).to_string())
-        })
-        .create_async()
-        .await;
-    let url = server.url();
-    let h = ActivationHarness::assemble(&url, server, mock).await;
-    let slot = title_slot(&h).await;
-    let flag = SessionAccessPort::idle_suspended_flag(&h.cfg.session_manager, &h.session_id)
-        .expect("session runtime must expose the idle-suspended flag");
-    flag.store(true, Ordering::Release);
-
-    crate::host::dispatch_prompt_turn(
-        json!({"sessionId": h.session_id, "message": {"role": "user", "content": QUESTION}}),
-        crate::host::PromptOrigin::User,
-        None,
-        &h.sessions,
-        &h.locks,
-        &h.transport,
-        &h.cfg,
-        &h.sender,
-    )
-    .await
-    .unwrap();
-
-    wait_for_stored_title(&h, TITLE).await;
-    wait_for_worker_idle(&slot).await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(stored_title_notifications(&h), vec![TITLE.to_owned()]);
-}
-
-#[tokio::test]
 async fn non_end_turn_response_writes_fallback_title() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counted = calls.clone();

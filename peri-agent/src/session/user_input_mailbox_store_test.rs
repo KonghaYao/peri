@@ -1,5 +1,8 @@
-/// [回归] 同一 input_id 的并发 enqueue 都通过前置指纹检查时，MQ 的 Existing
-/// 只比较正文/原稿；选择不同必须按身份冲突拒绝，不能返回先到者的成功回执。
+include!("user_input_mailbox_enqueue_retry_test.rs");
+include!("user_input_mailbox_withdraw_retry_test.rs");
+
+/// 同一输入 ID 变更插件选择：存储内容指纹单处裁决为身份冲突，
+/// 不借用先到者的成功回执；相同选择的重试保持幂等。
 #[tokio::test]
 async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
     let (mailbox, inbox) = make_mailbox();
@@ -8,59 +11,78 @@ async fn test_concurrent_enqueue_with_different_plugin_selections_conflicts() {
     mailbox
         .enqueue_sync(&first)
         .expect("first enqueue must be admitted");
-    let entry = inbox
-        .queue_for_test()
-        .query(peri_acp_types::session::MqFilter::default())
-        .await
-        .expect("MQ row query")
-        .into_iter()
-        .find(|entry| entry.id.as_uuid().to_string() == first.input_id)
-        .expect("first request row must exist");
+    // 模拟并发窗口/记录裁剪：邮箱运行期记录不可见，仍由存储内容指纹裁决冲突。
+    mailbox.state.lock().records.clear();
 
+    let mut changed = first.clone();
+    changed.command_id = uuid::Uuid::now_v7().to_string();
+    changed.plugin_selections = vec![PluginSelection::new("beta")];
     assert_eq!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Existing,
-            &entry,
-            &[PluginSelection::new("beta")],
-        )
-        .unwrap_err(),
+        mailbox.enqueue_sync(&changed).unwrap_err(),
         UserInputQueueError::IdentityConflict,
         "选择不同时不得把先到者的 MQ 行当作本次请求的成功回执"
     );
-    assert!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Existing,
-            &entry,
-            &[PluginSelection::new("alpha")],
-        )
-        .is_ok(),
-        "相同选择的重试必须保持幂等"
-    );
-    assert!(
-        super::commands::existing_selection_match(
-            peri_acp_types::session::MqEnqueueDisposition::Inserted,
-            &entry,
-            &[PluginSelection::new("beta")],
-        )
-        .is_ok(),
-        "新插入的行由本次请求定义，无需比较"
+
+    let mut replay = first.clone();
+    replay.command_id = uuid::Uuid::now_v7().to_string();
+    let receipt = mailbox
+        .enqueue_sync(&replay)
+        .expect("相同选择的重试必须保持幂等");
+    assert_eq!(receipt.results[0].input_id, first.input_id);
+    assert_eq!(
+        inbox
+            .queue_for_test()
+            .query(peri_acp_types::session::MqFilter::default())
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "不产生第二条 MQ 行"
     );
 }
 
-/// [回归] `AlreadyHandedOff` 的 entry 来自当前请求，选择比较必须回读邮箱在
-/// MQ await 期间写入的记录/终态身份指纹。
+#[tokio::test]
+async fn concurrent_reuse_of_a_command_id_cannot_admit_different_inputs() {
+    let (mailbox, queue) = make_mock_mailbox(MockSessionResources::new());
+    let a = make_input(&mailbox, "accepted");
+    let mut b = make_input(&mailbox, "conflicting command");
+    b.command_id.clone_from(&a.command_id);
+    let mut first = Box::pin(mailbox.enqueue(&a));
+    assert!(futures::poll!(&mut first).is_pending());
+    // 首次写入完成，但邮箱尚未生成回执。
+    queue.await_pending_enqueues().await;
+    let (duplicate, original) = tokio::join!(biased; mailbox.enqueue(&b), first);
+    original.unwrap();
+    assert_eq!(
+        duplicate.unwrap_err(),
+        UserInputQueueError::IdentityConflict
+    );
+    let replay = mailbox.enqueue(&a).await.unwrap();
+    assert_eq!(replay.results[0].input_id, a.input_id);
+    assert_eq!(queue.len().await.unwrap(), 1);
+}
+
+/// [回归] 已移交身份冲突以邮箱终态账本指纹为内存权威：同 ID 不同正文必须拒绝。
 #[test]
 fn test_already_handed_off_uses_stored_identity_fingerprint() {
-    assert!(
-        super::commands::ensure_stored_fingerprint(None, 7).is_ok(),
-        "没有权威身份时不能凭空判定冲突"
+    let (mailbox, _inbox) = make_mailbox();
+    let first = make_input(&mailbox, "handed off");
+    let fingerprint = super::state::fingerprint_for(
+        &first.input_id,
+        &first.content,
+        &first.original_draft,
+        &first.plugin_selections,
     );
-    assert!(
-        super::commands::ensure_stored_fingerprint(Some(7), 7).is_ok(),
-        "相同指纹的并发重试保持幂等"
+    super::window::retain_terminal(
+        &mut mailbox.state.lock(),
+        &first.input_id,
+        Some((fingerprint, UserInputState::Delivered)),
     );
+    let mut changed = first.clone();
+    changed.command_id = uuid::Uuid::now_v7().to_string();
+    changed.content = MessageContent::text("edited after hand off");
     assert_eq!(
-        super::commands::ensure_stored_fingerprint(Some(8), 7).unwrap_err(),
+        mailbox.enqueue_sync(&changed).unwrap_err(),
         UserInputQueueError::IdentityConflict,
         "已有输入的选择/正文与请求不同时必须拒绝"
     );
@@ -211,7 +233,8 @@ async fn unknown_send_result_keeps_the_input_dispatching() {
     let (state, handed_off) = record_state(&mailbox, &input.input_id).expect("记录必须保留");
     assert_eq!(state, UserInputState::Dispatching);
     assert!(!handed_off, "Unknown 不能宣称已移交");
-    mailbox.reclaim().await;
+    let boundary = mailbox.state.lock().next_seq;
+    mailbox.reclaim(boundary).await;
     assert_eq!(
         record_state(&mailbox, &input.input_id)
             .expect("the input id fixture result is required for this assertion")
@@ -465,6 +488,253 @@ async fn send_ready_ids_does_not_claim_handoff_for_unknown() {
         mailbox.state.lock().ready.contains(&input.input_id),
         "Unknown 必须保留重试资格"
     );
+}
+
+async fn deliver_only_input(
+    mailbox: &UserInputMailbox,
+    inbox: &SessionInbox,
+    input: &EnqueueUserInputRequest,
+) {
+    let inputs = inbox.queue_for_test().drain_all_async().await;
+    assert_eq!(inputs.len(), 1);
+    let id = inputs[0].message().unwrap().id();
+    assert_eq!(id.as_uuid().to_string(), input.input_id);
+    mailbox.mark_claimed(&[id]).await;
+    let delivered = mailbox.mark_delivered(&[(id, input.content.clone())]).await;
+    assert_eq!(delivered, std::slice::from_ref(&input.input_id));
+}
+
+#[tokio::test]
+async fn dispatching_one_passive_steer_does_not_pull_another_into_the_first_reason() {
+    // Both the mailbox runner and an MQ continuation can acquire the attempt.
+    for (external, restart) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mailbox, inbox) = make_mailbox();
+        let original = mailbox
+            .attach_external_attempt(CancellationToken::new(), false)
+            .await
+            .expect("initial attempt");
+        let a = make_input(&mailbox, "A");
+        let b = make_input(&mailbox, "B");
+        for input in [&a, &b] {
+            mailbox
+                .enqueue_at_tool_boundary(input)
+                .await
+                .expect("queue Steer");
+        }
+        mailbox
+            .finish_attempt(&original, UserInputAttemptOutcome::Completed)
+            .await;
+        let mailbox = if restart {
+            let restored = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+            restored
+                .hydrate()
+                .await
+                .expect("recover both unselected Steers");
+            restored
+        } else {
+            mailbox
+        };
+        assert!(mailbox.reserve_run().is_none());
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&b]))
+            .await
+            .expect("send only B");
+        let ticket = if external {
+            mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .expect("MQ admission")
+        } else {
+            let ticket = mailbox.reserve_run().expect("queued admission");
+            assert!(
+                mailbox
+                    .attach_attempt(&ticket, CancellationToken::new())
+                    .await
+            );
+            ticket
+        };
+        let received = inbox.queue_for_test().drain_all_async().await;
+        assert_eq!(received.len(), 1);
+        let id = received[0].message().expect("selected input").id();
+        assert_eq!(id.as_uuid().to_string(), b.input_id);
+        mailbox.mark_claimed(&[id]).await;
+        mailbox.mark_delivered(&[(id, b.content)]).await;
+        // Reason checks this after Receive, even on a text-only turn.
+        assert!(mailbox.pending_steer_ids(&[]).is_empty());
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+            .await;
+        assert!(mailbox.reserve_run().is_none());
+
+        // 未选的 Steer 可以在同代次随独立执行加入。重建后只能恢复待发正文。
+        if external {
+            mailbox
+                .attach_external_attempt(CancellationToken::new(), false)
+                .await
+                .expect("task wake");
+        } else {
+            mailbox
+                .enqueue(&make_input(&mailbox, "new prompt"))
+                .await
+                .expect("activate prompt");
+            let ticket = mailbox.reserve_run().expect("prompt admission");
+            assert!(
+                mailbox
+                    .attach_attempt(&ticket, CancellationToken::new())
+                    .await
+            );
+        }
+        mailbox
+            .select_tool_boundary_inputs()
+            .await
+            .expect("select eligible Steer");
+        let expected = if restart {
+            (UserInputState::Queued, false)
+        } else {
+            (UserInputState::Dispatching, true)
+        };
+        assert_eq!(record_state(&mailbox, &a.input_id), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn stop_reclaims_only_the_selection_that_preceded_it() {
+    for resend_same_id in [false, true] {
+        let (mailbox, inbox) = make_mailbox();
+        let ticket = mailbox
+            .attach_external_attempt(CancellationToken::new(), false)
+            .await
+            .expect("running");
+        let a = make_input(&mailbox, "previous");
+        let b = make_input(&mailbox, "next");
+        for input in [&a, &b] {
+            mailbox
+                .enqueue_at_tool_boundary(input)
+                .await
+                .expect("queue");
+        }
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[&a]))
+            .await
+            .expect("send A");
+        let (entered, release) = inbox.queue_for_test().gate_next_query();
+        let stop = tokio::spawn({
+            let mailbox = mailbox.clone();
+            async move { mailbox.stop().await }
+        });
+        entered.await.expect("Stop querying unclaimed inputs");
+        let next = if resend_same_id { &a } else { &b };
+        mailbox
+            .dispatch(&make_dispatch(&mailbox, &[next]))
+            .await
+            .expect("explicitly resend");
+        release.send(()).expect("release old query");
+        stop.await.expect("Stop");
+        mailbox
+            .finish_attempt(&ticket, UserInputAttemptOutcome::Interrupted)
+            .await;
+        let next_ticket = mailbox
+            .reserve_run()
+            .expect("new dispatch survives old Stop");
+        assert!(
+            mailbox
+                .attach_attempt(&next_ticket, CancellationToken::new())
+                .await
+        );
+        let messages = inbox.queue_for_test().drain_all_async().await;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0]
+                .message()
+                .expect("input")
+                .id()
+                .as_uuid()
+                .to_string(),
+            next.input_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn passive_steer_during_new_task_wake_after_stop_never_activates_itself() {
+    let (mailbox, _) = make_mailbox();
+    mailbox.stop().await;
+    let task = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .expect("new task");
+    let input = make_input(&mailbox, "passive after stop");
+    mailbox
+        .enqueue_at_tool_boundary(&input)
+        .await
+        .expect("queue");
+    assert_eq!(mailbox.pending_steer_ids(&[]).len(), 1);
+    mailbox
+        .finish_attempt(&task, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
+}
+
+#[tokio::test]
+async fn dispatch_all_during_act_uses_the_click_snapshot_without_disabling_new_steers() {
+    let (mailbox, inbox) = make_mailbox();
+    let ticket = mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .expect("tool in flight");
+    let a = make_input(&mailbox, "A");
+    let b = make_input(&mailbox, "B");
+    let unseen = make_input(&mailbox, "not in click snapshot");
+    let all = make_dispatch(&mailbox, &[&a, &b]);
+    for input in [&a, &b, &unseen] {
+        mailbox
+            .enqueue_at_tool_boundary(input)
+            .await
+            .expect("queue Steer");
+    }
+    mailbox.dispatch(&all).await.expect("dispatch visible IDs");
+    mailbox
+        .select_tool_boundary_inputs()
+        .await
+        .expect("post-tool selection");
+    let received = inbox.queue_for_test().drain_all_async().await;
+    let ids: Vec<_> = received
+        .iter()
+        .map(|m| m.message().expect("user input").id().as_uuid().to_string())
+        .collect();
+    assert_eq!(ids, [a.input_id, b.input_id]);
+    let claimed: Vec<_> = received
+        .iter()
+        .map(|entry| entry.message().expect("input").id())
+        .collect();
+    mailbox.mark_claimed(&claimed).await;
+    mailbox.mark_delivered_sync(&claimed);
+    assert!(
+        mailbox.state.lock().ready.is_empty(),
+        "no extra attempt after same-loop handoff"
+    );
+    assert_eq!(
+        record_state(&mailbox, &unseen.input_id),
+        Some((UserInputState::Queued, false))
+    );
+
+    let fresh = make_input(&mailbox, "next ordinary Steer");
+    mailbox
+        .enqueue_at_tool_boundary(&fresh)
+        .await
+        .expect("new Steer");
+    mailbox
+        .select_tool_boundary_inputs()
+        .await
+        .expect("new tool boundary");
+    assert_eq!(
+        record_state(&mailbox, &fresh.input_id),
+        Some((UserInputState::Dispatching, true))
+    );
+    mailbox
+        .finish_attempt(&ticket, UserInputAttemptOutcome::Completed)
+        .await;
+    assert!(mailbox.reserve_run().is_none());
 }
 
 /// 空闲会话在 dispatch 的有界窗口内完成真实 Receive 时，本次调用应确认移交。

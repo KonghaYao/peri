@@ -9,7 +9,7 @@
 //!
 //! 依赖反转（§0）：本模块只依赖 peri-acp-types / peri-model / crate 内部；
 //! LLM 构造（LlmProvider / AgentPool / RetryObserver 烘焙）、system prompt
-//! 渲染、Langfuse bridge、compact hooks 与 tool resolver 全部经
+//! 渲染、Langfuse bridge 与 tool resolver 全部经
 //! [`StageBuildInput`] 注入面接入。
 
 use std::collections::BTreeMap;
@@ -30,7 +30,6 @@ use peri_acp_types::event_v2::EventHandles;
 use peri_acp_types::frozen::ChildHandlerFactory;
 use peri_acp_types::frozen::ThreadPersistence;
 use peri_acp_types::goal::GoalController;
-use peri_acp_types::hooks::RegisteredHook;
 use peri_acp_types::identity::AgentId;
 use peri_acp_types::interaction::UserInteractionBroker;
 use peri_acp_types::mcp_skills::McpSkillRegistry;
@@ -39,7 +38,6 @@ use peri_acp_types::ports::McpPoolPort;
 use peri_acp_types::ports::SessionMcpCatalogPort;
 use peri_acp_types::ports::ToolSearchPort;
 use peri_acp_types::session::MessageQueue;
-use peri_acp_types::session::SessionInbox;
 use peri_acp_types::session_resources::SessionResources;
 use peri_acp_types::skills::SkillRoot;
 use peri_acp_types::tools::TodoItem;

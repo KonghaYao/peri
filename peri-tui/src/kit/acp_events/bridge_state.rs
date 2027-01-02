@@ -140,13 +140,12 @@ pub struct BridgeState {
     pub generation: u64,
     /// 当前活跃 session 的 ID。事件携带的 active_session_id 不匹配时丢弃。
     pub active_session_id: String,
-    /// `/compact` 刚刚完成、且本轮尚无后续流事件。REQ-C02 / A12：TurnDone
+    /// 压缩刚刚完成且本轮尚无后续流事件。REQ-C02 / A12：TurnDone
     /// **不再**触发 session/resume 重放；标志只用于两件事——清掉仅服务同会话
     /// reset 边界的 `PENDING_COMPACT_NOTE`，以及去重紧随 compact 的 UiOnly 反馈。
     /// S4.1 方案 B：CompactCompleted 置位后，任何流事件（TextChunk/
     /// ReasoningChunk/ToolStarted/ToolEnded/SubagentStarted）到达即清除——
-    /// 命令 compact 后无流事件，标志保持；agent 内部 auto-compact 后标志被
-    /// 后续流事件清掉（无需知道 compact 触发来源）。
+    /// 无后续流事件时保持至 TurnDone。此行为也兼容旧版命令反馈。
     pub compact_just_completed: bool,
     /// 本地用户提交的文本及身份——仅所属请求的零产出取消可恢复输入框。
     /// LocalUserBubble 到达时写入，TurnInterrupted 零产出时消费并清空。
@@ -184,6 +183,9 @@ pub struct BridgeState {
     /// observation assigns `None`, preventing a stale earlier sample from
     /// surviving to `TurnDone`.
     pub pending_cache_usage: Option<CacheUsageSample>,
+    /// Low cache-coverage warning is emitted at most once per session.
+    /// In-memory only; cleared on session switch/load reset, not on turn boundaries.
+    pub(crate) cache_coverage_warned: bool,
     pub(crate) publication_intent: PublicationIntent,
     pub(crate) folded_history: fold::FoldedHistory,
 }
@@ -348,8 +350,27 @@ impl BridgeState {
     /// 禁止直接 push committed。
     pub fn inject_system_note(&mut self, text: String, level: TuiNoteLevel) {
         let content_hash = crate::kit::tui_render_unit::tui_hash_str(&text);
+        self.inject_system_note_with_hash(text, level, content_hash);
+    }
+
+    /// 注入带显式内容哈希的 SystemNote；供有稳定展示身份的瞬态状态行使用。
+    pub(crate) fn inject_system_note_with_hash(
+        &mut self,
+        text: String,
+        level: TuiNoteLevel,
+        content_hash: u64,
+    ) {
         self.current_turn
             .push_system_note(text, level, content_hash);
+        self.publish_barrier();
+        render::push_acp_state(self);
+    }
+
+    /// 注入独立展示的 SystemNote（不折进正文空档过程组），用于压缩完成提示等状态行。
+    pub(crate) fn inject_standalone_system_note(&mut self, text: String, level: TuiNoteLevel) {
+        let content_hash = crate::kit::tui_render_unit::tui_hash_str(&text);
+        self.current_turn
+            .push_standalone_system_note(text, level, content_hash);
         self.publish_barrier();
         render::push_acp_state(self);
     }
@@ -387,9 +408,9 @@ pub(crate) fn dispatch_for_bridge(
     let committed_len_before = state.committed.len();
     use AcpEventData::*;
     // S4.1 方案 B：CompactCompleted 置 compact_just_completed 后，任何流事件
-    // 到达即清除标志——agent 内部 auto-compact 后 ReAct 循环继续产出，流事件
+    // 到达即清除标志。压缩后继续执行时可能产生新的流事件
     // （TextChunk/ReasoningChunk/ToolStarted/ToolEnded/SubagentStarted/
-    // ToolCount/Progress）必然紧随；命令 /compact（Immediate）后无流事件，
+    // ToolCount/Progress）。若没有后续流事件，
     // 标志保持到 TurnDone——届时只清标志与 `PENDING_COMPACT_NOTE`，不触发重放
     // （REQ-C02 / A12）。无需知道 compact 触发来源（Issue 2026-08-05）。清单与
     // issue 声明清单保持同步（含 ToolCount/Progress）。
@@ -510,13 +531,18 @@ pub(crate) fn dispatch_for_bridge(
 
         // ── §4.8 Agent Event Extensions ──
         StepCommitted { steps, .. } => turn::handle_step_committed(state, *steps),
+        CompactScheduled { strategy } => compact::handle_compact_scheduled(state, strategy),
         CompactStarted => compact::handle_compact_started(state),
+        CompactEnded { strategy, outcome } => {
+            compact::handle_compact_ended(state, strategy, outcome)
+        }
         CompactCompleted {
             summary,
             trigger,
             strategy,
             affected_count,
             estimated_tokens_saved,
+            estimated_tokens_after,
             files,
             skills,
             ..
@@ -527,6 +553,7 @@ pub(crate) fn dispatch_for_bridge(
             strategy,
             *affected_count,
             *estimated_tokens_saved,
+            *estimated_tokens_after,
             files.len(),
             skills.len(),
         ),

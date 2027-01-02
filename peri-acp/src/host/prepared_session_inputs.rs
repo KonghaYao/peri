@@ -399,8 +399,8 @@ impl PreparedSessionInputs {
                 Ok((None, Vec::new(), false))
             }
             Some(_) => {
-                // 严格只读发现：用户级 `.claude` 由装配面解析（HOME 优先的唯一
-                // 权威在 `plugin::claude_home`，见 `assemble` 函数 doc），
+                // 严格只读发现：用户级 `.peri` 由装配面解析（HOME 优先的唯一
+                // 权威在 `plugin::plugin_home`，见 `assemble` 函数 doc），
                 // 准备面只提供执行目录；准入（含「关闭 ⇒ 不读」）在装配面单点决定，
                 // `frozen` 优先于当轮 config。
                 let (data, discovery_failed) = match super::assemble::discover_prepared_plugins(

@@ -93,11 +93,11 @@ fn run_static() -> Result<DiagnosticReport, String> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     // 测试与非交互路径不得触碰用户 ~/.peri：优先 CONFIG 重定向后的全局路径父目录。
-    let claude_home = peri_acp::provider::config_path()
+    let plugin_home = peri_acp::provider::config_path()
         .parent()
         .map(PathBuf::from)
         .unwrap_or(home);
-    let merged = peri_middlewares::mcp::load_merged_config(&cwd, &claude_home)
+    let merged = peri_middlewares::mcp::load_merged_config(&cwd, &plugin_home)
         .map_err(|error| error.to_string())?;
     let servers: BTreeMap<_, _> = merged.mcp_servers.into_iter().collect();
     Ok(diagnose_static(&servers, &ProcessEnv))

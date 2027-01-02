@@ -799,6 +799,33 @@ async fn test_spawn_subagent_terminal_bridge_panic_is_failure() {
 
 struct TerminalPanicBridge;
 
+#[tokio::test]
+async fn terminal_retry_does_not_clear_event_drain_failure() {
+    let store = MockSessionResources::new();
+    let manager = Arc::new(TaskManager::new());
+    let mut config = tail_spawn_config(store.clone(), TailOutcome::Completed);
+    config.task_manager = Some(manager.clone());
+    config.langfuse_bridge = Some(Arc::new(TerminalPanicBridge));
+    store.fail_next_finalizations(2);
+    let spawned = SessionFactory::spawn_subagent(None, config)
+        .await
+        .expect("start child");
+    wait_execution_idle(&manager).await;
+    let owner = spawned
+        .session
+        .subagent_host()
+        .unwrap()
+        .child_owner
+        .clone()
+        .unwrap();
+    let attempts = store.finalized_message_ids();
+    assert_eq!(attempts, [attempts[0]; 3]);
+    assert_eq!(manager.snapshot().tasks[0].status, "failed");
+    assert!(owner.failure().unwrap().contains("event drain failed"));
+    assert!(owner.check_resume().is_err());
+    assert!(owner.requires_live_host());
+}
+
 impl crate::agent::LangfuseBridgeLike for TerminalPanicBridge {
     fn process_render_event(&self, _event: &crate::agent::events_v2::RenderEvent) {}
     fn process_observe_event(&self, event: &crate::agent::events_v2::ObserveEvent) {

@@ -21,10 +21,9 @@ use serde::Deserialize;
 use thiserror::Error;
 use tracing::{debug, warn};
 
-use crate::hooks::types::RegisteredHook;
 use crate::mcp::McpServerConfig;
 use crate::plugin::config;
-use crate::plugin::config::ClaudeSettings;
+use crate::plugin::config::PluginSettings;
 use crate::plugin::installer;
 use crate::plugin::types::InstalledPlugins;
 use crate::plugin::types::McpServerEntry;
@@ -100,7 +99,7 @@ fn try_generate_synthetic_manifest_fallback(
     let Ok((marketplace_manifest, _)) = super::installer::get_marketplace_manifest(
         marketplace,
         &config::marketplaces_cache_dir(),
-        &config::claude_home(),
+        &config::plugin_home(),
     ) else {
         return false;
     };
@@ -115,7 +114,7 @@ fn try_generate_synthetic_manifest_fallback(
     };
 
     // 只有当插件确实没有原生 plugin.json 时才生成
-    let existing = install_path.join(".claude-plugin").join("plugin.json");
+    let existing = install_path.join(".peri-plugin").join("plugin.json");
     if existing.exists() {
         return false;
     }
@@ -319,9 +318,9 @@ pub fn plugin_route_entries(entries: &[CommandEntry]) -> Vec<RouteEntry> {
         .collect()
 }
 
-/// 插件清单文件路径（`.claude-plugin/plugin.json`）。
+/// 插件清单文件路径（`.peri-plugin/plugin.json`）。
 fn plugin_manifest_path(install_path: &Path) -> PathBuf {
-    install_path.join(".claude-plugin").join("plugin.json")
+    install_path.join(".peri-plugin").join("plugin.json")
 }
 
 /// 解析错误的可诊断定位：只保留错误类别与行列，不回显原始输入值
@@ -491,51 +490,39 @@ pub(crate) fn extract_mcp_servers(
     Ok(load_mcp_json_file(&mcp_json)?.unwrap_or_default())
 }
 
-/// 插件装配时对 MCP 配置错误采用的处理策略。
-///
-/// 严格化**只限 MCP 启动路径**：既有宽容 API（`load_enabled_plugins_aggregated`
-/// 等展示/聚合入口）保持「坏插件不阻止宿主启动」的产品行为。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum McpConfigPolicy {
-    /// 宽容（展示 / 面板 / skills / hooks 聚合）：记录安全诊断，该插件的 MCP 声明按空处理。
-    Lenient,
-    /// 严格（MCP 启动路径）：非法 MCP 配置直接失败，不降级为空配置。
-    Strict,
-}
-
 /// 插件清单缺失时的处置策略。
 ///
 /// 既有聚合路径允许从 marketplace 清单**生成合成 `plugin.json`**（写插件缓存目录）；
-/// 会话准备路径（lease 之前只读）不得产生任何写副作用——缺失即失败并定位插件，
+/// 会话准备路径（lease 之前只读）不得产生任何写副作用——缺失即跳过并记录诊断，
 /// 修复只发生在授权后的插件管理命令/交互路径。
+///
+/// 单个插件的清单/配置错误只跳过该插件（warn + skip），不影响其他插件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManifestPolicy {
     /// 既有行为：清单缺失时尝试生成合成清单（写插件缓存）。
     Repair,
-    /// 严格只读：清单缺失直接失败，不写、不跳过、不缓存。
+    /// 严格只读：清单缺失直接跳过（不写、不生成合成清单）。
     Readonly,
 }
 
 pub fn load_plugins(installed: &InstalledPlugins) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(installed, McpConfigPolicy::Lenient, ManifestPolicy::Repair)
+    load_plugins_with_policy(installed, ManifestPolicy::Repair)
 }
 
-/// 严格只读装配：清单缺失/非法一律以可定位的具体错误失败，不生成合成清单。
+/// 只读装配：清单缺失/非法时跳过该插件并记录诊断，不生成合成清单、不写缓存；
+/// 其他合法插件继续加载（partial）。
 pub(crate) fn load_plugins_readonly(
     installed: &InstalledPlugins,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(
-        installed,
-        McpConfigPolicy::Lenient,
-        ManifestPolicy::Readonly,
-    )
+    load_plugins_with_policy(installed, ManifestPolicy::Readonly)
 }
 
-/// 装配已安装插件；`mcp_policy` 决定非法 MCP 配置是失败还是降级，
-/// `manifest_policy` 决定缺失清单是否允许合成修复（写插件缓存）。
-fn load_plugins_with_policies(
+/// 装配已安装插件；`manifest_policy` 决定缺失清单是否允许合成修复（写插件缓存）。
+///
+/// 单插件清单非法、MCP 配置非法均按插件 warn + skip（MCP 只清空该插件的声明），
+/// 不连坐其他插件；全局启用配置读取失败仍以错误上抛（信任门禁 fail-closed）。
+fn load_plugins_with_policy(
     installed: &InstalledPlugins,
-    mcp_policy: McpConfigPolicy,
     manifest_policy: ManifestPolicy,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
     let mut result = Vec::new();
@@ -546,13 +533,8 @@ fn load_plugins_with_policies(
             Err(error) => {
                 let manifest_path = plugin_manifest_path(&plugin.install_path);
                 // 已存在但非法的清单不允许被合成清单覆盖修复，也不当作未安装：
-                // 严格路径（MCP 启动 / 只读准备）直接报错，宽容路径记录诊断后跳过该插件。
+                // 始终跳过该插件并记录诊断。
                 if manifest_path.exists() {
-                    if mcp_policy == McpConfigPolicy::Strict
-                        || manifest_policy == ManifestPolicy::Readonly
-                    {
-                        return Err(error);
-                    }
                     warn!(
                         plugin = %plugin.name,
                         error = %error,
@@ -560,15 +542,16 @@ fn load_plugins_with_policies(
                     );
                     continue;
                 }
-                // 清单文件缺失：只读准备路径以可定位的具体错误失败（不写缓存、不静默
-                // 跳过）；既有路径允许从 marketplace manifest 生成合成清单
+                // 清单文件缺失：只读准备路径不写缓存、不静默合成，跳过并告警；
+                // 既有路径允许从 marketplace manifest 生成合成清单
                 // （兼容修复前安装的插件），生成结果同样按严格语义解析。
                 if manifest_policy == ManifestPolicy::Readonly {
-                    return Err(LoaderError::ManifestLoadFailed(format!(
-                        "{}: plugin manifest missing at {}",
-                        plugin.name,
-                        manifest_path.display()
-                    )));
+                    warn!(
+                        plugin = %plugin.name,
+                        path = %manifest_path.display(),
+                        "插件清单缺失（只读发现不合成），跳过该插件"
+                    );
+                    continue;
                 }
                 if !try_generate_synthetic_manifest_fallback(
                     &plugin.install_path,
@@ -584,9 +567,6 @@ fn load_plugins_with_policies(
                 match load_manifest(&plugin.install_path) {
                     Ok(m) => m,
                     Err(error) => {
-                        if mcp_policy == McpConfigPolicy::Strict {
-                            return Err(error);
-                        }
                         warn!(
                             plugin = %plugin.name,
                             error = %error,
@@ -604,20 +584,16 @@ fn load_plugins_with_policies(
         let agents_dirs = config::extract_agents_paths(&manifest, &plugin.install_path);
         let mcp_servers = match extract_mcp_servers(&manifest, &plugin.install_path) {
             Ok(servers) => servers,
-            Err(error) => match mcp_policy {
-                McpConfigPolicy::Strict => return Err(error),
-                McpConfigPolicy::Lenient => {
-                    warn!(
-                        plugin = %plugin.name,
-                        error = %error,
-                        "插件 MCP 配置无效，跳过该插件的 MCP 声明"
-                    );
-                    HashMap::new()
-                }
-            },
+            Err(error) => {
+                warn!(
+                    plugin = %plugin.name,
+                    error = %error,
+                    "插件 MCP 配置无效，跳过该插件的 MCP 声明"
+                );
+                HashMap::new()
+            }
         };
-        let data_path = plugin.install_path.join(".claude-plugin").join("data");
-        let hooks_config = crate::hooks::loader::extract_hooks(&manifest, &plugin.install_path);
+        let data_path = plugin.install_path.join(".peri-plugin").join("data");
 
         result.push(LoadedPlugin {
             name: plugin.name.clone(),
@@ -629,7 +605,6 @@ fn load_plugins_with_policies(
             agents_dirs,
             mcp_servers,
             data_path,
-            hooks_config,
             marketplace: plugin.marketplace.clone(),
             // M6：来源身份只取自安装记录（id / origin / scope / projectPath），
             // 不由插件名、安装路径或当轮 cwd 反推。
@@ -651,10 +626,10 @@ fn load_plugins_with_policies(
 /// 规则：
 /// 1. 项目级不存在 → 用用户级
 /// 2. 项目级 enabledPlugins 为空 → 沿用用户级
-/// 3. 项目级非空 → 以项目为准（完全替换，与 Claude Code 行为一致）
+/// 3. 项目级非空 → 以项目为准（完全替换）
 fn merge_enabled_plugins(
-    user: &ClaudeSettings,
-    project: Option<&ClaudeSettings>,
+    user: &PluginSettings,
+    project: Option<&PluginSettings>,
 ) -> HashSet<String> {
     let Some(project) = project else {
         return user.enabled_plugins.iter().cloned().collect();
@@ -669,36 +644,47 @@ fn merge_enabled_plugins(
     project.enabled_plugins.iter().cloned().collect()
 }
 
-/// 选出已启用插件（installed 记录 ∩ enabledPlugins）。
-///
-/// 严格与宽容入口共用本函数：启用范围规则只有一份，两条路径不复制解析逻辑。
-fn select_enabled_plugins(
-    claude_dir: &Path,
+/// 按用户、项目、本地配置计算有效启用 ID。仅读取设置，不装载插件或修复清单。
+/// 调用方仍需与安装记录取交集。
+pub fn load_enabled_plugin_ids(
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
-) -> Result<InstalledPlugins, LoaderError> {
-    let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
-    let settings_path = claude_dir.join("settings.json");
+) -> Result<HashSet<String>, LoaderError> {
+    let settings_path = plugin_dir_root.join("plugin-settings.json");
 
-    let installed = config::load_installed_plugins(Some(&plugins_path))?;
-    let user_settings = config::load_claude_settings(Some(&settings_path))?;
+    let user_settings = config::load_plugin_settings(Some(&settings_path))?;
 
     let project_settings = cwd
         .map(|directory| {
-            config::load_claude_settings(Some(&directory.join(".claude/settings.json")))
+            config::load_plugin_settings(Some(&directory.join(".peri/plugin-settings.json")))
         })
         .transpose()?;
     let local_settings = cwd
         .map(|directory| {
-            config::load_claude_settings(Some(&directory.join(".claude/settings.local.json")))
+            config::load_plugin_settings(Some(&directory.join(".peri/plugin-settings.local.json")))
         })
         .transpose()?;
-    let inherited = ClaudeSettings {
+    let inherited = PluginSettings {
         enabled_plugins: merge_enabled_plugins(&user_settings, project_settings.as_ref())
             .into_iter()
             .collect(),
-        ..ClaudeSettings::default()
+        ..PluginSettings::default()
     };
-    let enabled_ids = merge_enabled_plugins(&inherited, local_settings.as_ref());
+    Ok(merge_enabled_plugins(&inherited, local_settings.as_ref()))
+}
+
+/// 选出已启用插件（installed 记录 ∩ enabledPlugins）。
+///
+/// 严格与宽容入口共用本函数：启用范围规则只有一份，两条路径不复制解析逻辑。
+fn select_enabled_plugins(
+    plugin_dir_root: &Path,
+    cwd: Option<&Path>,
+) -> Result<InstalledPlugins, LoaderError> {
+    let plugins_path = plugin_dir_root
+        .join("plugins")
+        .join("installed_plugins.json");
+    let installed = config::load_installed_plugins(Some(&plugins_path))?;
+    let enabled_ids = load_enabled_plugin_ids(plugin_dir_root, cwd)?;
 
     let filtered: Vec<_> = installed
         .plugins
@@ -713,35 +699,34 @@ fn select_enabled_plugins(
 }
 
 pub fn load_enabled_plugins(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins(&select_enabled_plugins(claude_dir, cwd)?)
+    load_plugins(&select_enabled_plugins(plugin_dir_root, cwd)?)
 }
 
-/// MCP 执行专用严格入口：复用启用选择与装配逻辑，但非法 MCP 配置直接失败
-/// ——不降级为空配置、不当作未安装继续。
+/// MCP 执行入口：按插件独立校验清单与 MCP 声明；非法声明只跳过该插件的
+/// MCP 来源并记录诊断，其他插件的合法 server 继续加载（不因单个坏插件清空全部）。
 ///
 /// 只有 MCP 合并（`mcp::config`）使用本入口；`load_enabled_plugins_aggregated`
-/// 等宽容展示 API 的类型与行为保持不变。
+/// 等聚合 API 的类型与行为保持不变。
 pub(crate) fn load_enabled_plugins_for_mcp(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_with_policies(
-        &select_enabled_plugins(claude_dir, cwd)?,
-        McpConfigPolicy::Strict,
+    load_plugins_with_policy(
+        &select_enabled_plugins(plugin_dir_root, cwd)?,
         ManifestPolicy::Repair,
     )
 }
 
-/// 会话准备专用严格只读入口：启用选择与装配复用同一套规则，但清单缺失/非法
-/// 一律失败并定位插件——不生成合成清单、不写插件缓存、不静默跳过。
+/// 会话准备专用只读入口：启用选择与装配复用同一套规则，但清单缺失/非法时
+/// 跳过该插件并记录诊断——不生成合成清单、不写插件缓存；其他合法插件继续加载。
 pub(crate) fn load_enabled_plugins_readonly(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<Vec<LoadedPlugin>, LoaderError> {
-    load_plugins_readonly(&select_enabled_plugins(claude_dir, cwd)?)
+    load_plugins_readonly(&select_enabled_plugins(plugin_dir_root, cwd)?)
 }
 
 pub struct PluginCommandProvider {
@@ -775,7 +760,7 @@ pub fn merge_plugin_mcp_servers(plugins: &[LoadedPlugin]) -> HashMap<String, Mcp
     let mut result = HashMap::new();
     for plugin in plugins {
         for (name, config) in &plugin.mcp_servers {
-            // config 层唯一键（与 Claude Code 一致）：`plugin:{插件名}:{服务器名}`
+            // config 层唯一键：`plugin:{插件名}:{服务器名}`
             // 不进命令命名空间——命令词法层（plugin 域 `plugin:{plugin}:{cmd}`）与
             // MCP server 键各自独立，互不交叉。
             let namespaced = format!("plugin:{}:{}", plugin.name, name);
@@ -789,17 +774,20 @@ pub fn merge_plugin_mcp_servers(plugins: &[LoadedPlugin]) -> HashMap<String, Mcp
 
 /// 加载所有已启用插件，返回聚合结果（skills 路径、MCP 服务器、agent 路径、命令列表）
 ///
-/// `cwd`：项目工作目录，用于发现项目级 `.claude/settings.json` 的 `enabledPlugins`。
-/// 传 `None` 时仅读取用户级 `~/.claude/settings.json`。
+/// `cwd`：项目工作目录，用于发现项目级 `.peri/plugin-settings.json` 的 `enabledPlugins`。
+/// 传 `None` 时仅读取用户级 `~/.peri/plugin-settings.json`。
 #[must_use]
-pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) -> PluginLoadResult {
-    let plugins = match load_enabled_plugins(claude_dir, cwd) {
+pub fn load_enabled_plugins_aggregated(
+    plugin_dir_root: &Path,
+    cwd: Option<&Path>,
+) -> PluginLoadResult {
+    let plugins = match load_enabled_plugins(plugin_dir_root, cwd) {
         Ok(p) => p,
         Err(error) => {
             // 宽容展示路径：保留「返回空结果」的产品行为，但错误必须可见
             // ——不静默丢弃（合法诊断只含路径与固定规则/解析定位）。
             warn!(
-                claude_dir = %claude_dir.display(),
+                plugin_dir_root = %plugin_dir_root.display(),
                 error = %error,
                 "插件聚合加载失败，返回空结果"
             );
@@ -810,7 +798,6 @@ pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) ->
                 all_mcp_servers: HashMap::new(),
                 all_agent_dirs: vec![],
                 all_commands: vec![],
-                all_hooks: vec![],
             };
         }
     };
@@ -818,16 +805,18 @@ pub fn load_enabled_plugins_aggregated(claude_dir: &Path, cwd: Option<&Path>) ->
     aggregate_plugin_data(plugins)
 }
 
-/// 会话准备专用只读聚合入口：形状与宽容聚合一致，但失败直接上抛
-/// （清单缺失/非法定位到具体插件），不以空结果伪装成功。
+/// 会话准备专用只读聚合入口：形状与宽容聚合一致；单个插件的清单缺失/非法
+/// 只跳过该插件并记录诊断（其他插件保留），不生成合成清单、不写插件缓存。
 ///
-/// 准备阶段（lease 之前）只允许读——本入口不生成合成清单、不写插件缓存。
+/// 准备阶段（lease 之前）只允许读——只有全局启用配置读取失败才以错误上抛
+/// （信任门禁 fail-closed）。
 pub fn load_enabled_plugins_aggregated_readonly(
-    claude_dir: &Path,
+    plugin_dir_root: &Path,
     cwd: Option<&Path>,
 ) -> Result<PluginLoadResult, LoaderError> {
     Ok(aggregate_plugin_data(load_enabled_plugins_readonly(
-        claude_dir, cwd,
+        plugin_dir_root,
+        cwd,
     )?))
 }
 
@@ -844,42 +833,6 @@ fn aggregate_plugin_data(plugins: Vec<LoadedPlugin>) -> PluginLoadResult {
 
     let all_commands: Vec<CommandEntry> = plugins.iter().flat_map(|p| p.commands.clone()).collect();
 
-    let all_hooks: Vec<RegisteredHook> = plugins
-        .iter()
-        .filter_map(|plugin| {
-            let config = plugin.hooks_config.as_ref()?;
-            let mut hooks = Vec::new();
-            for (event, matchers) in config {
-                for rule in matchers {
-                    for hook_def in &rule.hooks {
-                        hooks.push(RegisteredHook {
-                            hook: hook_def.clone(),
-                            event: event.clone(),
-                            matcher: rule.matcher.clone().or_else(|| hook_def.matcher().cloned()),
-                            plugin_name: plugin.name.clone(),
-                            plugin_id: plugin.name.clone(),
-                            plugin_source: Some(plugin.scope.clone()),
-                            plugin_root: plugin.install_path.clone(),
-                            plugin_data_dir: plugin.data_path.clone(),
-                            plugin_options: plugin
-                                .manifest
-                                .options
-                                .as_ref()
-                                .unwrap_or(&vec![])
-                                .iter()
-                                .filter_map(|opt| {
-                                    opt.default.as_ref().map(|v| (opt.name.clone(), v.clone()))
-                                })
-                                .collect(),
-                        });
-                    }
-                }
-            }
-            Some(hooks)
-        })
-        .flatten()
-        .collect();
-
     // M6：来源作用域是 `plugins` 的投影（不是第二份事实），顺序一一对应。
     let scope: Vec<peri_acp_types::plugin::PluginScope> =
         plugins.iter().map(|plugin| plugin.scope.clone()).collect();
@@ -891,7 +844,6 @@ fn aggregate_plugin_data(plugins: Vec<LoadedPlugin>) -> PluginLoadResult {
         all_mcp_servers,
         all_agent_dirs,
         all_commands,
-        all_hooks,
     }
 }
 

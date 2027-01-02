@@ -4,6 +4,7 @@
 //! 与 `recovery_behavior_test.rs` 同夹具；本文件只覆盖 child 路径。
 
 use super::parent_binding_tests;
+use crate::host::prompt_dispatch::admission_gate as prompt_gate;
 use crate::host::recovery;
 use crate::host::recovery::admission_gate;
 use crate::host::recovery::ChildTurnOutcome;
@@ -201,10 +202,34 @@ async fn terminal_root_with_residual_working_is_not_recovered() {
     assert!(!harness._mock.matched(), "终态根不得调用模型");
 }
 
-/// 1. 根 `idle` + child `working`：只跑 child 一个 turn，父 MQ 收到带
-///    `ensure_processing` 的结果通知，父级工作意图被提升。
+/// live 根收到结果会马上消费，不能用轮询捕获短暂存在的 MQ 行。
+/// 只在根准入后、Receive 前暂停，子树仍由真实调度器完整执行。
+pub(super) async fn launch_until_root_admission(
+    recovery: &recovery::HostSessionRecovery,
+    report: &peri_acp_types::recovery::RecoveryReport,
+) -> Arc<prompt_gate::Gate> {
+    let gate = prompt_gate::install(&format!("{}:admitted", report.root_thread_id));
+    recovery.launch(report).await;
+    tokio::time::timeout(super::WAIT_TIMEOUT, gate.entered.notified())
+        .await
+        .expect("子任务结果必须唤醒根会话");
+    gate
+}
+
+pub(super) async fn finish_root_turn(harness: &RecoveryHarness, gate: &prompt_gate::Gate) {
+    let root = &harness.thread_id;
+    gate.release.notify_one();
+    super::wait_for("根会话处理子任务结果后结清", || async {
+        child_streamed(harness, root)
+            && parent_notices(harness, root).await.is_empty()
+            && settled_meta(harness, root).await.work_state == WorkState::Idle
+    })
+    .await;
+}
+
+/// 根 idle 时只恢复 child。子任务的结果独立授予父级后续处理资格。
 #[tokio::test]
-async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
+async fn idle_root_recovers_only_the_child_then_handles_its_result() {
     let mut harness = RecoveryHarness::new().await;
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
@@ -229,13 +254,8 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
     assert_eq!(harness.recovery_rows("child-b").await.len(), 1);
     assert!(!harness._mock.matched(), "准备阶段不得调用模型");
 
-    recovery.launch(&report).await;
-    crate::host::requests::tests::recovery_tests::wait_for(
-        "父 MQ 收到子任务结果通知",
-        || async { !parent_notices(&harness, &root).await.is_empty() },
-    )
-    .await;
-    // 全流程只允许一次模型请求：根 idle，只有 child 跑了一个 turn。
+    let gate = launch_until_root_admission(&recovery, &report).await;
+    assert!(!child_streamed(&harness, &root));
     harness._mock.assert_async().await;
     assert!(
         child_streamed(&harness, "child-b"),
@@ -263,12 +283,7 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
         WorkState::Working,
         "结果接纳把父级 idle 提升为 working"
     );
-    // 父级从未在本进程跑过 turn：没有 activation listener 可唤醒，下一次进入
-    // 沿 durable working + ensure_processing 行继续处理（明确边界）。
-    assert!(
-        !harness.listener_started(&root),
-        "父级不因 child 建立执行监听"
-    );
+    assert!(harness.listener_started(&root));
     let body = crate::host::requests::tests::recovery_tests::reminder_body(&notices[0]);
     assert!(body.contains("child-b"), "通知必须指明来源 thread：{body}");
     assert!(
@@ -287,6 +302,7 @@ async fn idle_root_recovers_working_child_and_only_the_child_runs_a_turn() {
         AgentStatus::Done,
         "恢复 child 的 end_turn 必须提交 Done 终态"
     );
+    finish_root_turn(&harness, &gate).await;
 }
 
 /// 1b. 根与 child 同为 `working`：各自启动自己的 turn，不相互顶替。
@@ -386,7 +402,9 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
     let recovery = harness.recovery();
     let mut report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered.len(), 3);
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
 
     // 故意让中间层先取得启动资格，排除依赖 worker 已登记的假阳性。
     report.recovered = vec!["lead".into(), "w1".into()];
@@ -395,7 +413,9 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
         parent_notices(&harness, "lead").await.len() == 1
     })
     .await;
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
     assert_eq!(harness.recovery_rows("lead").await.len(), 1);
     assert_eq!(
         settled_meta(&harness, "lead").await.work_state,
@@ -405,11 +425,9 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
     assert!(!child_streamed(&harness, "lead"));
 
     report.recovered = vec!["w2".into()];
-    recovery.launch(&report).await;
-    wait_for("末个 worker 唤醒 lead 后逐层回报", || async {
-        !parent_notices(&harness, &root).await.is_empty()
-    })
-    .await;
+    let gate = launch_until_root_admission(&recovery, &report).await;
+    assert!(child_streamed(&harness, "w1"));
+    assert!(child_streamed(&harness, "w2"));
     assert!(parent_notices(&harness, "lead").await.is_empty());
     assert!(harness.recovery_rows("lead").await.is_empty());
     assert!(child_streamed(&harness, "lead"));
@@ -420,6 +438,88 @@ async fn recovered_lead_waits_for_all_direct_workers_before_reporting_once() {
         settled_meta(&harness, "lead").await.agent_status,
         AgentStatus::Done
     );
+    finish_root_turn(&harness, &gate).await;
+}
+
+#[tokio::test]
+async fn recovered_resumer_waits_for_redirected_sibling_before_reporting() {
+    let mut harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    for id in ["resumer", "sibling"] {
+        harness.add_child(&root, id, &root).await;
+        harness.set_working(id).await;
+    }
+    set_completion_target(&harness, "sibling", Some("resumer")).await;
+    harness.spawn_continuation_scheduler();
+    let recovery = harness.recovery();
+    let mut report = recovery.enter(&root).await.unwrap();
+    assert_eq!(report.recovered.len(), 2);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "resumer")
+        .await
+        .unwrap());
+    assert!(
+        !recovery::waiting_for_child_results(&harness.cfg, "sibling")
+            .await
+            .unwrap()
+    );
+
+    // 直到实际收件人启动后才放行 sibling，不能依赖父级任务已登记。
+    report.recovered = vec!["resumer".into()];
+    recovery.launch(&report).await;
+    super::wait_for("收件人已等待子任务", || async {
+        harness
+            .cfg
+            .session_manager
+            .get_session("resumer")
+            .unwrap()
+            .recovery_launch_failed()
+    })
+    .await;
+    assert!(!child_streamed(&harness, "resumer"));
+    assert!(parent_notices(&harness, &root).await.is_empty());
+    report.recovered = vec!["sibling".into()];
+    let gate = launch_until_root_admission(&recovery, &report).await;
+    assert!(child_streamed(&harness, "sibling"));
+    assert!(child_streamed(&harness, "resumer"));
+    assert!(parent_notices(&harness, "resumer").await.is_empty());
+    let notices = parent_notices(&harness, &root).await;
+    assert_eq!(notices.len(), 1);
+    assert!(super::reminder_body(&notices[0]).contains("child_thread_id: resumer"));
+    assert_eq!(
+        settled_meta(&harness, "sibling")
+            .await
+            .parent_thread_id
+            .as_ref(),
+        Some(&root)
+    );
+    finish_root_turn(&harness, &gate).await;
+}
+
+#[tokio::test]
+async fn recovery_rejects_cyclic_recipients_without_blocking_unrelated_children() {
+    let harness = RecoveryHarness::new().await;
+    let root = harness.thread_id.clone();
+    for id in ["left", "right", "self", "other"] {
+        harness.add_child(&root, id, &root).await;
+        harness.set_working(id).await;
+    }
+    set_completion_target(&harness, "left", Some("right")).await;
+    set_completion_target(&harness, "right", Some("left")).await;
+    set_completion_target(&harness, "self", Some("self")).await;
+    let report = harness.recovery().enter(&root).await.unwrap();
+    assert_eq!(report.recovered, ["other"]);
+    assert_eq!(report.failures.len(), 3);
+    for id in ["left", "right", "self"] {
+        assert!(report
+            .failures
+            .iter()
+            .any(|failure| failure.thread_id == id && failure.detail.contains("cycle")));
+        assert!(harness.recovery_rows(id).await.is_empty());
+        assert_eq!(
+            settled_meta(&harness, id).await.work_state,
+            WorkState::Working
+        );
+    }
 }
 
 #[tokio::test]
@@ -432,9 +532,13 @@ async fn recovered_lead_does_not_wait_for_a_redirected_worker() {
     harness.set_working("worker").await;
     let recovery = harness.recovery();
     recovery.enter(&root).await.unwrap();
-    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
     set_completion_target(&harness, "worker", Some(&root)).await;
-    assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead").await);
+    assert!(!recovery::waiting_for_child_results(&harness.cfg, "lead")
+        .await
+        .unwrap());
 }
 
 #[tokio::test]
@@ -519,13 +623,10 @@ async fn repeat_enter_keeps_one_reminder_and_one_turn() {
     );
     assert_eq!(harness.recovery_rows("child-b").await.len(), 1);
 
-    recovery.launch(&first).await;
-    crate::host::requests::tests::recovery_tests::wait_for("父 MQ 收到结果通知", || async {
-        !parent_notices(&harness, &root).await.is_empty()
-    })
-    .await;
+    let gate = launch_until_root_admission(&recovery, &first).await;
     harness._mock.assert_async().await;
     assert_eq!(parent_notices(&harness, &root).await.len(), 1);
+    finish_root_turn(&harness, &gate).await;
 }
 
 /// 4. child 已有活实例（turn 正在跑）：复用，不重复注入也不启动第二个 turn。

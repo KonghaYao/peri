@@ -15,7 +15,17 @@ pub fn rewind_projection_updates(
     clear_excluded: &[MessageId],
 ) -> Vec<(MessageId, MessageFlags)> {
     let ids: HashSet<_> = retained.iter().map(|(id, _, _)| *id).collect();
-    let clear: HashSet<_> = clear_excluded.iter().copied().collect();
+    let mut clear: HashSet<_> = clear_excluded.iter().copied().collect();
+    // Callers holding only the active snapshot cannot enumerate displaced
+    // bodies. Reconcile their links inside the same transaction as deletion.
+    for (id, flags, _) in retained {
+        if flags
+            .superseded_by()
+            .is_some_and(|summary| !ids.contains(&summary))
+        {
+            clear.insert(*id);
+        }
+    }
     let by_id: HashMap<_, _> = retained.iter().map(|(id, flags, _)| (*id, flags)).collect();
     let omission_groups: HashSet<_> = retained
         .iter()

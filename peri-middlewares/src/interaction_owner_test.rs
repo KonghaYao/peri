@@ -9,7 +9,7 @@ use peri_acp_types::interaction::{InteractionAttribution, TrustedInteractionOwne
 use peri_acp_types::session::{ExecutionBinding, TurnId};
 use peri_agent::error::AgentError;
 use peri_agent::messages::BaseMessage;
-use peri_agent::middleware::capabilities::{BeforeToolState, HookOutputState, StateView};
+use peri_agent::middleware::capabilities::{BeforeToolState, StateView};
 
 use super::UNTRUSTED_OWNER_REASON;
 
@@ -47,28 +47,6 @@ impl StateView for HookStateFixture {
 }
 
 /// 本 fixture 只驱动归属铸造，没有 hook 投递路径：被调用即显式失败。
-impl HookOutputState for HookStateFixture {
-    fn enqueue_hook_model_reminder(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("HookStateFixture has no hook delivery path");
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("HookStateFixture has no hook delivery path");
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        _reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        panic!("HookStateFixture has no hook delivery path");
-    }
-}
 
 impl BeforeToolState for HookStateFixture {}
 

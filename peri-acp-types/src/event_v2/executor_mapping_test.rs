@@ -539,6 +539,50 @@ fn test_observe_llm_call_start_maps_with_messages_tools() {
 }
 
 #[test]
+fn test_observe_compact_scheduled_maps_to_executor() {
+    let (attempt_id, agent_id) = ids();
+    let o = ObserveEvent::CompactScheduled {
+        attempt_id,
+        agent_id,
+        step: 4,
+        strategy: crate::event::CompactStrategy::Async,
+    };
+    match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
+        ExecutorEvent::CompactScheduled {
+            step,
+            strategy,
+            trigger,
+            ..
+        } => {
+            assert_eq!(step, 4);
+            assert_eq!(strategy, crate::event::CompactStrategy::Async);
+            assert_eq!(trigger, CompactTrigger::Auto);
+        }
+        _ => panic!("应为 CompactScheduled"),
+    }
+}
+
+#[test]
+fn test_observe_compact_ended_maps_to_executor() {
+    let (attempt_id, agent_id) = ids();
+    let o = ObserveEvent::CompactEnded {
+        attempt_id,
+        agent_id,
+        step: 4,
+        strategy: crate::event::CompactStrategy::Async,
+        outcome: crate::compact::CompactOutcome::Interrupted,
+        deferral: None,
+    };
+    match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
+        ExecutorEvent::CompactEnded { strategy, outcome } => {
+            assert_eq!(strategy, crate::event::CompactStrategy::Async);
+            assert_eq!(outcome, crate::compact::CompactOutcome::Interrupted);
+        }
+        _ => panic!("应为 CompactEnded"),
+    }
+}
+
+#[test]
 fn test_observe_messages_compacted_maps() {
     let (attempt_id, agent_id) = ids();
     let o = ObserveEvent::MessagesCompacted {
@@ -555,7 +599,7 @@ fn test_observe_messages_compacted_maps() {
         affected_count: 0,
         estimated_tokens_saved: 0,
         estimated_tokens_before: 0,
-        estimated_tokens_after: 0,
+        estimated_tokens_after: 700,
         changed_messages: 0,
         changed_fields: 0,
         no_op_candidates: 0,
@@ -566,10 +610,14 @@ fn test_observe_messages_compacted_maps() {
     // Phase 5 Step 4：映射收敛为重建信号三字段（summary/messages/trigger）。
     match crate::event_v2::executor_mapping::observe_event_to_executor(o).unwrap() {
         ExecutorEvent::CompactCompleted {
-            summary, trigger, ..
+            summary,
+            trigger,
+            estimated_tokens_after,
+            ..
         } => {
             assert_eq!(summary, "compressed");
             assert_eq!(trigger, CompactTrigger::Auto);
+            assert_eq!(estimated_tokens_after, 700);
         }
         _ => panic!("应为 CompactCompleted"),
     }

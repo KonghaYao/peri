@@ -297,6 +297,26 @@ impl MutationGate {
         result
     }
 
+    /// 仅适用于按稳定身份逐字核对的原子提交。应答丢失时在本次屏障内复核一次；
+    /// 核对失败仍保留未决，绝不解除其他写入的屏障。
+    pub(super) async fn with_idempotent_mutation<T, F, Fut>(
+        &self,
+        id: &ThreadId,
+        work: F,
+    ) -> SessionResourceResult<T>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = SessionResourceResult<T>>,
+    {
+        self.with_mutation(id, || async {
+            match work().await {
+                Err(error) if error.is_persistence_uncertain() => work().await.map_err(|_| error),
+                result => result,
+            }
+        })
+        .await
+    }
+
     pub(super) async fn with_registration<T, F, Fut>(
         &self,
         id: &ThreadId,

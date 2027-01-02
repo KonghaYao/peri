@@ -21,7 +21,14 @@ pub(super) fn spawn_prediction(
     sessions: &SharedSessions,
     cfg: &AcpServerConfig,
     execution: Option<peri_acp_types::session::ExecutionBinding>,
+    state: &super::SessionState,
 ) {
+    // Take only this Attempt's bounded projection before the host can release
+    // the long transcript. The task never needs to reload it from the store.
+    let recent = prediction_projection::project_prediction_payloads(&state.history_payloads);
+    let cwd = state.cwd.clone();
+    let generation = state.session_generation;
+    let structure = state.structure_version;
     let pred_transport = Arc::clone(transport);
     let pred_session_id = prompt_session_id.to_string();
     let pred_provider = cfg.provider.clone();
@@ -41,30 +48,6 @@ pub(super) fn spawn_prediction(
         task_scope::HostTaskKind::Prediction,
         async move {
             tracing::debug!("Prediction task started");
-            // 从有效 payload 直接投影：不克隆 Host 的整段消息投影，也不把
-            // HandedOff/ReloadRequired 的空集合误当作空会话。
-            let (recent, cwd) = {
-                let Some(sessions) = lock_or_shutdown(&pred_sessions, &pred_shutdown).await else {
-                    tracing::debug!("Prediction: host scope shutting down, dropping prediction");
-                    return;
-                };
-                let Some(state) = sessions.get(&pred_session_id) else {
-                    tracing::debug!("Prediction: session not found");
-                    return;
-                };
-                if !state.owns_effective_context() {
-                    tracing::debug!(
-                        ownership = ?state.context_ownership,
-                        "Prediction: effective context is not resident, dropping prediction"
-                    );
-                    return;
-                }
-                (
-                    prediction_projection::project_prediction_payloads(&state.history_payloads),
-                    state.cwd.clone(),
-                )
-            };
-
             if recent.is_empty() {
                 tracing::debug!("Prediction: no recent messages");
                 return;
@@ -102,12 +85,17 @@ pub(super) fn spawn_prediction(
                             );
                             return;
                         };
-                        if let Some(state) = sessions.get_mut(&pred_session_id) {
-                            for action in &actions {
-                                if let PredictionAction::AddTag { tag } = action {
-                                    if !state.tags.contains(tag) {
-                                        state.tags.push(tag.clone());
-                                    }
+                        let Some(state) = sessions.get_mut(&pred_session_id).filter(|state| {
+                            state.session_generation == generation
+                                && state.structure_version == structure
+                                && !state.closing
+                        }) else {
+                            return;
+                        };
+                        for action in &actions {
+                            if let PredictionAction::AddTag { tag } = action {
+                                if !state.tags.contains(tag) {
+                                    state.tags.push(tag.clone());
                                 }
                             }
                         }

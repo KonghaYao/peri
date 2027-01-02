@@ -1,110 +1,124 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
-use peri_acp_types::session::{MessageQueue, MqWatermark};
-use peri_agent::session::async_result_mailbox::AsyncResultMailbox;
+use peri_acp_types::messages::MessageId;
+use peri_acp_types::session::MessageQueue;
+use peri_acp_types::tasks::{TaskManager, TaskRegistrations};
 
 #[derive(Default)]
 pub(crate) struct SessionActivation {
-    /// 同宿主的 listener 可能被准备阶段的入队唤醒。等准备结束后再竞争文件锁。
+    /// 恢复准备和执行准入共用这把短锁。
     pub(crate) preparation: tokio::sync::Mutex<()>,
     pub(crate) listener_started: AtomicBool,
-    allowed: AtomicBool,
-    /// 进程内显式 Stop 意图：`suppress()` 置位、`allow()` 清除。
-    ///
-    /// 与 `allowed` 分开：`allowed` 还会被失败尝试复位，恢复入口只信用户是否显式停止。
-    user_stop: AtomicBool,
-    /// Stop 与恢复放行的线性化点：`try_allow()` 在同一把锁内确认停止意图，
-    /// 复核之后落下的 Stop 不会被放行覆盖。
-    stop_gate: Mutex<()>,
-    /// 最近一次失败尝试开始时 MQ 接纳水位；只检查其后的 EnsureProcessing。
-    failed_input_watermark: Mutex<Option<MqWatermark>>,
-    /// 最近一次失败尝试开始时 mailbox 已接纳结果的最大代数。只有其后新到达的
-    /// Ready 结果才能触发自动尝试；失败记录本身不能自我激活。
-    failed_result_watermark: AtomicU64,
+    state: Mutex<Activation>,
+}
+
+#[derive(Default)]
+struct Activation {
+    enabled: bool,
+    stopped: bool,
+    /// 此次准入已取得的 MQ 身份。后到的输入有自己的执行资格。
+    inputs: Arc<[MessageId]>,
+    blocked: HashSet<MessageId>,
+    detached: Arc<TaskRegistrations>,
+}
+
+impl Activation {
+    fn has_new_input(&self, ids: &[MessageId]) -> bool {
+        ids.iter().any(|id| !self.blocked.contains(id))
+    }
 }
 
 impl SessionActivation {
     pub(crate) fn allow(&self) {
-        *self.failed_input_watermark.lock() = None;
-        self.failed_result_watermark.store(0, Ordering::Release);
-        self.user_stop.store(false, Ordering::Release);
-        self.allowed.store(true, Ordering::Release);
+        let mut state = self.state.lock();
+        state.stopped = false;
+        state.enabled = true;
+        state.blocked.clear();
+    }
+
+    /// 由持有会话锁的准入方与本轮取消令牌一起发布。
+    pub(crate) fn admit(&self, inputs: Arc<[MessageId]>) {
+        let mut state = self.state.lock();
+        // 上轮已经移交的内容不会再次进入 MQ。只在准入锁下缩减抑制范围，
+        // 防止并发返回的旧查询遗漏刚被 Stop 撤销的身份。
+        state.blocked.retain(|id| inputs.contains(id));
+        state.inputs = inputs;
+        if state.stopped {
+            state.stopped = false;
+            state.enabled = true;
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> Arc<[MessageId]> {
+        Arc::clone(&self.state.lock().inputs)
     }
 
     pub(crate) fn suppress(&self) {
-        let _gate = self.stop_gate.lock();
-        self.user_stop.store(true, Ordering::Release);
-        self.allowed.store(false, Ordering::Release);
+        self.stop_turn(None);
     }
 
-    /// 恢复放行：与 [`suppress()`](Self::suppress) 共用互斥，显式 Stop 优先。
-    ///
-    /// 返回 `false` 时保持停止意图与失败水位不变：恢复准备不得清除 Stop。
+    pub(crate) fn stop_turn(&self, registrations: Option<TaskRegistrations>) {
+        let mut state = self.state.lock();
+        if let Some(earlier) = registrations {
+            state.detached = Arc::new(earlier);
+        }
+        state.stopped = true;
+        state.enabled = false;
+        let inputs = Arc::clone(&state.inputs);
+        state.blocked.extend(inputs.iter().copied());
+    }
+
+    pub(crate) fn pending_turn_delivery(&self, tasks: &dyn TaskManager) -> bool {
+        let earlier = Arc::clone(&self.state.lock().detached);
+        tasks.expects_delivery_except(&earlier)
+    }
+
+    /// 恢复旧执行不得清除已提交的 Stop。
     pub(crate) fn try_allow(&self) -> bool {
-        let _gate = self.stop_gate.lock();
-        if self.user_stop.load(Ordering::Acquire) {
+        let mut state = self.state.lock();
+        if state.stopped {
             return false;
         }
-        *self.failed_input_watermark.lock() = None;
-        self.failed_result_watermark.store(0, Ordering::Release);
-        self.allowed.store(true, Ordering::Release);
+        state.enabled = true;
+        state.blocked.clear();
         true
     }
 
-    /// 早失败的冷子线程释放结果路由后，旧提醒只能由显式进入重新接管。
-    /// 保留用户 Stop 事实，下一次 try_allow 仍按原规则复核。
     pub(crate) fn pause_failed_child_recovery(&self) {
-        let _gate = self.stop_gate.lock();
-        self.allowed.store(false, Ordering::Release);
+        self.state.lock().enabled = false;
     }
 
     pub(crate) fn is_allowed(&self) -> bool {
-        self.allowed.load(Ordering::Acquire)
+        self.state.lock().enabled
     }
 
-    /// 本进程内用户是否显式停止过（恢复入口据此不重新放行执行）。
     pub(crate) fn user_stopped(&self) -> bool {
-        self.user_stop.load(Ordering::Acquire)
+        self.state.lock().stopped
     }
 
-    pub(crate) fn record_failed_attempt(&self, watermark: Option<MqWatermark>) {
-        let mut failed = self.failed_input_watermark.lock();
-        // 水位只前进：并发失败尝试不能把已观察到的更晚事实退回。
-        if failed
-            .as_ref()
-            .is_none_or(|current| watermark.as_ref() > Some(current))
-        {
-            *failed = watermark;
-        }
+    pub(crate) fn record_failed_attempt(&self) {
+        let mut state = self.state.lock();
+        let inputs = Arc::clone(&state.inputs);
+        state.blocked.extend(inputs.iter().copied());
     }
 
-    pub(crate) fn record_failed_result_watermark(&self, watermark: u64) {
-        self.failed_result_watermark
-            .fetch_max(watermark, Ordering::AcqRel);
+    /// 失败和 Stop 都只结清本轮准入身份。MQ 仍保存正文供下一次有效执行选取。
+    pub(crate) fn eligible(&self, ids: &[MessageId]) -> bool {
+        let state = self.state.lock();
+        (state.enabled || state.stopped) && state.has_new_input(ids)
     }
 
-    /// 是否允许自动激活。
-    ///
-    /// 查询失败不能折叠成「没有工作」：那会消耗一次已经消费的唤醒。调用方必须保留
-    /// 重查责任（listener 有界重试），错误本身作为可观察诊断返回。
+    /// 定时批准可以先于监听器启用，但不能重试已由监听器准入并失败的同一批输入。
+    pub(crate) fn eligible_for_schedule(&self, ids: &[MessageId]) -> bool {
+        self.state.lock().has_new_input(ids)
+    }
+
     pub(crate) async fn can_activate(&self, queue: &MessageQueue) -> Result<bool, anyhow::Error> {
-        if !self.is_allowed() {
-            return Ok(false);
-        }
-        let watermark = self.failed_input_watermark.lock().clone();
-        if !self.is_allowed() {
-            return Ok(false);
-        }
-        queue.has_ensure_processing_after(watermark.as_ref()).await
-    }
-
-    /// Ready 结果是否构成新的、允许自动尝试的工作来源。
-    ///
-    /// Stop 抑制优先（`allowed == false`），失败水位之后接纳的结果才算新工作。
-    pub(crate) fn can_activate_result(&self, mailbox: &AsyncResultMailbox) -> bool {
-        self.is_allowed()
-            && mailbox.has_ready_after(self.failed_result_watermark.load(Ordering::Acquire))
+        let ids = queue.activation_ids().await?;
+        Ok(self.eligible(&ids))
     }
 }
 

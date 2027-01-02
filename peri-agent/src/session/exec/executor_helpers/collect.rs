@@ -36,31 +36,25 @@ pub async fn collect_result(req: CollectRequest<'_>) -> PromptResult {
         event_tx,
         pump_handle,
         session_id,
-        mut exec_outcome,
+        exec_outcome,
         pending_tasks,
     } = req;
 
     close_channel(event_tx);
     let pump_failure = wait_for_pump(pump_handle.pump_done_rx, session_id).await;
 
-    let recall_items = exec_outcome.agent_state.drain_recall();
-    // 占用快照必须在 `into_messages` 之前取：tracker 随 agent_state 一起被消费。
-    let context_usage_tokens = exec_outcome
-        .agent_state
-        .token_tracker
-        .estimated_context_tokens();
     let mut result = PromptResult {
         execution_binding: exec_outcome.execution_binding,
         persisted_payloads: exec_outcome.persisted_payloads,
-        messages: exec_outcome.agent_state.into_messages(),
+        messages: exec_outcome.messages,
         ok: exec_outcome.ok,
         stop_reason: exec_outcome.stop_reason,
         failure: exec_outcome.failure,
         persistence_inconsistent: exec_outcome.persistence_inconsistent,
         history_replaced_by_compaction: exec_outcome.history_replaced_by_compaction,
-        recall_items,
+        recall_items: exec_outcome.recall_items,
         pending_tasks,
-        context_usage_tokens,
+        context_usage_tokens: exec_outcome.context_usage_tokens,
     };
     if let Err(pump_failure) = pump_failure {
         // 执行结果已产生但终态事件未交付：不能按完成报告，否则客户端无法收敛

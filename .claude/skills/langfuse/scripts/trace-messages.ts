@@ -1,4 +1,4 @@
-import { api, fetchObservations, fetchTracesFiltered, fmt, parseFilterArgs, parseTraceArg, splitGenerationAgentSegments } from "./lib.ts";
+import { fetchObservationRows, fetchObservations, fetchTracesFiltered, fmt, parseFilterArgs, parseTraceArg, splitGenerationAgentSegments, traceFromObservations } from "./lib.ts";
 
 const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
@@ -41,9 +41,16 @@ function diffMessages(previous: MessageSummary[], current: MessageSummary[]) {
 }
 function systemSignature(messages: MessageSummary[]) { return messages.filter((message) => message.role === "system").map((message) => message.signature).join("\u0001"); }
 
-const [trace, observations] = await Promise.all([api(`/api/public/traces/${traceId}`), fetchObservations(traceId)]);
+const { observations } = await fetchObservations(traceId, "core,basic,time");
+const trace = traceFromObservations(observations, traceId);
 const generations = observations.filter((observation: any) => observation.type === "GENERATION");
 if (!generations.length) { console.log("No LLM generations found."); process.exit(0); }
+// 只对 GENERATION 拉取 io，避免把整棵 observation 树的大字段拖下来；单页限制体积避免大响应超时。
+const { observations: generationInputs } = await fetchObservationRows({ traceId, type: "GENERATION", fields: "io", limit: 10 }, 100);
+const inputById = new Map(generationInputs.map((observation: any) => [observation.id, observation.input]));
+for (const generation of generations) {
+  if (inputById.has(generation.id)) generation.input = inputById.get(generation.id);
+}
 console.log(`## Trace: ${trace?.name ? String(trace.name).slice(0, 60) : String(trace?.id || traceId).slice(0, 12)}`);
 console.log(`   Generations: ${generations.length}\n`);
 console.log("### Message Composition\n\n| # | Sys | User | Asst | Tool | Total | New/Changed | Δ chars |\n|---|-----|------|------|------|-------|-------------|---------|");

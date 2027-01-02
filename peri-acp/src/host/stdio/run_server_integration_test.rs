@@ -163,14 +163,10 @@ async fn make_server_config_with(
         plugin_skill_roots: Vec::new(),
         plugin_command_entries: Vec::new(),
         plugin_face_closed: false,
-        plugin_hooks: Vec::new(),
-        plugin_hooks_only: Vec::new(),
         plugin_loaded: Vec::new(),
-        hook_groups: Vec::new(),
         tool_search_index: Arc::new(peri_middlewares::tool_search::ToolSearchIndex::new()),
         agent_catalog: Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
         plugin_manager: Arc::new(peri_middlewares::host_ports::PluginManager),
-        settings_hooks: Arc::new(peri_middlewares::host_ports::SettingsHooksLoader),
         shared_tools: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         workflow_middleware_factory: Arc::new(
             peri_middlewares::assembly::WorkflowAgentMiddlewareFactory,
@@ -363,6 +359,9 @@ async fn create_bound_thread_fixture(cfg: &AcpServerConfig, session_id: &str, cw
 
 #[path = "attempt_wire_test.rs"]
 mod attempt_wire_tests;
+
+#[path = "blocked_input_test.rs"]
+mod blocked_input_tests;
 
 /// host task scope 已关闭时，prompt request 仍必须收到一次 terminal error response。
 #[tokio::test]

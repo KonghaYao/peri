@@ -133,6 +133,11 @@ impl GoalState {
         });
     }
 
+    /// 定时器由当前实例独占，到期前 MQ 里尚无可用于恢复调度的消息。
+    pub(crate) fn has_scheduled_recovery(&self) -> bool {
+        self.inner.read().recovery.cancel.is_some()
+    }
+
     /// 停止当前恢复调度（幂等）。会话关闭 / 用户取消 / goal 终态时调用。
     pub(crate) fn cancel_recovery(&self) {
         self.inner.write().recovery.cancel();

@@ -4,8 +4,6 @@ use std::sync::Arc;
 
 use super::continuation;
 use super::work_state::settle_work_state_with_retry;
-use crate::dispatch::prompt;
-use peri_acp_types::messages::BaseMessage;
 use peri_acp_types::thread::ThreadId;
 use serde_json::Value;
 
@@ -20,17 +18,22 @@ use admission::{
     PostCommitCancellation,
 };
 mod post_attempt;
-mod title_ingress;
-use title_ingress::observe_suspended_title;
+pub(super) use post_attempt::settle_cancelled_recovery;
+
+async fn prompt_lock_for(locks: &PromptLocks, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    locks
+        .lock()
+        .await
+        .entry(session_id.to_owned())
+        .or_default()
+        .clone()
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PromptOrigin {
     User,
     QueuedUser,
     Continuation {
-        mq_steering: bool,
-        /// 由「已规范提交但未覆盖的 Ready 结果」触发的续跑。
-        pending_result: bool,
         /// 由恢复启动门发出：早失败要反馈给恢复协调器，供下一次显式进入重试。
         recovery: bool,
     },
@@ -93,8 +96,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     input_ticket: Option<super::user_input::UserInputRun>,
 ) -> Result<Value, AcpError> {
     let is_continuation = !matches!(origin, PromptOrigin::User);
-    // 恢复启动门发出的 continuation：只有它的早失败反馈给协调器。用户 prompt 或
-    // 普通续跑失败不改变恢复准入。
+    // 恢复启动门发出的 continuation。监听器也可能先取得同一提醒的执行权。
     let recovery_origin = matches!(origin, PromptOrigin::Continuation { recovery: true, .. });
     let prompt_session_id = super::extract_session_id(&params, "").to_string();
     let environment = sessions
@@ -103,27 +105,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         .get(&prompt_session_id)
         .and_then(|state| state.environment.clone());
     let cfg = environment.as_ref().map(|env| &env.cfg).unwrap_or(cfg);
-    // 恢复准备失败且分类为不可执行时，服务端拒绝本会话的全部执行入口：
-    // 用户 prompt、scheduled、continuation 与 idle-suspended 注入都在这里截住。
-    if let Some(block) = cfg
-        .session_manager
-        .get_session(&prompt_session_id)
-        .and_then(|session| session.recovery_execution_block())
-    {
-        return Err(AcpError::new(
-            -32017,
-            format!(
-                "Session execution is blocked by a failed recovery: {}: {}",
-                block.kind, block.detail
-            ),
-        )
-        .with_data(serde_json::json!({
-            "reason": "recovery_execution_blocked",
-            "kind": block.kind.as_str(),
-            "threadId": block.thread_id,
-            "detail": block.detail,
-        })));
-    }
+    super::recovery::wiring::ensure_execution_allowed(cfg, &prompt_session_id)?;
     {
         let sessions = sessions.lock().await;
         let state = sessions
@@ -151,72 +133,19 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     if !is_continuation {
         let mut sessions = sessions.lock().await;
         if let Some(state) = sessions.get_mut(&prompt_session_id) {
-            state.continuation_armed = false;
-            state.continuation_mq_steering_pending = false;
             state.continuation_epoch += 1;
         }
     }
 
-    // 挂起注入：session 当前在 await_wake 挂起（turn 在途但 idle，通常因 bg
-    // 任务活跃——executor 在 run_react_loop 挂起期间置 idle_suspended 标志）。
-    // 若在此等待 per-session prompt lock，注入会阻塞至当前 turn 完成——bg 任务
-    // 可能长达数分钟，用户输入表现为"nothing happen"（TUI 侧 submit_consumer
-    // 串行 await prompt RPC，被挂起的 RPC 卡住，后续提交全部排队）。
-    // 正确语义：直接把用户消息推入 session inbox（Prompt + wake），挂起的
-    // run_react_loop 醒来后由 Receive drain_all 消费，在**同一 turn** 内继续。
-    // 注入后立即返回——当前 turn 的 TurnDone 会携带原 request_id（挂起时
-    // 该 turn 已在执行），TUI 侧仅用 request_id 做 stale TurnInterrupted 配对，
-    // TurnDone 路径不比对（见 peri-tui acp_events/turn.rs）。
-    // NOTE: 此分支仅处理用户 prompt（is_continuation=false）。prompt_with_bg_results
-    // 的 bgResults 在 run_session_loop 内 push Defer——挂起注入路径不携带
-    // bgResults（该 RPC 仅 stdio 会话使用，allow_await_wake=false 永不挂起）。
-    if !is_continuation && cfg.session_manager.is_idle_suspended(&prompt_session_id) {
-        super::workspace::validate_expected(cfg, &prompt_session_id, None).await?;
-        let (_, content) = prompt::extract_prompt_params(&params)?;
-        if let Some(inbox) = cfg.session_manager.session_inbox_for(&prompt_session_id) {
-            if let Err(error) = inbox
-                .handle()
-                .push_prompt(
-                    peri_acp_types::session::MessageSource::UserInput,
-                    BaseMessage::human(content.clone()),
-                )
-                .await
-            {
-                return Err(AcpError::new(
-                    -32603,
-                    format!("prompt injection into suspended turn failed: {error}"),
-                ));
-            }
-            observe_suspended_title(sessions, cfg, transport, &prompt_session_id, &content).await;
-            tracing::info!(
-                session_id = %prompt_session_id,
-                "prompt injected while turn suspended (await_wake); loop will wake and consume"
-            );
-            return Ok(serde_json::json!({}));
-        }
-    }
-
-    let prompt_lock = {
-        let mut locks = prompt_locks.lock().await;
-        locks
-            .entry(prompt_session_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
+    let prompt_lock = prompt_lock_for(prompt_locks, &prompt_session_id).await;
 
     // Serialize prompts per session: wait for any in-flight prompt to finish so the next
     // turn sees the adopted effective history (or ReloadRequired) instead of a HandedOff
     // empty container.
     let _guard = prompt_lock.lock().await;
     // 任何发起方式（包括 listener）都必须先独占同一线程，再重查 MQ 与发布令牌。
-    let (thread, dispatch_guard) = admission::protect_dispatch(
-        cfg,
-        sessions,
-        &prompt_session_id,
-        origin,
-        continuation_epoch,
-    )
-    .await?;
+    let (thread, dispatch_guard) =
+        admission::protect_dispatch(cfg, sessions, &prompt_session_id, origin).await?;
     if recovery_origin && dispatch_guard.is_local() {
         // 先前的准备可能已经过期。锁内复读工作意图与终态，后面再查 MQ。
         let resources = cfg.session_manager.session_resources();
@@ -237,7 +166,36 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     // 本次准入发布的令牌。未移交执行器就返回（错误、取消、attach 失败等）时只撤销
     // 这一个；后续轮次的令牌可能已被替换，按身份比较避免误清（#196 P2 复审）。
     let mut admitted_cancel: Option<tokio_util::sync::CancellationToken> = None;
-    {
+    let foreground_inputs = if continuation_epoch.is_none() {
+        let queue = cfg
+            .session_manager
+            .v2_queue_for(&prompt_session_id)
+            .ok_or_else(|| AcpError::new(-32602, "session runtime not found"))?;
+        let deadline = tokio::time::Instant::now() + super::activation::DISPATCH_RECHECK_BUDGET;
+        match super::activation::checked_dispatch_query(
+            &prompt_session_id,
+            "mq_foreground",
+            deadline,
+            || queue.activation_ids(),
+        )
+        .await
+        {
+            Ok(ids) => Some(ids),
+            // 资格查询只是准入记录；存储查询失败不能越过工作意图提交直接拒绝用户输入。
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %prompt_session_id,
+                    %error,
+                    "foreground MQ admission query failed; dispatching without recorded inputs"
+                );
+                queue.request_recheck();
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let (generation, structure) = {
         let mut sessions = sessions.lock().await;
         let state = sessions
             .get_mut(&prompt_session_id)
@@ -274,15 +232,23 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             {
                 return Ok(Value::Null);
             }
+            if let Some(runtime) = cfg.session_manager.get_session(&prompt_session_id) {
+                runtime
+                    .activation
+                    .admit(foreground_inputs.unwrap_or_default().into());
+                runtime.activation.allow();
+            }
             let token = tokio_util::sync::CancellationToken::new();
             state.cancel_token = Some(token.clone());
             admitted_cancel = Some(token);
         }
-    }
+        (state.session_generation, state.structure_version)
+    };
     #[cfg(test)]
     admission_gate::wait(&format!("{prompt_session_id}:admitted")).await;
     if let Err(error) = super::workspace::validate_expected(cfg, &prompt_session_id, None).await {
         rollback_turn_admission(
+            cfg,
             sessions,
             &prompt_session_id,
             is_continuation,
@@ -294,197 +260,45 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     if let Some(epoch) = continuation_epoch {
         #[cfg(test)]
         admission_gate::wait(&prompt_session_id).await;
-        let mq_steering = matches!(
-            origin,
-            PromptOrigin::Scheduled
-                | PromptOrigin::Continuation {
-                    mq_steering: true,
-                    ..
-                }
-        );
-        // 只有显式的 continuation mq steering 需要激活门；Scheduled 已获调度批准，
-        // 不能再用上一次失败留下的抑制状态拒绝它。
-        let continuation_mq_steering = matches!(
-            origin,
-            PromptOrigin::Continuation {
-                mq_steering: true,
-                ..
-            }
-        );
-        let pending_result = matches!(
-            origin,
-            PromptOrigin::Continuation {
-                pending_result: true,
-                ..
-            }
-        );
-        // MQ 激活查询不能持有 sessions 锁。查询错误不能折叠成「没有工作」：
-        // 二次检查只取决策需要的事实，Err 时在预算内重查，耗尽后交还 listener。
-        let queue = cfg
-            .session_manager
-            .get_session(&prompt_session_id)
-            .map(|session| session.v2_message_queue.clone());
-        let subagent_complete = peri_acp_types::session::MessageSource::SubAgentComplete;
-        // 只有非 mq、非 pending_result 的 continuation 消费一次性 armed；
-        // Scheduled 走同一查询分支但从未 take，不能借失败恢复出资格。
-        let armed_continuation = matches!(
-            origin,
-            PromptOrigin::Continuation {
-                mq_steering: false,
-                pending_result: false,
-                ..
-            }
-        );
-        // 同一轮二次检查共享一个预算：多项查询的等待时间不能叠加放大。
-        let recheck_deadline =
-            tokio::time::Instant::now() + super::activation::DISPATCH_RECHECK_BUDGET;
-        let has_subagent = if !mq_steering && !pending_result {
-            match queue.as_ref() {
-                Some(queue) => match super::activation::checked_dispatch_query(
-                    &prompt_session_id,
-                    "subagent_defer",
-                    recheck_deadline,
-                    || queue.has_pending_defer(&subagent_complete),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        // scheduler 的 take 已消费一次性 armed。查询无法回答不等于
-                        // Defer 不存在；先把资格还给同一代际，再唤醒 listener，
-                        // 避免 listener 先醒后睡把结果留到下一次用户输入。
-                        if armed_continuation {
-                            if let Some(epoch) = continuation_epoch {
-                                let mut guard = sessions.lock().await;
-                                let restored =
-                                    guard.get_mut(&prompt_session_id).is_some_and(|state| {
-                                        continuation::restore_continuation_armed(state, epoch)
-                                    });
-                                drop(guard);
-                                tracing::warn!(
-                                    session_id = %prompt_session_id,
-                                    epoch,
-                                    query = "subagent_defer",
-                                    restored,
-                                    "continuation armed restore after dispatch query failure"
-                                );
-                            }
-                        }
-                        return Ok(abort_continuation_query_error(
-                            cfg,
-                            &prompt_session_id,
-                            "subagent_defer",
-                            &error,
-                            recovery_origin,
-                        ));
-                    }
-                },
-                None => false,
-            }
-        } else {
-            false
+        // 查询失败绝不等价于空队列。到期后给 retained listener 留下复查请求。
+        let Some(runtime) = cfg.session_manager.get_session(&prompt_session_id) else {
+            return Ok(Value::Null);
         };
-        let has_mq = if mq_steering {
-            match queue.as_ref() {
-                Some(queue) => match super::activation::checked_dispatch_query(
+        let activation = Arc::clone(&runtime.activation);
+        let queue = runtime.v2_message_queue.clone();
+        drop(runtime);
+        let deadline = tokio::time::Instant::now() + super::activation::DISPATCH_RECHECK_BUDGET;
+        let inputs = match super::activation::checked_dispatch_query(
+            &prompt_session_id,
+            "mq_continuation",
+            deadline,
+            || queue.activation_ids(),
+        )
+        .await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                return Ok(abort_continuation_query_error(
+                    cfg,
                     &prompt_session_id,
                     "mq_continuation",
-                    recheck_deadline,
-                    || queue.needs_mq_continuation(),
-                )
-                .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        return Ok(abort_continuation_query_error(
-                            cfg,
-                            &prompt_session_id,
-                            "mq_continuation",
-                            &error,
-                            recovery_origin,
-                        ));
-                    }
-                },
-                None => false,
+                    &error,
+                    recovery_origin,
+                ))
             }
-        } else {
-            false
         };
-
-        // 重查可能占用至预算上限：取消、Stop 与 Ready 结果按重查后的事实判定，
-        // 避免把重查窗口内的新事实当成旧快照。
-        let (cancelled, user_stopped, has_ready_result) =
-            match cfg.session_manager.get_session(&prompt_session_id) {
-                Some(session) => (
-                    session.cancel_token.is_cancelled(),
-                    session.activation.user_stopped(),
-                    session.async_result_mailbox.has_ready(),
-                ),
-                None => (true, false, false),
-            };
-
-        // 定时调度是已批准的调度，不受上次失败的水位影响；但它是被动回调，
-        // 不能解除用户显式 Stop（设计 §2.1/§5.2）。否则准入会写 working 覆盖 stopped。
-        if matches!(origin, PromptOrigin::Scheduled) && user_stopped {
-            tracing::debug!(
-                session_id = %prompt_session_id,
-                "scheduled continuation: user stop is still in effect, aborting"
-            );
-            return Ok(serde_json::Value::Null);
-        }
-        let base_dispatchable = {
-            let sessions = sessions.lock().await;
-            sessions.get(&prompt_session_id).is_some_and(|state| {
-                if state.closing || cancelled {
-                    return false;
-                }
-                continuation::continuation_dispatchable(
-                    state,
-                    epoch,
-                    has_subagent,
-                    has_mq,
-                    mq_steering,
-                    pending_result,
-                    has_ready_result,
-                )
-            })
-        };
-        let mq_allowed = if continuation_mq_steering {
-            match super::activation::checked_dispatch_query(
-                &prompt_session_id,
-                "mq_steering_allowed",
-                recheck_deadline,
-                || super::activation::mq_steering_allowed_checked(cfg, &prompt_session_id),
-            )
-            .await
-            {
-                Ok(allowed) => allowed,
-                Err(error) => {
-                    return Ok(abort_continuation_query_error(
-                        cfg,
-                        &prompt_session_id,
-                        "mq_steering_allowed",
-                        &error,
-                        recovery_origin,
-                    ));
-                }
+        let allowed = match origin {
+            PromptOrigin::Scheduled => activation.eligible_for_schedule(&inputs),
+            PromptOrigin::Continuation { recovery: true } => {
+                activation.is_allowed() && activation.eligible(&inputs)
             }
-        } else {
-            // 非 mq steering 不消费该判定，也不应因无关查询失败而中止。
-            true
+            _ => activation.eligible(&inputs),
         };
-        if !base_dispatchable
-            || (continuation_mq_steering && !mq_allowed)
-            || (pending_result && !super::activation::result_allowed(cfg, &prompt_session_id).await)
-        {
-            tracing::debug!(
-                session_id = %prompt_session_id,
-                "continuation: superseded (newer prompt or Defer consumed), aborting"
-            );
+        if inputs.is_empty() || !allowed {
             if recovery_origin {
                 mark_recovery_launch_failed(cfg, &prompt_session_id);
             }
-            return Ok(serde_json::Value::Null);
+            return Ok(Value::Null);
         }
         // 查询期间可能已过去数轮重查预算；最终准入必须复核代际与取消事实，
         // 否则查询之后到达的 Stop/新 prompt 仍会放行一次模型调用。
@@ -506,9 +320,21 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 {
                     return false;
                 }
+                let Some(runtime) = cfg.session_manager.get_session(&prompt_session_id) else {
+                    return false;
+                };
+                if runtime.cancel_token.is_cancelled()
+                    || !Arc::ptr_eq(&runtime.activation, &activation)
+                {
+                    return false;
+                }
+                activation.admit(inputs.into());
                 state.continuation_in_flight = true;
-                state.continuation_mq_steering_pending = false;
-                let token = tokio_util::sync::CancellationToken::new();
+                // 冷恢复的委派可能跨多次执行。父级显式取消任务仍须能撤销后续尝试。
+                let token = runtime
+                    .recovery_task_cancel()
+                    .map(|cancel| cancel.child_token())
+                    .unwrap_or_default();
                 state.cancel_token = Some(token.clone());
                 admitted_cancel = Some(token);
                 true
@@ -547,6 +373,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             None => return Err(AcpError::new(-32602, "session not found")),
             Some(Err(error)) => {
                 rollback_turn_admission(
+                    cfg,
                     sessions,
                     &prompt_session_id,
                     is_continuation,
@@ -557,6 +384,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             }
             Some(Ok(false)) => {
                 rollback_turn_admission(
+                    cfg,
                     sessions,
                     &prompt_session_id,
                     is_continuation,
@@ -582,6 +410,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         .is_some_and(|state| state.thread_id == thread);
     let Some(token) = admitted_cancel.as_ref().filter(|_| still_bound) else {
         rollback_turn_admission(
+            cfg,
             sessions,
             &prompt_session_id,
             is_continuation,
@@ -603,6 +432,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 .await
         {
             rollback_turn_admission(
+                cfg,
                 sessions,
                 &prompt_session_id,
                 is_continuation,
@@ -631,6 +461,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     admission_gate::wait(&format!("{prompt_session_id}:after_work_intent")).await;
     if !matches!(intent, Ok(true)) {
         rollback_turn_admission(
+            cfg,
             sessions,
             &prompt_session_id,
             is_continuation,
@@ -659,6 +490,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         let post_commit = post_commit_cancellation(sessions, &prompt_session_id).await;
         if !matches!(post_commit, PostCommitCancellation::Open) {
             rollback_turn_admission(
+                cfg,
                 sessions,
                 &prompt_session_id,
                 is_continuation,
@@ -740,6 +572,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
             PostCommitCancellation::Stop
         );
         rollback_turn_admission(
+            cfg,
             sessions,
             &prompt_session_id,
             is_continuation,
@@ -752,32 +585,68 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
     // Prediction remains admitted before pool restoration and while the prompt lock is held.
     // MetaHarness 在会话准入时冻结；关闭后在这里短路，不排 task、不发预测请求。
     if !is_continuation && result.is_ok() {
-        let prediction_enabled = {
-            let sessions = sessions.lock().await;
-            super::prediction::prediction_admitted(
-                sessions
-                    .get(&prompt_session_id)
-                    .and_then(|state| state.frozen.as_ref()),
-            )
-        };
-        if prediction_enabled {
+        let states = sessions.lock().await;
+        if let Some(state) = states.get(&prompt_session_id).filter(|state| {
+            state.session_generation == generation
+                && state.structure_version == structure
+                && state.owns_effective_context()
+                && super::prediction::prediction_admitted(state.frozen.as_ref())
+        }) {
             super::prediction::spawn_prediction(
                 transport,
                 &prompt_session_id,
                 sessions,
                 cfg,
                 prediction_execution,
+                state,
             );
         }
     }
+    if !unstarted
+        && result.is_ok()
+        && cfg
+            .session_manager
+            .get_caps(&prompt_session_id)
+            .uses_event_schema_two()
+    {
+        super::prompt::defer_long_context(sessions, &prompt_session_id, generation, structure)
+            .await;
+    }
 
+    // 启动门和监听器可以同时投递重查提示。监听器先获准并在 Receive 前
+    // 失败时，同一条恢复提醒仍在 MQ，需要保留 working；查询失败是未知，
+    // 不折算为已确认的恢复提醒，只交还监听器重查。
+    let listener_recovery = if result.is_err()
+        && matches!(origin, PromptOrigin::Continuation { recovery: false })
+    {
+        match cfg.session_manager.v2_queue_for(&prompt_session_id) {
+            Some(queue) => match queue
+                .has_pending_defer(&peri_acp_types::session::MessageSource::SessionRecovery)
+                .await
+            {
+                Ok(pending) => pending,
+                Err(error) => {
+                    tracing::warn!(
+                        %prompt_session_id,
+                        %error,
+                        "cannot verify recovery after failed dispatch; requesting listener recheck"
+                    );
+                    queue.request_recheck();
+                    false
+                }
+            },
+            None => false,
+        }
+    } else {
+        false
+    };
     let mut abandoned_thread = None;
     let mut recovery_early_failure = false;
     {
         let mut sessions = sessions.lock().await;
         if let Some(state) = sessions.get_mut(&prompt_session_id) {
-            let recovery_settlement_pending =
-                std::mem::take(&mut state.recovery_settlement_pending);
+            // 保活探针仍需看到冷恢复的结算，直至结果提交或移交重试。
+            let recovery_settlement_pending = state.recovery_settlement_pending;
             state.continuation_in_flight = false;
             if result.is_err() {
                 // Early assembly/controller errors may precede finish_prompt_turn.
@@ -794,14 +663,15 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
                 // 恢复来源的本轮早失败：既可能是冷 child 的恢复结算，也可能是
                 // 根/child 的恢复启动 continuation。保留 working 与提醒，供下一次
                 // 显式进入重试；不能按普通中断回收成 idle。
-                let recovery_attempt = recovery_settlement_pending || recovery_origin;
+                let recovery_attempt =
+                    recovery_settlement_pending || recovery_origin || listener_recovery;
                 if never_finished && recovery_attempt {
                     recovery_early_failure = true;
+                    state.continuation_epoch += 1;
                     if let Some(activation) = &recovery_activation {
                         // 同一提醒可同时触发 listener 与恢复启动门。撤销路由前
                         // 先阻止旧请求在没有接收人的情况下再次执行。
                         activation.pause_failed_child_recovery();
-                        state.continuation_epoch += 1;
                     }
                 } else if never_finished {
                     abandoned_thread = Some(state.thread_id.clone());
@@ -821,11 +691,7 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         let runtime = cfg.session_manager.get_session(&prompt_session_id);
         if let Some(runtime) = runtime {
             runtime.mark_recovery_launch_failed();
-            let queue = runtime.v2_message_queue.clone();
-            let activation = Arc::clone(&runtime.activation);
-            drop(runtime);
-            let watermark = queue.admission_watermark().await.ok().flatten();
-            activation.record_failed_attempt(watermark);
+            runtime.activation.record_failed_attempt();
         }
     }
     // 准入后从未进入收尾的尝试按「明确失败」回收工作意图，避免 `working` 无限期滞留。
@@ -846,18 +712,48 @@ pub(crate) async fn dispatch_prompt_turn_with_input(
         }
     }
 
-    // 冷 child 恢复的 turn 结束：终态、工作意图与结果通知由一次原子结算提交到父
-    // thread。目标挂在会话实例上，所以用户 prompt、激活监听与启动门任一路径跑完都只
-    // 结算一次；被取代的续跑在本函数早期返回，走不到这里。早失败没有终态可结算，
-    // 不向父级投递「已完成/已失败」的结果事实，但仍要收尾已登记的父级任务。
-    let recovery_delivery = cfg
-        .session_manager
-        .get_session(&prompt_session_id)
-        .and_then(|runtime| runtime.take_recovery_parent());
+    // 模型结束当前 Loop 不等于委派已完成。保留原父级绑定，由新结果的 MQ 激活
+    // 继续运行；取消、失败和超限仍立即收尾。
+    let follow_up = if recovery_activation.is_some() {
+        let ticket = cfg
+            .session_manager
+            .get_session(&prompt_session_id)
+            .and_then(|runtime| {
+                let slot = runtime.recovery_parent.lock();
+                slot.as_ref()?.task.as_ref().map(|task| task.ticket.clone())
+            });
+        let pending = async {
+            result
+                .as_ref()
+                .is_ok_and(|value| value["stopReason"] == "end_turn")
+                && super::pending_continuation::PendingContinuationProbe::new(sessions, cfg)
+                    .pending_continuation(&prompt_session_id)
+                    .await
+        };
+        match ticket {
+            Some(ticket) => ticket.retain_agent_inbox(pending).await,
+            None => pending.await,
+        }
+    } else {
+        false
+    };
+    let recovery_delivery = if follow_up {
+        // 监听器可能仍持有本轮执行中的快照，交接时重新订阅父任务的取消。
+        if let Some(queue) = cfg.session_manager.v2_queue_for(&prompt_session_id) {
+            queue.request_recheck();
+        }
+        None
+    } else {
+        cfg.session_manager
+            .get_session(&prompt_session_id)
+            .and_then(|runtime| runtime.take_recovery_parent())
+    };
     if let Some(delivery) = recovery_delivery {
         if recovery_early_failure {
             super::recovery::finish_recovered_child_without_result(cfg, &delivery);
         } else {
+            #[cfg(test)]
+            admission_gate::wait(&format!("{prompt_session_id}:before_delivery")).await;
             super::recovery::deliver_child_turn(
                 cfg,
                 sessions,

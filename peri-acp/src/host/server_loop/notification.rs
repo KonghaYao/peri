@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::task_scope::{HostTaskKind, HostTaskOwnerKind};
 use super::ServerLoop;
 use crate::host;
 use crate::host::requests;
@@ -10,7 +11,6 @@ impl ServerLoop<'_> {
     pub(super) async fn dispatch_notification(&self, method: String, params: Value) {
         let cfg = self.cfg;
         let sessions = self.sessions;
-        let cont_tx = self.cont_tx;
         if method == "mcp/message" {
             // client 宿主的 MCP server 反向下发的通知：按 serverId 路由到承载
             // 会话的服务。就地 await（不 spawn）以保住与后续请求的相对次序，但只
@@ -43,17 +43,19 @@ impl ServerLoop<'_> {
             return;
         }
         // `session/cancel` 是轮次级取消，不触碰 Apps 域；会话级拆除只走 request close。
-        // 锁外发送 continuation，避免 notification 路径持会话锁触碰 scheduler。
         let outcome = {
             let mut sessions = sessions.lock().await;
             host::handle_notification(&method, &params, &mut sessions, cfg).await
         };
-        if let Some(req) = outcome.continuation {
-            if cont_tx.send(req).is_err() {
+        if let Some(reclaim) = outcome.reclaim {
+            if let Err(error) = cfg.host_task_spawner.spawn(
+                HostTaskOwnerKind::Session,
+                HostTaskKind::SessionRequest,
+                reclaim,
+            ) {
                 tracing::warn!(
-                    method,
-                    session_id = host::extract_session_id(&params, ""),
-                    "ACP continuation scheduling failed: channel closed"
+                    ?error,
+                    "host closing, pending inputs will reconcile on reload"
                 );
             }
         }

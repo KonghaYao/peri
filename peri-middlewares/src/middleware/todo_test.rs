@@ -2,7 +2,7 @@ use peri_acp_types::system_reminder::{
     ReminderAudience, ReminderCategory, ReminderDelivery, ReminderSeverity,
 };
 use peri_agent::agent::react::AgentOutput;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::middleware::r#trait::Middleware;
 use peri_agent::session::MessageKind;
 use tokio::sync::mpsc;
@@ -57,7 +57,7 @@ async fn test_after_agent_background_tasks_suppress_and_resume_todo() {
                 session.transcript(),
                 session.queue().clone(),
             )
-            .with_idle_should_wait({
+            .with_background_activity({
                 let manager = manager.clone();
                 Arc::new(move || manager.active_count() > 0)
             })
@@ -157,8 +157,6 @@ async fn test_coordinator_turn_wait_ignoring_agent_still_suppresses_todo_reminde
         session.transcript(),
         session.queue().clone(),
     )
-    // coordinator turn 退出：Agent 不进入等待。
-    .with_idle_should_wait(Arc::new(|| false))
     // 完成提醒活动事实独立于 turn 退出策略。
     .with_background_activity({
         let manager = manager.clone();
@@ -295,7 +293,7 @@ async fn test_after_agent_全部completed_放行() {
         true,
     )
     .await;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("完成", 1);
 
     let result = Middleware::after_agent(&mw, &mut state, &output)
@@ -318,7 +316,7 @@ async fn test_after_agent_未开启标记_放行() {
         false,
     )
     .await;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("普通回答", 1);
 
     let result = Middleware::after_agent(&mw, &mut state, &output)
@@ -336,7 +334,7 @@ async fn test_after_agent_未开启标记_放行() {
 #[tokio::test]
 async fn test_after_agent_空列表_放行() {
     let (mw, _state) = make_mw_with_items(vec![], true).await;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let output = AgentOutput::new("回答", 1);
 
     let result = Middleware::after_agent(&mw, &mut state, &output)
@@ -359,7 +357,7 @@ async fn test_after_agent_已有block_continue_不干预() {
         true,
     )
     .await;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let mut output = AgentOutput::new("回答", 1);
     output.block_continue = Some("stop_hook_block".to_string());
 
@@ -453,7 +451,7 @@ async fn todo_steering_without_execution_identity_is_rejected() {
         true,
     )
     .await;
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
     let result = Middleware::after_agent(&mw, &mut state, &AgentOutput::new("done", 1)).await;
     assert!(
         matches!(result, Err(AgentError::MiddlewareError { reason, .. }) if reason.contains("execution binding"))

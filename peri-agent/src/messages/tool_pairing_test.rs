@@ -598,6 +598,7 @@ fn persisted_result_projection_and_interrupted_tail_share_the_repaired_view() {
 #[test]
 fn test_raw_inline_results_do_not_create_missing_result_placeholders() {
     let ai = BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: crate::messages::MessageId::new(),
         content: MessageContent::raw(vec![
             json!({"type":"tool_use","id":"raw","name":"Read","input":{"path":"a.rs"}}),

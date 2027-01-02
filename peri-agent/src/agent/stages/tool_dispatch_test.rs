@@ -312,6 +312,113 @@ async fn test_dispatch_rejects_duplicate_and_empty_ids_before_policy_or_invoke()
             .collect::<Vec<_>>(),
         vec!["Read", "Bash", "Read"]
     );
+    assert_eq!(ctx.session.transcript.read().len(), 0);
+
+    // An ID from an earlier exchange is just as ambiguous as a duplicate in
+    // this batch. A malformed response cannot acknowledge the latest prompt.
+    let prompt = BaseMessage::human("new request");
+    let prompt_id = prompt.id();
+    let receipt = {
+        let mut history = ctx.session.transcript.write();
+        history.append(BaseMessage::ai_with_tool_calls(
+            "",
+            vec![crate::messages::ToolCallRequest::new(
+                "prior",
+                "Read",
+                json!({}),
+            )],
+        ));
+        history.append(BaseMessage::tool_result("prior", "previous result"));
+        // Projection can rebuild the calls without mutating the stored assistant.
+        use crate::messages::{ContentBlock, MessageContent, MessageId};
+        for (id, content) in [
+            (
+                "typed",
+                MessageContent::Blocks(vec![ContentBlock::tool_use("typed", "Read", json!({}))]),
+            ),
+            (
+                "raw",
+                MessageContent::raw(vec![
+                    json!({"type":"tool_use","id":"raw","name":"Read","input":{}}),
+                ]),
+            ),
+        ] {
+            history.append(BaseMessage::Ai {
+                id: MessageId::new(),
+                content,
+                tool_calls: Vec::new(),
+                used_inputs: Vec::new(),
+            });
+            history.append(BaseMessage::tool_result(id, "previous result"));
+        }
+        history.append(prompt);
+        history
+            .request_receipt(&history.visible_snapshot())
+            .unwrap()
+    };
+    for ids in [
+        ["valid", "prior"],
+        ["valid", "typed"],
+        ["valid", "raw"],
+        ["dup", "dup"],
+        ["valid", ""],
+    ] {
+        let before = ctx.session.transcript.read().len();
+        let calls = ids
+            .into_iter()
+            .map(|id| ToolCall::new(id, "Read", json!({})))
+            .collect();
+        let outcome = crate::agent::stages::act::run_act(crate::agent::stages::ActInput {
+            context: ctx.clone(),
+            reasoning: Reasoning::with_tools("", calls),
+            catalog: Arc::clone(&catalog),
+            receipt: Some(receipt.clone()),
+        })
+        .await
+        .expect("malformed calls settle as model-visible tool errors");
+        assert!(outcome.has_tool_calls);
+        let history = ctx.session.transcript.read();
+        assert_eq!(history.len(), before + 1 + ids.len());
+        assert!(
+            !history.compact_protected_ids().contains(&prompt_id),
+            "committed error exchange acknowledges the processed prompt"
+        );
+        let entries = history.entries();
+        let ai = entries[before]
+            .as_message()
+            .expect("error exchange starts with the assistant message");
+        let call_ids: Vec<_> = ai.tool_calls().iter().map(|call| call.id.clone()).collect();
+        assert_eq!(call_ids.len(), ids.len());
+        let unique: std::collections::HashSet<_> = call_ids.iter().collect();
+        assert_eq!(unique.len(), call_ids.len());
+        assert!(call_ids.iter().all(|id| !id.trim().is_empty()));
+        for (offset, id) in call_ids.iter().enumerate() {
+            let message = entries[before + 1 + offset]
+                .as_message()
+                .expect("error exchange keeps one result per call");
+            let crate::messages::BaseMessage::Tool {
+                tool_call_id,
+                is_error,
+                content,
+                ..
+            } = message
+            else {
+                panic!("expected tool result message");
+            };
+            assert_eq!(tool_call_id, id);
+            assert!(is_error);
+            assert!(content.text_content().contains("malformed tool call id"));
+        }
+        assert!(
+            crate::messages::tool_pairing::repair_model_tool_pairing(
+                history.visible_model_messages().expect("model view"),
+            )
+            .is_ok(),
+            "recovered error exchange must stay replayable"
+        );
+    }
+    assert_eq!(policy_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(invoked.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
@@ -875,4 +982,96 @@ async fn test_dispatch_emits_fast_completion_before_atomic_batch_commit() {
         vec![("after_tool", 1), ("after_tool", 1), ("after_batch", 4)]
     );
     assert_eq!(transcript.read().len(), 4);
+}
+
+#[tokio::test]
+async fn test_parallel_read_batch_is_truncated_before_transcript_commit() {
+    struct ReadLinesTool;
+    #[async_trait::async_trait]
+    impl BaseTool for ReadLinesTool {
+        fn name(&self) -> &str {
+            "Read"
+        }
+        fn description(&self) -> &str {
+            "numbered read fixture"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"}
+                },
+                "required": ["file_path"]
+            })
+        }
+        async fn invoke(
+            &self,
+            _input: serde_json::Value,
+            _ctx: crate::tools::ToolContext<'_>,
+        ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok((1..=90)
+                .map(|line| format!("{:>6}\t{}", line, "x".repeat(43)))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+    }
+    let mut ctx = make_test_ctx();
+    ctx.compact.context_budget = Some(crate::agent::token::ContextBudget::new(64_000));
+    ctx.runtime
+        .tools
+        .write()
+        .insert("Read".into(), Arc::new(ReadLinesTool) as Arc<dyn BaseTool>);
+    let reasoning = Reasoning::with_tools(
+        "",
+        (0..8)
+            .map(|index| {
+                ToolCall::new(
+                    format!("read-{index}"),
+                    "Read",
+                    json!({"file_path": format!("src/file-{index}.rs")}),
+                )
+            })
+            .collect(),
+    );
+    let catalog = ctx
+        .runtime
+        .tool_catalog
+        .pin_working_tools(&ctx.runtime.tools.read())
+        .expect("the pin working tools fixture result is required for this assertion");
+    let outcome = crate::agent::stages::tool_dispatch::dispatch_tools(
+        &ctx,
+        &reasoning,
+        &catalog,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("parallel read batch must settle");
+    assert_eq!(outcome.results.len(), 8);
+    assert!(outcome
+        .results
+        .iter()
+        .all(|(_, result)| !result.is_error && !result.output.is_empty()));
+    let transcript = ctx.session.transcript.read();
+    let visible = transcript.visible_messages();
+    assert_eq!(visible.len(), 9, "assistant exchange plus 8 paired results");
+    let results: Vec<_> = visible
+        .iter()
+        .filter(|message| matches!(message, BaseMessage::Tool { .. }))
+        .collect();
+    assert_eq!(results.len(), 8, "every call keeps its result message");
+    let total_tokens: u64 = results
+        .iter()
+        .map(|message| (message.content().chars().count() as u64).div_ceil(4))
+        .sum();
+    assert!(
+        total_tokens <= 6_400,
+        "committed tool outputs={total_tokens} must respect the 64k single-step budget"
+    );
+    let joined = results
+        .iter()
+        .map(|message| message.content())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("Read offset="), "{joined}");
+    assert!(joined.contains("tokens"));
 }

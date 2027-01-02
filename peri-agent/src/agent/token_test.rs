@@ -18,6 +18,22 @@ fn make_usage(
 }
 
 #[test]
+fn preflight_does_not_charge_an_unchanged_prompt_twice() {
+    let mut tracker = TokenTracker::default();
+    tracker.bind_prompt_suffix(800);
+    tracker.begin_request(1_000);
+    tracker.accumulate(&make_usage(1_300, 10, None, None));
+    tracker.refresh_preflight(210);
+    tracker.refresh_preflight(210);
+    tracker.begin_request(1_010);
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_310));
+    tracker.refresh_preflight(210);
+    tracker.bind_prompt_suffix(850);
+    tracker.begin_request(1_060);
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_360));
+}
+
+#[test]
 fn replay_budget_uses_nonzero_placeholder_then_authoritative_usage() {
     use crate::messages::{BaseMessage, ContentBlock, MessageContent};
     let message = |opaque: &str| {
@@ -108,7 +124,7 @@ fn test_projection_reduction_preserves_authoritative_pressure_and_consumed_sampl
     assert!(tracker.is_pressure_sample_consumed(sample));
 }
 
-/// [回归测试] 未确认的 Micro 缩减不得抵销之后 before_model 新增的工作。
+/// [回归测试] 未确认的 Micro 缩减不得抵销之后 before_reason_catalog 新增的工作。
 #[test]
 fn test_growth_after_projection_shrink_still_adds_to_authoritative_usage() {
     let mut tracker = TokenTracker::default();
@@ -458,16 +474,16 @@ fn test_context_usage_percent() {
 }
 
 #[test]
-fn test_context_budget_should_auto_compact() {
+fn test_context_budget_should_async_compact() {
     let budget = ContextBudget::new(200_000);
-    let mut tracker = TokenTracker::default();
-    // input=170K → 170K/200K = 85% → 达到 auto-compact 阈值
-    tracker.accumulate(&make_usage(170000, 40000, None, None));
-    assert!(budget.should_auto_compact(&tracker));
-    // input=150K → 150K/200K = 75% < 85%
-    let mut tracker2 = TokenTracker::default();
-    tracker2.accumulate(&make_usage(150000, 40000, None, None));
-    assert!(!budget.should_auto_compact(&tracker2));
+    // 129,999/200,000 < 65% → 不触发
+    let mut below = TokenTracker::default();
+    below.accumulate(&make_usage(129_999, 40_000, None, None));
+    assert!(!budget.should_async_compact(&below));
+    // 130,000/200,000 = 65% → 达到 Async Compact 阈值
+    let mut at = TokenTracker::default();
+    at.accumulate(&make_usage(130_000, 40_000, None, None));
+    assert!(budget.should_async_compact(&at));
 }
 
 #[test]
@@ -487,19 +503,19 @@ fn test_context_budget_should_warn() {
 fn test_context_budget_new_uses_defaults() {
     let budget = ContextBudget::new(128_000);
     assert_eq!(budget.context_window, 128_000);
-    assert!((budget.auto_compact_threshold - 0.85).abs() < 0.001);
+    assert!((budget.async_compact_threshold - 0.65).abs() < 0.001);
     assert!((budget.warning_threshold - 0.70).abs() < 0.001);
 }
 
 #[test]
-fn test_context_budget_with_auto_compact_threshold() {
-    let budget = ContextBudget::new(200_000).with_auto_compact_threshold(0.9);
+fn test_context_budget_with_async_compact_threshold() {
+    let budget = ContextBudget::new(200_000).with_async_compact_threshold(0.9);
     // input 已规范化：raw(85000) + cache(21250) + cache(21250) = 127500 → 127500 + 42500 = 170K (85%)
-    // 90% threshold → 170K/200K = 85% < 90% → should NOT auto-compact
+    // 90% threshold → 170K/200K = 85% < 90% → should NOT trigger Async Compact
     let mut tracker = TokenTracker::default();
     tracker.accumulate(&make_usage(127500, 42500, Some(21250), Some(21250)));
     assert!(
-        !budget.should_auto_compact(&tracker),
+        !budget.should_async_compact(&tracker),
         "85% should not trigger at 90% threshold"
     );
 }
@@ -536,7 +552,7 @@ fn test_context_budget_zero_context_window() {
     let budget = ContextBudget::new(0);
     let tracker = TokenTracker::default();
     assert!(!budget.should_warn(&tracker));
-    assert!(!budget.should_auto_compact(&tracker));
+    assert!(!budget.should_async_compact(&tracker));
 }
 
 #[test]
@@ -852,6 +868,52 @@ fn test_zero_usage_preserves_unconfirmed_tool_growth() {
 }
 
 #[test]
+fn test_reset_preserves_view_baseline_and_consumed_sample() {
+    let mut tracker = TokenTracker::default();
+    assert!(tracker.refresh_input_estimate(125_000));
+    let sample = tracker
+        .pressure_sample_key()
+        .expect("the pressure sample key fixture result is required for this assertion");
+    tracker.consume_pressure_sample(sample);
+    tracker.reset();
+    assert_eq!(tracker.pressure_sample_key(), Some(sample));
+    assert!(tracker.is_pressure_sample_consumed(sample));
+
+    // A smaller post-compaction view is not growth and keeps the sample consumed.
+    assert!(!tracker.refresh_input_estimate(123_000));
+    assert_eq!(tracker.pressure_sample_key(), Some(sample));
+    assert!(tracker.is_pressure_sample_consumed(sample));
+
+    // Positive growth beyond the refreshed baseline re-arms the sample.
+    assert!(tracker.refresh_input_estimate(126_000));
+    assert_ne!(tracker.pressure_sample_key(), Some(sample));
+}
+
+#[test]
+fn test_reset_keeps_suffix_estimate_and_consumed_pressure_sample() {
+    let mut tracker = TokenTracker::default();
+    tracker.bind_prompt_suffix(500);
+    assert!(tracker.refresh_preflight(1_000));
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_500));
+    let sample = tracker
+        .pressure_sample_key()
+        .expect("the pressure sample key fixture result is required for this assertion");
+    tracker.consume_pressure_sample(sample);
+    tracker.reset();
+    assert_eq!(tracker.local_request_estimate(), Some(1_500));
+    assert!(!tracker.refresh_preflight(1_000));
+    assert_eq!(
+        tracker.estimated_context_tokens(),
+        Some(1_500),
+        "reset 后同一视图估算口径必须与压缩前一致，避免假性严格下降"
+    );
+    assert_eq!(tracker.pressure_sample_key(), Some(sample));
+    assert!(tracker.is_pressure_sample_consumed(sample));
+    assert!(tracker.refresh_preflight(1_100));
+    assert_eq!(tracker.estimated_context_tokens(), Some(1_600));
+}
+
+#[test]
 fn test_pressure_sample_generations_and_reset_are_monotonic() {
     let mut tracker = TokenTracker::default();
     tracker.accumulate(&make_usage(196_000, 100, None, None));
@@ -899,15 +961,15 @@ fn test_empty_tool_output_does_not_advance_pressure_sample() {
 
 #[test]
 fn test_estimated_tool_tokens_enables_early_compact_warning() {
-    // 场景：input=120K（60%），未达 compact 阈值（85%）。
+    // 场景：input=100K（50%），未达 Async Compact 阈值（65%）。
     // 但本轮工具结果注入了 ~800K 字符（~200K token），下一轮将 overflow。
     // 修复后：estimated_context_tokens 应感知到这点，触发 compact。
     let budget = ContextBudget::new(200_000);
     let mut tracker = TokenTracker::default();
-    tracker.accumulate(&make_usage(120_000, 100, None, None));
+    tracker.accumulate(&make_usage(100_000, 100, None, None));
     assert!(
-        !budget.should_auto_compact(&tracker),
-        "120K/200K = 60% 不应触发 compact"
+        !budget.should_async_compact(&tracker),
+        "100K/200K = 50% 不应触发 Async Compact"
     );
 
     // 工具结果 ~800K 字符 ≈ 200K token
@@ -917,10 +979,46 @@ fn test_estimated_tool_tokens_enables_early_compact_warning() {
         .expect("the estimated context tokens fixture result is required for this assertion");
     assert!(
         estimated >= 300_000,
-        "估算应 ≥ 300K（120K input + 200K 工具估算），实际 {estimated}"
+        "估算应 ≥ 300K（100K input + 200K 工具估算），实际 {estimated}"
     );
     assert!(
-        budget.should_auto_compact(&tracker),
-        "工具结果 + input 已超 85%，应触发 compact 预警"
+        budget.should_async_compact(&tracker),
+        "工具结果 + input 已超 65%，应触发 Async Compact"
     );
+}
+
+#[test]
+fn test_settled_compaction_sample_requires_new_growth() {
+    let mut tracker = TokenTracker::default();
+    assert!(tracker.refresh_input_estimate(1_000));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    assert!(tracker.compaction_settled_for_current_sample());
+    tracker.reset();
+    assert!(tracker.compaction_settled_for_current_sample());
+    assert!(!tracker.refresh_input_estimate(900));
+    assert!(tracker.compaction_settled_for_current_sample());
+    assert!(tracker.refresh_input_estimate(1_200));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    tracker.accumulate(&make_usage(1_300, 10, None, None));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    tracker.add_estimated_tool_tokens("x");
+    assert!(!tracker.compaction_settled_for_current_sample());
+}
+
+#[test]
+fn test_context_budget_available_stays_above_threshold_caps_for_common_windows() {
+    for window in [32_000u32, 64_000, 200_000] {
+        let budget = ContextBudget::new(window);
+        let available = u64::from(window.saturating_sub(budget.output_reserve));
+        assert_eq!(available, u64::from(window) * 24 / 25);
+        let default_threshold = (f64::from(window) * 0.65).ceil() as u64;
+        let hard_cap = (f64::from(window) * 0.95).ceil() as u64;
+        assert!(default_threshold < hard_cap, "window={window}");
+        assert!(hard_cap <= available, "window={window}");
+        assert_eq!(hard_cap, u64::from(window) * 95 / 100, "window={window}");
+        assert_eq!(available, u64::from(window) * 96 / 100, "window={window}");
+    }
 }

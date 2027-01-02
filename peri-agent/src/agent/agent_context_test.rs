@@ -17,6 +17,28 @@ fn make_context() -> StageContext {
 }
 
 #[test]
+fn read_only_state_tracks_session_and_transcript_changes() {
+    let ctx = make_context();
+    let state = crate::agent::AgentState::from_stage(&ctx);
+    assert_eq!(state.cwd(), "/tmp/test");
+    assert_eq!(state.current_step(), ctx.session.turn.current_step());
+    assert_eq!(
+        state.execution_binding(),
+        ctx.session.turn.execution_binding()
+    );
+    assert!(state.visible_messages().is_empty());
+
+    let id = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::human("new input"));
+    assert_eq!(state.visible_messages()[0].id(), id);
+    ctx.session.transcript.write().set_excluded(id, true);
+    assert!(state.visible_messages().is_empty());
+}
+
+#[test]
 fn test_from_stage_copies_visible_messages() {
     let ctx = make_context();
     ctx.session
@@ -163,7 +185,7 @@ fn replacement_rejects_unknown_id_without_changing_cache() {
 #[test]
 fn legacy_state_replacement_uses_the_same_id_contract() {
     let original = BaseMessage::human(MessageContent::text("original"));
-    let mut legacy = crate::agent::state::AgentState::new("/tmp/test");
+    let mut legacy = crate::agent::state::TestAgentState::new("/tmp/test");
     legacy.add_message(original.clone());
     let state: &mut dyn MiddlewareState = &mut legacy;
 

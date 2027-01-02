@@ -241,7 +241,7 @@ pub(in super::super) fn handle_system_notification(
 }
 
 pub(in super::super) fn handle_command_feedback(state: &mut BridgeState, fb: &TuiCommandFeedback) {
-    // CompactCompleted 已注入更完整的展示信息；手动 compact 紧随其后的通用
+    // CompactCompleted 已注入更完整的展示信息。旧版手动命令紧随其后的通用
     // CommandFeedback 仅是兼容反馈，跳过以避免消息流短暂出现两条完成通知。
     if fb.channel == FeedbackChannel::UiOnly
         && state.compact_just_completed
@@ -269,7 +269,7 @@ pub(in super::super) fn handle_command_feedback(state: &mut BridgeState, fb: &Tu
             state.inject_system_note(fb.message.clone(), level);
         }
     }
-    // compact 手动完成的 CommandFeedback SystemNote 可能被随后的
+    // 旧版手动压缩的 CommandFeedback SystemNote 可能被随后的
     // BRIDGE_RESET_COUNTER 重置清空（committed 整体重建）——aecc2834 的
     // PENDING_COMPACT_NOTE 桥接在文案移交 CommandFeedback 渲染时曾丢失该机制
     // （e2e compact-command waitFor 完成提示 120s 超时），这里恢复写入。仅 UiOnly
@@ -320,6 +320,7 @@ pub(in super::super) fn handle_rewind_completed(state: &mut BridgeState, message
     // 因此下一次翻页要等新的初始 load 建立浏览身份——旧 cursor 本已失效。
     crate::kit::history_paging::reset_browsing_state();
     state.window.reset();
+    super::super::compact::clear_compacting_note(state);
     // rewind 会替换整段 `committed`：live 工具归属（tool_id → assistant 消息 /
     // 页条目 / 未归属字节）不再有展示对象，整体丢弃，避免长进程累积。
     super::super::live_tool_links::forget_session(&state.active_session_id);

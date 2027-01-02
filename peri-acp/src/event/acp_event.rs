@@ -108,8 +108,20 @@ pub enum AcpEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_failure: Option<peri_acp_types::error::SafeSubagentFailure>,
     },
+    /// Background summary generation started (kept apart from publish-phase CompactStarted)
+    CompactScheduled {
+        /// 实际采用的压缩策略（snake_case wire string）。
+        strategy: String,
+    },
     /// Context compaction started
     CompactStarted,
+    /// Context compaction ended without commit (failure/cancel/deferral)
+    CompactEnded {
+        /// 实际采用的压缩策略（snake_case wire string）。
+        strategy: String,
+        /// 结束语义（CompactOutcome 的 snake_case wire string）。
+        outcome: String,
+    },
     /// Context compaction completed（状态重建信号 + TUI 展示信息）
     CompactCompleted {
         summary: String,
@@ -123,9 +135,12 @@ pub enum AcpEvent {
         affected_count: usize,
         /// 估算节省的 token 数量。
         estimated_tokens_saved: u64,
-        /// Full compact 后重新注入的文件信息。
+        /// 压缩后估算 token 数（旧事件缺省 0）。
+        #[serde(default)]
+        estimated_tokens_after: u64,
+        /// 压缩完成时从有效消息中提取的文件信息。
         files: Vec<CompactFileInfoDto>,
-        /// Full compact 后重新注入的 Skill 名称。
+        /// 压缩完成时从有效消息中提取的 Skill 名称。
         skills: Vec<String>,
     },
     /// Rewind completed

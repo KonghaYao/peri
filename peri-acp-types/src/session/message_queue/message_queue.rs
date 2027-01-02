@@ -212,6 +212,13 @@ impl MessageQueue {
         Ok(pending)
     }
 
+    /// 尚未持久化的入队或在线选择都需要继续保留当前接收者。
+    #[must_use]
+    pub fn has_online_obligations(&self) -> bool {
+        self.inner.pending_enqueues.load(Ordering::SeqCst) != 0
+            || !self.inner.send_selection.lock().is_empty()
+    }
+
     /// 等待所有已受理的分离入队提交完成。
     ///
     /// Receive 在选择前缀前必须调用：否则本轮选择会漏掉刚由 hook 投递的消息，
@@ -381,6 +388,15 @@ impl MessageQueue {
             .collect())
     }
 
+    /// 核对此 thread 中指定消息的历史提交事实。查询失败不能视为未提交。
+    pub async fn history_contains(&self, id: MessageId) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .mq_history_contains(&self.inner.thread_id, id)
+            .await?)
+    }
+
     /// 取消一条仍在 MQ 的用户输入，返回整行原稿。
     pub async fn cancel_user_input(&self, id: &MessageId) -> Result<MqCancelOutcome> {
         Ok(self
@@ -445,7 +461,15 @@ impl MessageQueue {
         ids: Vec<MessageId>,
         handoff_timeout: std::time::Duration,
     ) -> Result<MqSendOutcome> {
-        let mut outcome = self.accept_for_send(ids).await?;
+        let outcome = self.accept_for_send(ids).await?;
+        Ok(self.confirm_send_within(outcome, handoff_timeout).await)
+    }
+
+    pub(super) async fn confirm_send_within(
+        &self,
+        mut outcome: MqSendOutcome,
+        handoff_timeout: Duration,
+    ) -> MqSendOutcome {
         // 没有 Tokio 运行时就没有并发的 Receive：不进入周期性查询（也无法 sleep），
         // 如实报告「已接纳未移交」。
         let handoff_timeout = if tokio::runtime::Handle::try_current().is_err() {
@@ -454,7 +478,7 @@ impl MessageQueue {
             handoff_timeout
         };
         if handoff_timeout.is_zero() {
-            return Ok(outcome);
+            return outcome;
         }
         let deadline = std::time::Instant::now() + handoff_timeout;
         // 只等待仍记作 Accepted 的项：其余结论已经由存储事实给出。
@@ -466,7 +490,7 @@ impl MessageQueue {
                 .map(|item| item.id)
                 .collect::<Vec<_>>();
             if pending.is_empty() {
-                return Ok(outcome);
+                return outcome;
             }
             let entries = match self.query(MqFilter::default()).await {
                 Ok(entries) => entries,
@@ -477,7 +501,7 @@ impl MessageQueue {
                         %error,
                         "hand-off confirmation query failed; keeping accepted status"
                     );
-                    return Ok(outcome);
+                    return outcome;
                 }
             };
             for item in &mut outcome.items {
@@ -485,12 +509,7 @@ impl MessageQueue {
                 {
                     continue;
                 }
-                item.status = match self
-                    .inner
-                    .store
-                    .mq_history_contains(&self.inner.thread_id, item.id)
-                    .await
-                {
+                item.status = match self.history_contains(item.id).await {
                     Ok(true) => MqSendStatus::HandedOff,
                     Ok(false) => MqSendStatus::NotFound,
                     Err(error) => {
@@ -503,7 +522,7 @@ impl MessageQueue {
                 }
             }
             if std::time::Instant::now() >= deadline {
-                return Ok(outcome);
+                return outcome;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             tokio::time::sleep(remaining.min(SEND_HANDOFF_POLL_INTERVAL)).await;
@@ -512,6 +531,14 @@ impl MessageQueue {
 
     /// 只写入发送选择并报告当下事实，不做移交等待（`enqueue_sent` 的同步语义）。
     pub(super) async fn accept_for_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
+        Ok(self
+            .producer()
+            .prepare_send(ids)
+            .await?
+            .publish_if(|_| true))
+    }
+
+    pub(super) async fn lookup_send(&self, ids: Vec<MessageId>) -> Result<MqSendOutcome> {
         let entries = self
             .query(MqFilter {
                 user_input_only: true,
@@ -519,13 +546,9 @@ impl MessageQueue {
             })
             .await?;
         let mut items = Vec::with_capacity(ids.len());
-        let mut accepted_ids = Vec::new();
         for id in ids {
             match entries.iter().find(|entry| entry.id == id) {
                 Some(entry) => {
-                    if !accepted_ids.contains(&id) {
-                        accepted_ids.push(id);
-                    }
                     items.push(MqSendItemOutcome {
                         id,
                         status: MqSendStatus::Accepted,
@@ -534,12 +557,7 @@ impl MessageQueue {
                 }
                 None => {
                     // 先查持久历史事实，再一次性写入发送选择：锁不能跨 await。
-                    let status = match self
-                        .inner
-                        .store
-                        .mq_history_contains(&self.inner.thread_id, id)
-                        .await
-                    {
+                    let status = match self.history_contains(id).await {
                         Ok(true) => MqSendStatus::AlreadyInHistory,
                         Ok(false) => MqSendStatus::NotFound,
                         Err(error) => {
@@ -557,16 +575,6 @@ impl MessageQueue {
                     });
                 }
             }
-        }
-        if !accepted_ids.is_empty() {
-            let mut selection = self.inner.send_selection.lock();
-            for id in accepted_ids {
-                if !selection.contains(&id) {
-                    selection.push(id);
-                }
-            }
-            drop(selection);
-            self.notify_wake();
         }
         Ok(MqSendOutcome { items })
     }
@@ -586,21 +594,23 @@ impl MessageQueue {
             .retain(|id| !ids.contains(id));
     }
 
-    /// 生成本次 Receive 的选择：非用户输入全收，用户输入只收 `send_selection` 选中的。
+    /// 读取 Receive 指定的候选投影。查询返回后再核对发送选择，防止领取已撤销的输入。
     ///
     /// 顺序固定为 `(enqueued_at, id)`；`Suppressed` 策略与空 Prompt 唤醒信号
     /// 标记为只删不写历史。最多 [`RECEIVE_BATCH_LIMIT`] 条，且不消费发送选择。
     pub(super) async fn select_for_receive(
         &self,
         permit: &ReceivePermit,
-    ) -> Result<Vec<MqReceiveItem>> {
-        let entries = self.query(MqFilter::default()).await?;
+        filter: MqFilter,
+        lookahead: Option<fn(&MqEntry, &ExecutionBinding) -> bool>,
+    ) -> Result<(Vec<MqReceiveItem>, bool)> {
+        let entries = self.query(filter).await?;
         let selection = self.inner.send_selection.lock().clone();
         let mut items = Vec::new();
-        for entry in entries {
-            if !is_eligible_for_receive(&entry, &selection) {
-                continue;
-            }
+        let mut eligible = entries
+            .into_iter()
+            .filter(|entry| is_eligible_for_receive(entry, &selection));
+        for entry in eligible.by_ref().take(RECEIVE_BATCH_LIMIT) {
             let disposition = match entry.policy.disposition(&permit.execution) {
                 MessageDisposition::Suppressed => MqReceiveDisposition::Suppress,
                 // 空 Prompt（keepgoing）只是唤醒信号：行必须消费，但不能制造空用户气泡。
@@ -610,11 +620,10 @@ impl MessageQueue {
                 }
             };
             items.push(MqReceiveItem { entry, disposition });
-            if items.len() >= RECEIVE_BATCH_LIMIT {
-                break;
-            }
         }
-        Ok(items)
+        let found = lookahead
+            .is_some_and(|matches| eligible.any(|entry| matches(&entry, &permit.execution)));
+        Ok((items, found))
     }
 
     /// 原子移交：成功后结清发送选择中已结算的 id，仍有可处理项时补一次唤醒。
@@ -693,16 +702,25 @@ impl MessageQueue {
     // [`is_eligible_for_receive`]：未发送的用户输入留在待发送区，不能让循环
     // 认为「有可消费工作」而空转。
 
-    pub async fn has_ensure_processing(&self) -> Result<bool> {
+    /// 准入只读取当前有资格的身份。重投沿用原 ID，不靠墙钟推断接纳先后。
+    pub async fn activation_ids(&self) -> Result<Vec<MessageId>> {
         let headers = self
             .inner
             .store
             .mq_headers(&self.inner.thread_id, MqFilter::default())
             .await?;
-        let selection = self.inner.send_selection.lock().clone();
-        Ok(headers.iter().any(|header| {
-            is_header_eligible(header, &selection) && header.policy.ensures_processing()
-        }))
+        let selection = self.inner.send_selection.lock();
+        Ok(headers
+            .iter()
+            .filter(|header| {
+                is_header_eligible(header, &selection) && header.policy.ensures_processing()
+            })
+            .map(|header| header.id)
+            .collect())
+    }
+
+    pub async fn has_ensure_processing(&self) -> Result<bool> {
+        Ok(!self.activation_ids().await?.is_empty())
     }
 
     pub async fn has_required_for_run(&self, execution: &ExecutionBinding) -> Result<bool> {

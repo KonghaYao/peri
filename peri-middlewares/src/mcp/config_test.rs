@@ -20,19 +20,19 @@ fn missing_global_path(dir: &Path) -> PathBuf {
     dir.join("global-settings.json")
 }
 
-/// 在 `claude_home` 下安装一个已启用插件，`mcp_servers_json` 为 manifest `mcpServers` 的值。
-fn install_enabled_plugin(claude_home: &Path, name: &str, mcp_servers_json: &str) -> PathBuf {
+/// 在 `plugin_home` 下安装一个已启用插件，`mcp_servers_json` 为 manifest `mcpServers` 的值。
+fn install_enabled_plugin(plugin_home: &Path, name: &str, mcp_servers_json: &str) -> PathBuf {
     use crate::plugin::types::{InstallScope, InstalledPlugin, InstalledPlugins};
 
-    let plugin_dir = claude_home
+    let plugin_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("mkt")
         .join(name)
         .join("1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         format!(r#"{{"name":"{name}","version":"1.0.0","mcpServers":{mcp_servers_json}}}"#),
     )
     .unwrap();
@@ -50,14 +50,14 @@ fn install_enabled_plugin(claude_home: &Path, name: &str, mcp_servers_json: &str
             origin: PluginOrigin::PeriInstalled,
         }],
     };
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     std::fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
+        plugin_home.join("plugins").join("installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         format!(r#"{{"enabledPlugins":["{name}@mkt"]}}"#),
     )
     .unwrap();
@@ -508,7 +508,7 @@ fn test_server_config_hash_only_distinguishes_declared_direct() {
 #[test]
 fn test_expand_env_vars_with_context_plugin_root() {
     let result = super::expand_env_vars_with_context(
-        "${CLAUDE_PLUGIN_ROOT}/server.js",
+        "${PERI_PLUGIN_ROOT}/server.js",
         Some(Path::new("/plugins/my-plugin")),
         None,
         None,
@@ -519,12 +519,12 @@ fn test_expand_env_vars_with_context_plugin_root() {
 #[test]
 fn test_expand_env_vars_with_context_plugin_data() {
     let result = super::expand_env_vars_with_context(
-        "${CLAUDE_PLUGIN_DATA}/cache",
+        "${PERI_PLUGIN_DATA}/cache",
         None,
-        Some(Path::new("/plugins/my-plugin/.claude-plugin/data")),
+        Some(Path::new("/plugins/my-plugin/.peri-plugin/data")),
         None,
     );
-    assert_eq!(result, "/plugins/my-plugin/.claude-plugin/data/cache");
+    assert_eq!(result, "/plugins/my-plugin/.peri-plugin/data/cache");
 }
 
 #[test]
@@ -565,19 +565,19 @@ fn test_load_merged_config_full_with_plugin() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
 
     // 创建插件目录和 plugin.json（含 MCP server）
-    let plugin_dir = claude_home
+    let plugin_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("mkt")
         .join("p1")
         .join("1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         r#"{
                 "name":"p1",
                 "version":"1.0.0",
@@ -589,7 +589,7 @@ fn test_load_merged_config_full_with_plugin() {
     .unwrap();
 
     // 创建 installed_plugins.json
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     let installed = InstalledPlugins {
         version: 2,
         plugins: vec![InstalledPlugin {
@@ -604,21 +604,21 @@ fn test_load_merged_config_full_with_plugin() {
         }],
     };
     std::fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
+        plugin_home.join("plugins").join("installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
 
     // 创建 settings.json 启用插件
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         r#"{"enabledPlugins":["p1@mkt"]}"#,
     )
     .unwrap();
 
     let (config, plugin_sources) = super::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::all(),
     )
@@ -634,19 +634,19 @@ fn test_load_merged_config_full_with_plugin() {
         .as_ref()
         .expect("插件 MCP server 应有 env 字段（自动注入）");
     assert_eq!(
-        env.get("CLAUDE_PLUGIN_ROOT").unwrap(),
+        env.get("PERI_PLUGIN_ROOT").unwrap(),
         &plugin_dir.to_string_lossy().to_string(),
-        "CLAUDE_PLUGIN_ROOT 应为插件安装路径"
+        "PERI_PLUGIN_ROOT 应为插件安装路径"
     );
     let expected_data = plugin_dir
-        .join(".claude-plugin")
+        .join(".peri-plugin")
         .join("data")
         .to_string_lossy()
         .to_string();
     assert_eq!(
-        env.get("CLAUDE_PLUGIN_DATA").unwrap(),
+        env.get("PERI_PLUGIN_DATA").unwrap(),
         &expected_data,
-        "CLAUDE_PLUGIN_DATA 应为插件数据路径"
+        "PERI_PLUGIN_DATA 应为插件数据路径"
     );
 
     assert!(
@@ -664,38 +664,38 @@ fn test_load_merged_config_full_multiple_plugins() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
 
     // Plugin A from marketplace "alpha"
-    let plugin_a_dir = claude_home
+    let plugin_a_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("alpha")
         .join("pa")
         .join("1.0.0");
-    std::fs::create_dir_all(plugin_a_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_a_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_a_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_a_dir.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"pa","version":"1.0.0","mcpServers":{"srvA":{"command":"cmdA"}}}"#,
     )
     .unwrap();
 
     // Plugin B from marketplace "beta"
-    let plugin_b_dir = claude_home
+    let plugin_b_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("beta")
         .join("pb")
         .join("2.0.0");
-    std::fs::create_dir_all(plugin_b_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_b_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-            plugin_b_dir.join(".claude-plugin").join("plugin.json"),
+            plugin_b_dir.join(".peri-plugin").join("plugin.json"),
             r#"{"name":"pb","version":"2.0.0","mcpServers":{"srvB1":{"command":"cmdB1"},"srvB2":{"command":"cmdB2"}}}"#,
         ).unwrap();
 
     // installed_plugins.json
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     let installed = InstalledPlugins {
         version: 2,
         plugins: vec![
@@ -722,21 +722,21 @@ fn test_load_merged_config_full_multiple_plugins() {
         ],
     };
     std::fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
+        plugin_home.join("plugins").join("installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
 
     // settings.json
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         r#"{"enabledPlugins":["pa@alpha","pb@beta"]}"#,
     )
     .unwrap();
 
     let (_config, plugin_sources) = super::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::all(),
     )
@@ -766,19 +766,19 @@ fn test_load_merged_config_full_plugin_env_preserves_existing() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).unwrap();
-    let claude_home = dir.path().join(".claude-test");
-    std::fs::create_dir_all(&claude_home).unwrap();
+    let plugin_home = dir.path().join(".claude-test");
+    std::fs::create_dir_all(&plugin_home).unwrap();
 
     // 创建插件目录和 plugin.json（含 MCP server + 自定义 env）
-    let plugin_dir = claude_home
+    let plugin_dir = plugin_home
         .join("plugins")
         .join("cache")
         .join("mkt")
         .join("p2")
         .join("1.0.0");
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         r#"{
             "name":"p2",
             "version":"1.0.0",
@@ -794,7 +794,7 @@ fn test_load_merged_config_full_plugin_env_preserves_existing() {
     .unwrap();
 
     // 创建 installed_plugins.json
-    std::fs::create_dir_all(claude_home.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_home.join("plugins")).unwrap();
     let installed = InstalledPlugins {
         version: 2,
         plugins: vec![InstalledPlugin {
@@ -809,21 +809,21 @@ fn test_load_merged_config_full_plugin_env_preserves_existing() {
         }],
     };
     std::fs::write(
-        claude_home.join("plugins").join("installed_plugins.json"),
+        plugin_home.join("plugins").join("installed_plugins.json"),
         serde_json::to_string(&installed).unwrap(),
     )
     .unwrap();
 
     // 创建 settings.json 启用插件
     std::fs::write(
-        claude_home.join("settings.json"),
+        plugin_home.join("plugin-settings.json"),
         r#"{"enabledPlugins":["p2@mkt"]}"#,
     )
     .unwrap();
 
     let (config, _plugin_sources) = super::load_merged_config_full_with_paths(
         &cwd,
-        &claude_home,
+        &plugin_home,
         &missing_global_path(dir.path()),
         &BuiltinInjectionPolicy::all(),
     )
@@ -835,13 +835,13 @@ fn test_load_merged_config_full_plugin_env_preserves_existing() {
     let env = srv_config.env.as_ref().expect("应有 env 字段");
     // 自定义 env 应保留
     assert_eq!(env.get("MY_VAR").unwrap(), "my_value");
-    // CLAUDE_PLUGIN_ROOT 应被注入为实际路径
+    // PERI_PLUGIN_ROOT 应被注入为实际路径
     assert_eq!(
-        env.get("CLAUDE_PLUGIN_ROOT").unwrap(),
+        env.get("PERI_PLUGIN_ROOT").unwrap(),
         &plugin_dir.to_string_lossy().to_string()
     );
-    // CLAUDE_PLUGIN_DATA 应也被注入
-    assert!(env.contains_key("CLAUDE_PLUGIN_DATA"));
+    // PERI_PLUGIN_DATA 应也被注入
+    assert!(env.contains_key("PERI_PLUGIN_DATA"));
 }
 
 #[path = "config/system_test.rs"]

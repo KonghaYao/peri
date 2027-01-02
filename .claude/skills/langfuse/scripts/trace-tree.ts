@@ -17,7 +17,7 @@ if (!traceId) {
   process.exit(1);
 }
 
-const observations = await fetchObservations(traceId);
+const { observations } = await fetchObservations(traceId, "core,basic");
 const audit = auditObservationTree(observations, traceId);
 const byId = new Map<string, any>();
 for (const observation of observations) {
@@ -62,9 +62,10 @@ for (const remainingId of sortIds([...byId.keys()].filter((id) => !visited.has(i
 
 console.log("\n## Integrity audit");
 console.log(`Duplicate IDs: ${audit.duplicateIds.length}`);
-console.log(`Missing parents: ${audit.missingParents.length}`);
+console.log(`Missing parents: ${audit.missingParents.length} (pending/in-progress: ${audit.pendingParents.length})`);
 console.log(`Cycles: ${audit.cycles.length}`);
-for (const item of audit.missingParents) console.log(`- MISSING_PARENT ${item.id} -> ${item.parentObservationId}`);
+for (const item of audit.pendingParents) console.log(`- PENDING_PARENT ${item.id} -> ${item.parentObservationId} (parent 尚未上报，trace 可能仍在进行)`);
+for (const item of audit.hardMissingParents) console.log(`- MISSING_PARENT ${item.id} -> ${item.parentObservationId}`);
 for (const cycle of audit.cycles) console.log(`- CYCLE ${cycle.join(" -> ")}`);
 
-if (audit.duplicateIds.length || audit.missingParents.length || audit.cycles.length) process.exit(1);
+if (audit.duplicateIds.length || audit.hardMissingParents.length || audit.cycles.length) process.exit(1);

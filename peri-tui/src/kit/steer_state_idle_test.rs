@@ -5,6 +5,121 @@
 use super::{SteerCommandKind, SteerItemState, SteerState, UserInputQueueReceipt, UserInputState};
 
 #[test]
+fn test_steer_external_attempt_without_request_id_does_not_force_dispatch() {
+    for running in [true, false] {
+        let mut state = super::tests::make_idle_state();
+        let mut command =
+            super::tests::make_command(SteerCommandKind::Enqueue(super::tests::make_input("a")));
+        command.generation = None;
+        state.begin_with_activity(command.clone(), running);
+        assert_eq!(state.direct_submitting("s", 1), !running);
+        command.generation = Some("g".into());
+        assert!(state.bind_command_generation(&command));
+        // 外部执行的快照与空闲时相同，且可能在收到回执前就已结束。
+        state.settle(
+            &command,
+            UserInputQueueReceipt {
+                snapshot: super::tests::make_snapshot(3),
+                results: Vec::new(),
+                taken_back: None,
+            },
+        );
+        assert_eq!(state.begin_auto_dispatch(&command).is_some(), !running);
+        if running {
+            assert_eq!(state.rows("s")[0].state, SteerItemState::Queued);
+            let dispatch = super::SteerQueueAction::Dispatch {
+                ids: vec!["a".into()],
+            };
+            assert!(matches!(
+                state.action_kind("s", 1, dispatch, false),
+                Some(SteerCommandKind::Dispatch(ids)) if ids == ["a"]
+            ));
+        }
+    }
+}
+
+#[test]
+fn test_steer_retry_after_stop_cannot_auto_dispatch() {
+    for reload in [false, true] {
+        let mut state = super::tests::make_idle_state();
+        let mut busy = super::tests::make_snapshot(3);
+        busy.items.clear();
+        busy.active_request_id = Some("running".into());
+        assert!(state.accept_snapshot(busy, 1, false));
+        let mut command =
+            super::tests::make_command(SteerCommandKind::Enqueue(super::tests::make_input("a")));
+        command.generation = None;
+        state.begin(command.clone());
+        command.generation = Some("g".into());
+        assert!(state.bind_command_generation(&command));
+        state.reject(&command, false);
+
+        // 第一次请求可能已提交。Stop 后重载同一实例，也只能核对旧回执。
+        if reload {
+            state.reset_session("s", 2);
+            let mut idle = super::tests::make_snapshot(4);
+            idle.items.clear();
+            assert!(state.accept_snapshot(idle, 2, true));
+            command = state.resume_pending("s", 2).pop().expect("同实例重试");
+        }
+        assert!(state.bind_command_generation(&command));
+        state.settle(
+            &command,
+            UserInputQueueReceipt {
+                snapshot: super::tests::make_snapshot(5),
+                results: Vec::new(),
+                taken_back: None,
+            },
+        );
+        assert!(state.begin_auto_dispatch(&command).is_none());
+        assert_eq!(state.rows("s")[0].state, SteerItemState::Queued);
+    }
+}
+
+#[test]
+fn test_steer_stop_with_pending_enqueue_disables_automatic_send_only() {
+    for stop_before_receipt in [true, false] {
+        let mut state = super::tests::make_idle_state();
+        let mut command =
+            super::tests::make_command(SteerCommandKind::Enqueue(super::tests::make_input("a")));
+        command.generation = None;
+        state.begin(command.clone());
+        command.generation = Some("g".into());
+        assert!(state.bind_command_generation(&command));
+        if stop_before_receipt {
+            state.stop_pending_auto_dispatch("s");
+        }
+        state.settle(
+            &command,
+            UserInputQueueReceipt {
+                snapshot: super::tests::make_snapshot(3),
+                results: Vec::new(),
+                taken_back: None,
+            },
+        );
+        if !stop_before_receipt {
+            state.stop_pending_auto_dispatch("s");
+        }
+        assert!(state.begin_auto_dispatch(&command).is_none());
+        let take_back = super::SteerQueueAction::TakeBack { id: "a".into() };
+        assert!(matches!(
+            state.action_kind("s", 1, take_back, true),
+            Some(SteerCommandKind::TakeBack {
+                restore_draft: true,
+                ..
+            })
+        ));
+        let dispatch = super::SteerQueueAction::Dispatch {
+            ids: vec!["a".into()],
+        };
+        assert!(matches!(
+            state.action_kind("s", 1, dispatch, false),
+            Some(SteerCommandKind::Dispatch(ids)) if ids == ["a"]
+        ));
+    }
+}
+
+#[test]
 fn test_steer_idle_submission_timeout_becomes_visible() {
     let mut state = super::tests::make_idle_state();
     let command =

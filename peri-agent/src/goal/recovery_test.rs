@@ -90,6 +90,7 @@ use std::sync::Arc;
 
 struct RecordingGoalController {
     recoveries: AtomicU32,
+    stops: AtomicU32,
     last_reason: parking_lot::Mutex<String>,
 }
 
@@ -111,6 +112,9 @@ impl crate::goal::GoalController for RecordingGoalController {
         self.recoveries.fetch_add(1, Ordering::Relaxed);
         *self.last_reason.lock() = reason.to_string();
     }
+    fn stop_active_recovery(&self) {
+        self.stops.fetch_add(1, Ordering::Relaxed);
+    }
     fn snapshot(&self) -> GoalViewSnapshot {
         GoalViewSnapshot::default()
     }
@@ -119,8 +123,55 @@ impl crate::goal::GoalController for RecordingGoalController {
 fn recording_controller() -> Arc<RecordingGoalController> {
     Arc::new(RecordingGoalController {
         recoveries: AtomicU32::new(0),
+        stops: AtomicU32::new(0),
         last_reason: parking_lot::Mutex::new(String::new()),
     })
+}
+
+#[tokio::test]
+async fn unresolved_mcp_dispatch_stops_active_recovery_without_scheduling_another_attempt() {
+    use crate::agent::stages::receive::UnresolvedMcpDispatch;
+    use crate::goal::schedule_goal_recovery_after_error;
+
+    let concrete = recording_controller();
+    let controller: Arc<dyn crate::goal::GoalController> = concrete.clone();
+    let warning = "MCP execution outcome unknown";
+    let transient = AgentError::Other(anyhow::anyhow!(warning));
+    schedule_goal_recovery_after_error(Some(&controller), &transient, false).await;
+    assert_eq!(concrete.recoveries.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.stops.load(Ordering::Relaxed), 0);
+
+    let pending = AgentError::Other(anyhow::Error::new(UnresolvedMcpDispatch(warning.into())));
+    schedule_goal_recovery_after_error(Some(&controller), &pending, false).await;
+    assert_eq!(concrete.recoveries.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.stops.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn empty_end_turn_model_error_schedules_recovery_instead_of_stopping_active_goal() {
+    let reasoning = crate::agent::react::Reasoning::with_answer("", "");
+    let error = AgentError::ModelError(
+        reasoning
+            .completion_error()
+            .expect("empty end turn must still surface an error"),
+    );
+    assert!(!error_to_model_error(&error).is_terminal_provider_failure());
+    assert_eq!(
+        crate::goal::goal_recovery_reason(&error),
+        Some("model_error")
+    );
+    let concrete = recording_controller();
+    let controller: Arc<dyn crate::goal::GoalController> = concrete.clone();
+    crate::goal::schedule_goal_recovery_after_error(Some(&controller), &error, false).await;
+    assert_eq!(concrete.recoveries.load(Ordering::Relaxed), 1);
+    assert_eq!(concrete.stops.load(Ordering::Relaxed), 0);
+}
+
+fn error_to_model_error(error: &AgentError) -> &peri_model::ModelError {
+    let AgentError::ModelError(error) = error else {
+        panic!("expected model error");
+    };
+    error
 }
 
 #[tokio::test]

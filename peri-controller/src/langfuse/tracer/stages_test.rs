@@ -37,6 +37,33 @@ fn test_double_end_early_return() {
 }
 
 #[test]
+fn mismatched_stage_end_does_not_clear_active_stage_of_same_or_other_agent() {
+    let mut s = StageSpans::new();
+    let (active, _) = s.on_stage_start("child", Stage::Reason, "turn_1", "trace_1", "agent_obs");
+    let (other, _) = s.on_stage_start("other", Stage::Act, "turn_1", "trace_1", "agent_obs");
+    let stale = crate::langfuse::tracer::stages::StageHandle {
+        span_id: "span_stale".to_string(),
+        stage: Stage::Reason,
+        start_time: active.start_time.clone(),
+        trace_id: active.trace_id.clone(),
+        parent_observation_id: active.parent_observation_id.clone(),
+    };
+    assert!(
+        !s.on_stage_end("child", &stale, StageStatus::Done),
+        "mismatched handle must be skipped"
+    );
+    assert_eq!(
+        s.active_handle("child").map(|h| h.span_id.clone()),
+        Some(active.span_id.clone()),
+        "stale StageEnded must not clear the active slot"
+    );
+    assert_eq!(
+        s.active_handle("other").map(|h| h.span_id.clone()),
+        Some(other.span_id.clone())
+    );
+}
+
+#[test]
 fn test_on_mq_drained_writes_to_receive() {
     let mut s = StageSpans::new();
     let (_h, _replaced) =

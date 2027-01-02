@@ -279,6 +279,7 @@ impl CurrentTurn {
                         text,
                         level,
                         content_hash,
+                        standalone,
                     } => {
                         if self.cached_view_models.len() <= i {
                             self.cached_view_models
@@ -286,6 +287,7 @@ impl CurrentTurn {
                                     text: text.clone(),
                                     level: level.clone(),
                                     content_hash: *content_hash,
+                                    standalone: *standalone,
                                 }));
                         }
                     }

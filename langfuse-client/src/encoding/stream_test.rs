@@ -723,41 +723,37 @@ fn write_failure_never_exposes_the_body() {
     assert!(!error.to_string().contains("SECRET-MARKER"));
 }
 
-// ─── 旧格式基线（5206 字节） ────────────────────────────────────────
-
-/// 旧物化路径的固定基线：等价于对旧 `OtelTraceExportRequest` 的 serde 序列化。
-///
-/// 基线与旧 `client_export_test.rs` 用同一组事件采集（crate 0.2.0），是「none 逐字节不变」的判据。
+/// 覆盖五类 span 的固定 OTLP JSON，同时约束流式写入和测试物化后的结果。
 const GOLDEN: &str = concat!(
     r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"peri-agent"}},{"key":"service.version","value":{"stringValue":"0.2.0"}}]},"scopeSpans":[{"scope":{"name":"lan"#,
     r#"gfuse-client","version":"0.2.0"},"spans":[{"traceId":"11111111111111111111111111111111","spanId":"8f6d1fa0aa6d1873","name":"根 trace \"引号\"","kind":1,"startTimeUnixNano":"1704067201000000000","endTimeU"#,
     r#"nixNano":"1704067201000000000","attributes":[{"key":"langfuse.session.id","value":{"stringValue":"sess-1"}},{"key":"langfuse.user.id","value":{"stringValue":"user-1"}},{"key":"langfuse.release","value"#,
-    r#"":{"stringValue":"rel-1"}},{"key":"langfuse.version","value":{"stringValue":"v1"}},{"key":"langfuse.environment","value":{"stringValue":"prod"}},{"key":"langfuse.trace.tags","value":{"stringValue":"a,"#,
-    r#"b,标签"}},{"key":"langfuse.trace.input","value":{"stringValue":"{\"arr\":[1,2.5,null,true],\"esc\":\"a\\\"b\\\\c\\n\\t\",\"nested\":{\"k\":\"v\"},\"文本\":\"中文😀\"}"}},{"key":"langfuse.trace.output","value"#,
+    r#"":{"stringValue":"rel-1"}},{"key":"langfuse.version","value":{"stringValue":"v1"}},{"key":"langfuse.environment","value":{"stringValue":"prod"}},{"key":"langfuse.trace.tags","value":{"arrayValue":{"values":[{"stringValue":"a,"#,
+    r#"b"},{"stringValue":"标签"}]}}},{"key":"langfuse.trace.input","value":{"stringValue":"{\"arr\":[1,2.5,null,true],\"esc\":\"a\\\"b\\\\c\\n\\t\",\"nested\":{\"k\":\"v\"},\"文本\":\"中文😀\"}"}},{"key":"langfuse.trace.output","value"#,
     r#"":{"stringValue":"[\"out\",1]"}},{"key":"langfuse.trace.name","value":{"stringValue":"根 trace \"引号\""}},{"key":"langfuse.trace.metadata","value":{"stringValue":"{\"m_num\":7,\"m_obj\":{\"deep\":[1,2]}"#,
     r#",\"m_str\":\"值\"}"}},{"key":"langfuse.trace.metadata.m_num","value":{"stringValue":"7"}},{"key":"langfuse.trace.metadata.m_obj","value":{"stringValue":"{\"deep\":[1,2]}"}},{"key":"langfuse.trace.metad"#,
     r#"ata.m_str","value":{"stringValue":"值"}}],"status":{}},{"traceId":"11111111111111111111111111111111","spanId":"2222222222222222","parentSpanId":"3333333333333333","name":"span 名","kind":1,"startTimeUni"#,
     r#"xNano":"1704067202000000000","endTimeUnixNano":"1704067203250000000","attributes":[{"key":"langfuse.observation.type","value":{"stringValue":"span"}},{"key":"langfuse.observation.input","value":{"stri"#,
     r#"ngValue":"{\"in\":1}"}},{"key":"langfuse.observation.output","value":{"stringValue":"{\"out\":2}"}},{"key":"langfuse.observation.metadata","value":{"stringValue":"{\"源\":\"span\"}"}},{"key":"langfuse."#,
     r#"observation.metadata.源","value":{"stringValue":"span"}},{"key":"langfuse.version","value":{"stringValue":"v2"}},{"key":"langfuse.environment","value":{"stringValue":"dev"}},{"key":"langfuse.session.id"#,
-    r#"","value":{"stringValue":"sess-2"}},{"key":"langfuse.observation.status_message","value":{"stringValue":"失败 \"原因\""}}],"status":{"code":2,"message":"失败 \"原因\""}},{"traceId":"11111111111111111111111111"#,
+    r#"","value":{"stringValue":"sess-2"}},{"key":"langfuse.observation.level","value":{"stringValue":"ERROR"}},{"key":"langfuse.observation.status_message","value":{"stringValue":"失败 \"原因\""}}],"status":{"code":2,"message":"失败 \"原因\""}},{"traceId":"11111111111111111111111111"#,
     r#"111111","spanId":"4444444444444444","name":"gen","kind":1,"startTimeUnixNano":"1704067204000000000","endTimeUnixNano":"1704067205000000000","attributes":[{"key":"langfuse.observation.type","value":{"s"#,
     r#"tringValue":"generation"}},{"key":"langfuse.observation.input","value":{"stringValue":"{\"messages\":[{\"content\":\"你好\",\"role\":\"user\"}]}"}},{"key":"langfuse.observation.output","value":{"stringV"#,
     r#"alue":"{\"content\":\"世界\"}"}},{"key":"langfuse.observation.metadata","value":{"stringValue":"{\"tokens\":10,\"标签\":\"好\"}"}},{"key":"langfuse.observation.metadata.tokens","value":{"stringValue":"10"}"#,
     r#"},{"key":"langfuse.observation.metadata.标签","value":{"stringValue":"好"}},{"key":"langfuse.environment","value":{"stringValue":"staging"}},{"key":"langfuse.observation.model.name","value":{"stringValue"#,
     r#"":"gpt-4o"}},{"key":"langfuse.observation.model.parameters","value":{"stringValue":"{\"temperature\":0.7}"}},{"key":"langfuse.observation.usage_details","value":{"stringValue":"{\"input\":10}"}},{"key"#,
     r#"":"gen_ai.usage.input","value":{"intValue":10}},{"key":"langfuse.observation.cost_details","value":{"stringValue":"{\"input_cost\":0.0001}"}},{"key":"langfuse.observation.prompt.name","value":{"string"#,
-    r#"Value":"p1"}},{"key":"langfuse.observation.completion_start_time","value":{"stringValue":"2024-01-01T00:00:04.500Z"}},{"key":"langfuse.session.id","value":{"stringValue":"sess-3"}}],"status":{}},{"tra"#,
+    r#"Value":"p1"}},{"key":"langfuse.observation.prompt.version","value":{"intValue":4}},{"key":"langfuse.observation.completion_start_time","value":{"stringValue":"2024-01-01T00:00:04.500Z"}},{"key":"langfuse.session.id","value":{"stringValue":"sess-3"}},{"key":"langfuse.observation.level","value":{"stringValue":"DEBUG"}}],"status":{}},{"tra"#,
     r#"ceId":"11111111111111111111111111111111","spanId":"5555555555555555","name":"ev","kind":1,"startTimeUnixNano":"1704067206000000000","endTimeUnixNano":"1704067206000000000","attributes":[{"key":"langfu"#,
     r#"se.observation.type","value":{"stringValue":"event"}},{"key":"langfuse.observation.output","value":{"stringValue":"\"文本\""}},{"key":"langfuse.observation.metadata","value":{"stringValue":"{\"空\":\"\","#,
     r#"\"零\":0}"}},{"key":"langfuse.observation.metadata.空","value":{"stringValue":""}},{"key":"langfuse.observation.metadata.零","value":{"stringValue":"0"}},{"key":"langfuse.version","value":{"stringValue":"#,
-    r#""v3"}}],"status":{}},{"traceId":"11111111111111111111111111111111","spanId":"6666666666666666","parentSpanId":"3333333333333333","name":"tool","kind":1,"startTimeUnixNano":"1704067207000000000","endTi"#,
+    r#""v3"}},{"key":"langfuse.observation.level","value":{"stringValue":"WARNING"}},{"key":"langfuse.observation.status_message","value":{"stringValue":"warn"}}],"status":{}},{"traceId":"11111111111111111111111111111111","spanId":"6666666666666666","parentSpanId":"3333333333333333","name":"tool","kind":1,"startTimeUnixNano":"1704067207000000000","endTi"#,
     r#"meUnixNano":"1704067207000000000","attributes":[{"key":"langfuse.observation.type","value":{"stringValue":"tool"}},{"key":"langfuse.observation.input","value":{"stringValue":"[]"}},{"key":"langfuse.en"#,
-    r#"vironment","value":{"stringValue":"prod"}},{"key":"langfuse.observation.model.name","value":{"stringValue":"gpt-4o-mini"}},{"key":"langfuse.observation.status_message","value":{"stringValue":"tool 失败""#,
-    r#"}},{"key":"langfuse.session.id","value":{"stringValue":"sess-4"}}],"status":{"code":2,"message":"tool 失败"}}]}]}]}"#,
+    r#"vironment","value":{"stringValue":"prod"}},{"key":"langfuse.observation.model.name","value":{"stringValue":"gpt-4o-mini"}},{"key":"langfuse.session.id","value":{"stringValue":"sess-4"}},{"key":"langfuse.observation.level","value":{"stringValue":"ERROR"}},{"key":"langfuse.observation.status_message","value":{"stringValue":"tool 失败""#,
+    r#"}}],"status":{"code":2,"message":"tool 失败"}}]}]}]}"#,
 );
 
-/// 六个事件覆盖全部 span 家族（sdk-log 被过滤），固定旧格式字节。
+/// 六个事件覆盖全部 span 家族（sdk-log 被过滤），固定 OTLP 字节。
 fn golden_events() -> Vec<IngestionEvent> {
     let mut params = HashMap::new();
     params.insert("temperature".to_string(), json!(0.7));
@@ -797,7 +793,7 @@ fn golden_events() -> Vec<IngestionEvent> {
                 "environment": "staging",
                 "completionStartTime": "2024-01-01T00:00:04.500Z", "model": "gpt-4o",
                 "modelParameters": params, "usage": usage, "usageDetails": usage_details,
-                "costDetails": cost_details, "promptName": "p1", "sessionId": "sess-3"},
+                "costDetails": cost_details, "promptName": "p1", "promptVersion": 4, "sessionId": "sess-3"},
         })),
         event(json!({
             "type": "event-create", "id": "event-1", "timestamp": "2024-01-01T00:00:06Z",
@@ -821,7 +817,7 @@ fn golden_events() -> Vec<IngestionEvent> {
     ]
 }
 
-/// none 编码路径与旧物化入口必须驱动同一 emitter，逐字节等同旧格式。
+/// none 编码路径与旧物化入口必须驱动同一 emitter，逐字节等同固定基线。
 #[test]
 fn frozen_baseline_bytes_are_stable() {
     let budget = budget(8 * 1024 * 1024);
@@ -838,7 +834,7 @@ fn frozen_baseline_bytes_are_stable() {
     assert_eq!(
         String::from_utf8(body).expect("utf8"),
         GOLDEN,
-        "none 编码必须逐字节等同旧格式"
+        "none 编码必须逐字节等同固定基线"
     );
     let materialized = crate::types::ingestion_events_to_otel(&events).expect("materialized");
     assert_eq!(

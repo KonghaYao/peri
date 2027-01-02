@@ -83,7 +83,12 @@ impl RemoteSessionData {
             .await?;
         let facts = super::mutation::sole_row(facts)?.ok_or_else(super::session_data::not_found)?;
         let facts = decode_session_facts(&facts)?;
-        let (payloads, flags) = decode_history(&messages)?;
+        let (mut payloads, flags) = decode_history(&messages)?;
+        peri_acp_types::store::history::restore_compact_order_read(
+            &mut payloads,
+            &flags,
+            |entry| entry.id(),
+        );
         Ok(ActiveSessionSnapshot {
             meta: facts.meta,
             binding: facts.binding,

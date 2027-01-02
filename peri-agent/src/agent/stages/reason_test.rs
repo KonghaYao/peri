@@ -7,7 +7,6 @@ use crate::error::AgentError;
 use crate::messages::BaseMessage;
 #[cfg(test)]
 use crate::messages::MessageContent;
-use crate::middleware::capabilities as hook_state;
 use crate::session::store::FrozenContext;
 use crate::session::Session;
 use std::sync::Arc;
@@ -270,133 +269,10 @@ async fn provider_usage_none_and_explicit_zero_emit_different_events() {
     );
 }
 
-// ── run_on_error 行为断言（S1.3）──────────────────────────────────────────────
-
-/// 记录 on_error 调用的测试中间件（验证 run_on_error 副作用与 LlmFailure 路径一致）。
-struct RecordingErrorMiddleware {
-    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-impl RecordingErrorMiddleware {
-    fn new() -> (Self, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        (
-            Self {
-                calls: calls.clone(),
-            },
-            calls,
-        )
-    }
-}
-
-#[async_trait::async_trait]
-impl crate::middleware::Middleware for RecordingErrorMiddleware {
-    fn name(&self) -> &str {
-        "recording-error-middleware"
-    }
-
-    async fn on_error(
-        &self,
-        _state: &mut dyn hook_state::StateView,
-        error: &crate::error::AgentError,
-    ) -> crate::error::AgentResult<()> {
-        self.calls
-            .lock()
-            .expect("self calls mutex must remain unpoisoned throughout the test")
-            .push(error.to_string());
-        Ok(())
-    }
-}
-
-/// [S1.3] mock LLM 直接返回 `Err(Interrupted)`：
-/// 1. AttemptError 的 reason 为 Interrupted（不误报 LlmFailure）；
-/// 2. `run_on_error` 仍被调用（middleware on_error 收到 Interrupted，
-///    副作用与现有 LlmFailure 路径一致，issue 声明可接受）。
 #[tokio::test]
-async fn test_run_reason_interrupted_runs_on_error_with_interrupted() {
-    let (bus, mut handles) = EventBus::new(EventBusConfig::default());
-    let event_bus = Arc::new(bus);
-
-    let (mw, calls) = RecordingErrorMiddleware::new();
-    let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(mw));
-
-    let cwd: Arc<str> = Arc::from("/tmp/interrupted-on-error");
-    let frozen = FrozenContext::builder().build();
-    let session = Session::new(cwd, frozen, None);
-    let turn = session.start_attempt();
-    let ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
-        .with_event_bus(event_bus)
-        .with_middleware_chain(Arc::new(chain))
-        .build();
-    // builder 默认 NullReactLLM → generate_reasoning 直接返回 Err(AgentError::Interrupted)
-
-    let result = crate::agent::stages::reason::run_reason(ReasonInput {
-        context: ctx,
-        has_tool_calls: false,
-    })
-    .await;
-    assert!(
-        matches!(result, Err(AgentError::Interrupted)),
-        "NullReactLLM 应返回 Interrupted，实际 {:?}",
-        result
-    );
-
-    // AttemptError reason == Interrupted
-    let mut found_interrupted_reason = false;
-    while let Some(ev) = handles.try_observe() {
-        if let ObserveEvent::AttemptError { reason, .. } = ev {
-            assert_eq!(reason, AttemptErrorReason::Interrupted);
-            found_interrupted_reason = true;
-        }
-    }
-    assert!(
-        found_interrupted_reason,
-        "应 emit AttemptError(Interrupted)"
-    );
-
-    // run_on_error 行为：middleware on_error 被调用且收到 Interrupted
-    let recorded = calls
-        .lock()
-        .expect("calls lock mutex must remain unpoisoned throughout the test");
-    assert_eq!(recorded.len(), 1, "on_error 应恰好被调用一次");
-    assert!(
-        recorded[0].contains("Interrupted"),
-        "on_error 应收到 Interrupted 错误，实际: {}",
-        recorded[0]
-    );
-}
-
-/// [steer 阶段门] `run_on_error` 执行时模型请求窗口必须已关闭：
-/// 错误处理期间的立即发送只移交 MQ，不得再被当作可中断窗口。
-#[tokio::test]
-async fn test_run_reason_error_hook_observes_closed_steer_gate() {
+async fn test_run_reason_error_closes_steer_gate() {
     use crate::session::user_input_mailbox::UserInputMailbox;
     use peri_acp_types::session::SessionInbox;
-
-    struct GateProbeMiddleware {
-        mailbox: Arc<UserInputMailbox>,
-        observed: Arc<std::sync::Mutex<Vec<bool>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::middleware::Middleware for GateProbeMiddleware {
-        fn name(&self) -> &str {
-            "gate-probe-middleware"
-        }
-
-        async fn on_error(
-            &self,
-            _state: &mut dyn hook_state::StateView,
-            _error: &crate::error::AgentError,
-        ) -> crate::error::AgentResult<()> {
-            self.observed
-                .lock()
-                .expect("gate probe mutex must remain unpoisoned throughout the test")
-                .push(self.mailbox.is_model_request_in_flight());
-            Ok(())
-        }
-    }
 
     let (bus, _handles) = EventBus::new(EventBusConfig::default());
     let cwd: Arc<str> = Arc::from("/tmp/closed-steer-gate");
@@ -405,17 +281,10 @@ async fn test_run_reason_error_hook_observes_closed_steer_gate() {
     let turn = session.start_attempt();
     let inbox = Arc::new(SessionInbox::new(Arc::new(session.queue().clone())));
     let mailbox = UserInputMailbox::new("session".into(), inbox, Arc::new(|_| {}));
-    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(GateProbeMiddleware {
-        mailbox: mailbox.clone(),
-        observed: observed.clone(),
-    }));
     let mut ctx = StageContext::builder(turn, session.transcript(), session.queue().clone())
         .with_event_bus(Arc::new(bus))
-        .with_middleware_chain(Arc::new(chain))
         .build();
-    ctx.session.user_input_mailbox = Some(mailbox);
+    ctx.session.user_input_mailbox = Some(mailbox.clone());
 
     let result = crate::agent::stages::reason::run_reason(ReasonInput {
         context: ctx,
@@ -427,9 +296,131 @@ async fn test_run_reason_error_hook_observes_closed_steer_gate() {
         "NullReactLLM 应返回 Interrupted，实际 {result:?}"
     );
 
-    let observed = observed
-        .lock()
-        .expect("gate probe mutex must remain unpoisoned throughout the test");
-    assert_eq!(observed.len(), 1, "on_error 应恰好被调用一次");
-    assert!(!observed[0], "on_error 执行时实际 LLM 调用窗口必须已关闭");
+    assert!(!mailbox.is_model_request_in_flight());
+}
+
+#[tokio::test]
+async fn reason_completion_checks_force_selection_before_dispatch_confirmation() {
+    use crate::agent::react::{ReactLLM, Reasoning, StreamingContext};
+    use crate::session::user_input_mailbox::UserInputMailbox;
+    use peri_acp_types::session::{
+        DispatchUserInputsRequest, EnqueueUserInputRequest, SessionInbox,
+    };
+
+    struct LastChunk {
+        resume: tokio::sync::Notify,
+        failed: bool,
+    }
+    #[async_trait::async_trait]
+    impl ReactLLM for LastChunk {
+        async fn generate_reasoning(
+            &self,
+            _messages: &[BaseMessage],
+            _tools: &[&dyn crate::tools::BaseTool],
+            _streaming: Option<StreamingContext>,
+        ) -> crate::error::AgentResult<Reasoning> {
+            self.resume.notified().await;
+            if self.failed {
+                return Err(AgentError::LlmError("late failure".into()));
+            }
+            Ok(Reasoning::with_answer("", "previous plan"))
+        }
+    }
+
+    for (force, failed, after_response) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let mut context = make_context();
+        let inbox = Arc::new(SessionInbox::new(Arc::new(context.session.queue.clone())));
+        let mailbox = UserInputMailbox::new("session".into(), inbox.clone(), Arc::new(|_| {}));
+        let cancel = context.session.turn.cancel_token.as_ref().clone();
+        let ticket = mailbox
+            .attach_external_attempt(cancel.clone(), false)
+            .await
+            .expect("running");
+        context.session.user_input_mailbox = Some(mailbox.clone());
+        let model = Arc::new(LastChunk {
+            resume: tokio::sync::Notify::new(),
+            failed,
+        });
+        context.runtime.llm = model.clone();
+        let mut reason = Box::pin(async {
+            let input = ReasonInput {
+                context,
+                has_tool_calls: false,
+            };
+            if after_response {
+                let outcome = super::run_reason_with_admission(input, Some(&[])).await?;
+                let std::ops::ControlFlow::Continue((_, gate)) = outcome else {
+                    panic!("no input was pending at admission");
+                };
+                Ok(gate)
+            } else {
+                super::run_reason(input).await.map(|_| None)
+            }
+        });
+        assert!(futures::poll!(&mut reason).is_pending());
+        assert!(mailbox.is_model_request_in_flight());
+        let gate = if after_response {
+            model.resume.notify_one();
+            let gate = reason.as_mut().await.expect("model response");
+            assert!(mailbox.is_model_request_in_flight());
+            gate
+        } else {
+            None
+        };
+
+        let input = EnqueueUserInputRequest {
+            session_id: "session".into(),
+            generation: mailbox.generation().into(),
+            command_id: "enqueue".into(),
+            input_id: uuid::Uuid::now_v7().to_string(),
+            content: MessageContent::text("next"),
+            original_draft: "next".into(),
+            plugin_selections: Vec::new(),
+        };
+        mailbox
+            .enqueue_at_tool_boundary(&input)
+            .await
+            .expect("queue");
+        assert!(
+            !cancel.is_cancelled(),
+            "ordinary Steer does not interrupt Reason"
+        );
+        let request = DispatchUserInputsRequest {
+            session_id: input.session_id,
+            generation: input.generation,
+            command_id: "send".into(),
+            input_ids: vec![input.input_id],
+        };
+        let mut send = Box::pin(async {
+            if force {
+                mailbox.dispatch(&request).await
+            } else {
+                mailbox.dispatch_non_interrupting(&request).await
+            }
+        });
+        // 仅 poll 到发送选择已生效。让模型在接纳和移交确认之间返回。
+        assert!(futures::poll!(&mut send).is_pending());
+        assert_eq!(inbox.queue().selected_input_ids().len(), 1);
+        if after_response {
+            drop(gate);
+        } else {
+            model.resume.notify_one();
+            let result = reason.await;
+            if force {
+                assert!(matches!(result, Err(AgentError::Interrupted)));
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+        assert!(!mailbox.is_model_request_in_flight());
+        assert_eq!(cancel.is_cancelled(), force);
+        assert_eq!(mailbox.is_steer_interruption(&ticket), force);
+        send.await.expect("handoff confirmation");
+    }
 }

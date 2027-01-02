@@ -1,10 +1,11 @@
 use super::{
-    workspace_store, AgentStatus, FrozenSnapshotBytes, FrozenState, HashSet, MessageFlags,
-    MessageId, NewSession, NewSessionDraft, PersistedPayload, SessionBinding, SessionResourceError,
-    SessionResourceErrorKind, SessionResourceResult, SqliteConnection, ThreadId, ThreadRowInsert,
-    WorkspaceError, SESSION_BINDING_VERSION,
+    context, workspace_store, AgentStatus, BindingState, FrozenSnapshotBytes, FrozenState, HashSet,
+    MessageFlags, MessageId, NewSession, NewSessionDraft, PersistedPayload, SessionBinding,
+    SessionResourceError, SessionResourceErrorKind, SessionResourceResult, SqliteConnection,
+    ThreadId, ThreadMeta, ThreadRowInsert, WorkspaceError, SESSION_BINDING_VERSION,
 };
 
+use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
 use sqlx::AssertSqlSafe;
 
 pub(in crate::sessions::sqlite_store) fn validate_unbound_legacy_frozen(
@@ -437,4 +438,28 @@ pub(in crate::sessions) async fn refresh_history_derivations(
     .await
     .map_err(|error| super::map_sqlx(&error))?;
     Ok(())
+}
+
+/// 热态与全量历史共用同一事务内的环境、冻结配置和身份验证。
+pub(super) async fn snapshot_header(
+    connection: &mut SqliteConnection,
+    id: &ThreadId,
+) -> SessionResourceResult<(ThreadMeta, BindingState, FrozenState)> {
+    let meta = context::load_meta_on(&mut *connection, id, THREAD_META_COLUMNS)
+        .await
+        .map_err(super::read_failure)?;
+    let parent = meta.parent_thread_id.clone();
+    let binding = match binding_row_state_on(&mut *connection, id).await? {
+        BindingRowState::Bound(binding) => BindingState::Bound(binding),
+        BindingRowState::Absent if parent.is_some() => BindingState::ExternalOrUnregistered,
+        BindingRowState::Absent => BindingState::Missing,
+    };
+    let frozen = match frozen_bytes_on(&mut *connection, id)
+        .await
+        .map_err(super::read_failure)?
+    {
+        Some(bytes) => FrozenState::Present(FrozenSnapshotBytes::new(bytes)),
+        None => FrozenState::LegacyAbsent,
+    };
+    Ok((meta, binding, frozen))
 }

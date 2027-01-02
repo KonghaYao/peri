@@ -299,7 +299,7 @@ impl McpClientPool {
     pub async fn run_initialize(
         pool: Arc<Self>,
         cwd: &Path,
-        claude_home: &Path,
+        plugin_home: &Path,
         status_tx: tokio::sync::watch::Sender<McpInitStatus>,
         oauth_event_callback: Option<Box<dyn Fn(OAuthFlowEvent) + Send + Sync>>,
     ) {
@@ -312,7 +312,7 @@ impl McpClientPool {
         let loaded = match pool.configuration_snapshot.get() {
             Some(snapshot) => super::config::load_merged_config_from_snapshot_with_policy(
                 cwd,
-                claude_home,
+                plugin_home,
                 snapshot,
                 pool.builtin_available
                     .load(std::sync::atomic::Ordering::Acquire),
@@ -322,7 +322,7 @@ impl McpClientPool {
             ),
             None => super::config::load_merged_config_full_with_policy(
                 cwd,
-                claude_home,
+                plugin_home,
                 pool.builtin_available
                     .load(std::sync::atomic::Ordering::Acquire),
                 pool.plugin_sources_available(),
@@ -951,12 +951,12 @@ impl McpClientPool {
     #[cfg(test)]
     pub async fn initialize(
         cwd: &Path,
-        claude_home: &Path,
+        plugin_home: &Path,
         oauth_event_callback: Option<Box<dyn Fn(OAuthFlowEvent) + Send + Sync>>,
     ) -> Arc<Self> {
         let pool = Arc::new(Self::new_pending());
         let (config, plugin_sources) =
-            match super::config::load_merged_config_full(cwd, claude_home) {
+            match super::config::load_merged_config_full(cwd, plugin_home) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     *pool.init_status.write() = McpInitStatus::Failed(error.to_string());

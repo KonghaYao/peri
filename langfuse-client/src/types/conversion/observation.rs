@@ -4,7 +4,7 @@ use super::LangfuseError;
 use super::OtlpSink;
 use crate::types::{EventBody, ObservationBody, SpanBody};
 
-/// span-create → OTLP span；属性顺序：type、公共观测属性、session、status_message。
+/// span-create → OTLP span；属性顺序：type、公共观测属性、session、观测等级与状态。
 pub(super) fn span_create(
     body: &SpanBody,
     timestamp: &str,
@@ -38,13 +38,7 @@ pub(super) fn span_create(
     if let Some(session_id) = body.session_id.as_deref() {
         sink.attr_str("langfuse.session.id", session_id)?;
     }
-    if let Some(message) = body.status_message.as_deref() {
-        sink.attr_str("langfuse.observation.status_message", message)?;
-    }
-    sink.end_span(super::build_status(
-        body.level.as_ref(),
-        body.status_message.as_deref(),
-    ))
+    super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }
 
 /// event-create → OTLP span；没有 end time 与会话属性（与基线一致）。
@@ -78,10 +72,7 @@ pub(super) fn event_create(
             environment: body.environment.as_ref(),
         },
     )?;
-    sink.end_span(super::build_status(
-        body.level.as_ref(),
-        body.status_message.as_deref(),
-    ))
+    super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }
 
 /// observation-create → OTLP span；类型名来自 body 的小写枚举名，缺省名回退到该类型。
@@ -115,17 +106,16 @@ pub(super) fn observation_create(
             environment: body.environment.as_ref(),
         },
     )?;
-    if let Some(model) = body.model.as_deref() {
-        sink.attr_str("langfuse.observation.model.name", model)?;
-    }
-    if let Some(message) = body.status_message.as_deref() {
-        sink.attr_str("langfuse.observation.status_message", message)?;
-    }
+    super::generation::append_model_attrs(
+        sink,
+        body.model.as_deref(),
+        body.model_parameters.as_ref(),
+        body.usage.as_ref(),
+        None,
+    )?;
+    super::generation::append_completion_start(sink, body.completion_start_time.as_deref())?;
     if let Some(session_id) = body.session_id.as_deref() {
         sink.attr_str("langfuse.session.id", session_id)?;
     }
-    sink.end_span(super::build_status(
-        body.level.as_ref(),
-        body.status_message.as_deref(),
-    ))
+    super::end_observation(sink, body.level.as_ref(), body.status_message.as_deref())
 }

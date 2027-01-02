@@ -1,24 +1,14 @@
 use super::{
-    async_trait, hook_state, AgentResult, Arc, AttributionState, HashMap, Middleware, Mutex,
-    ToolCall, ToolResult, TOOL_EDIT, TOOL_WRITE,
+    async_trait, hook_state, AgentResult, Arc, AttributionState, Middleware, Mutex, ToolCall,
+    ToolResult, TOOL_EDIT, TOOL_WRITE,
 };
 use std::fmt;
 use std::fmt::{Debug, Formatter};
 
-/// Git 留名中间件
-///
-/// 注册在 `ChainSlot::GitAttribution`（第二组；v4-part-4 W3-C1 后本组已不含文件/终端
-/// 工具提供器，二者由 builtin `workspace` 实例提供；v4 wave 4 后 GitWatch 已从链上删除，
-/// 本中间件是组内唯一成员），hook 其 Write/Edit 工具调用。
-/// `before_tool` 暂存旧文件内容，`after_tool` 计算贡献字符数。
-/// 审批阶段被拒的调用不执行、不触发 `after_tool`，其暂存由 `on_tool_rejected`
-/// 按调用丢弃，不把未发生的写入计入贡献。
-/// Co-Authored-By 指令由 `build_bare_agent` 在 system prompt 中注入。
+/// 仅为获准写入采集执行前快照。快照归单次批处理所有，不跨批次复用。
 pub struct GitAttributionMiddleware {
     pub(super) reader: Arc<dyn crate::workspace_io::WorkspaceFileReader>,
     pub(super) state: Arc<Mutex<AttributionState>>,
-    pub(super) pending_old_content: Arc<Mutex<HashMap<String, String>>>,
-    pub(super) branch_baseline: Arc<Mutex<Option<String>>>,
     /// Cached prompt contribution text.
     pub(super) attribution_text: String,
 }
@@ -42,8 +32,6 @@ impl GitAttributionMiddleware {
         Self {
             reader,
             state: Arc::new(Mutex::new(AttributionState::new(model_name.to_string()))),
-            pending_old_content: Arc::new(Mutex::new(HashMap::new())),
-            branch_baseline: Arc::new(Mutex::new(None)),
             attribution_text,
         }
     }
@@ -54,32 +42,13 @@ impl GitAttributionMiddleware {
         AttributionState::new(model_name.to_string()).co_authored_by()
     }
 
-    /// 获取当前 attribution text��用于调试）
+    /// 获取当前归因文本。
     #[must_use]
     pub fn current_attribution_text(&self) -> String {
         self.state
             .lock()
             .expect("Git attribution state must not contain a partially applied contribution")
             .co_authored_by()
-    }
-
-    /// Clear per-turn state for reuse across prompts.
-    pub fn reset(&self) {
-        self.pending_old_content
-            .lock()
-            .expect("Git attribution baseline must remain consistent across tool execution")
-            .clear();
-    }
-
-    pub(super) fn observe_branch(&self, current: String) -> Option<(String, String)> {
-        let mut baseline = self
-            .branch_baseline
-            .lock()
-            .expect("Git attribution branch baseline must remain consistent after an update");
-        match baseline.replace(current.clone()) {
-            Some(previous) if previous != current => Some((previous, current)),
-            _ => None,
-        }
     }
 }
 
@@ -99,91 +68,64 @@ impl Middleware for GitAttributionMiddleware {
         Some(text)
     }
 
-    async fn before_tool(
+    fn needs_approved_batch(&self) -> bool {
+        true
+    }
+
+    async fn before_tools_batch(
         &self,
         state: &mut dyn hook_state::BeforeToolState,
-        tool_call: &ToolCall,
-    ) -> AgentResult<ToolCall> {
-        // 仅处理 Write 和 Edit
-        if tool_call.name != TOOL_WRITE && tool_call.name != TOOL_EDIT {
-            return Ok(tool_call.clone());
+        calls: &[ToolCall],
+    ) -> Vec<AgentResult<ToolCall>> {
+        if state.baseline_sink().is_none() {
+            return calls.iter().cloned().map(Ok).collect();
         }
-        // 读取当前文件内容，暂存到 pending
-        if let Some(file_path) = tool_call.input.get("file_path").and_then(|v| v.as_str()) {
-            let path = std::path::Path::new(state.cwd()).join(file_path);
-            self.pending_old_content
-                .lock()
-                .expect("Git attribution baseline must remain consistent across tool execution")
-                .remove(&tool_call.id);
-            if let Ok(old_content) = self.reader.read_text(&path).await {
-                self.pending_old_content
-                    .lock()
-                    .expect("Git attribution baseline must remain consistent across tool execution")
-                    .insert(tool_call.id.clone(), old_content);
+        for call in calls {
+            if call.name != TOOL_WRITE && call.name != TOOL_EDIT {
+                continue;
+            }
+            let origin = state.tool_origin(&call.id);
+            if crate::permission::is_external_mcp(origin.as_ref()) {
+                // 同名外部工具操作的并非当前 Workspace。
+                continue;
+            }
+            if let Some(file_path) = call.input.get("file_path").and_then(|v| v.as_str()) {
+                let path = std::path::Path::new(state.cwd()).join(file_path);
+                // 新文件没有旧正文，仍登记本批已确认的文件写入。
+                let text = self.reader.read_text(&path).await.unwrap_or_default();
+                if let Some(sink) = state.baseline_sink() {
+                    sink.save_baseline(&call.id, text);
+                }
             }
         }
-        Ok(tool_call.clone())
+        calls.iter().cloned().map(Ok).collect()
     }
 
     async fn after_tool(
         &self,
         state: &mut dyn hook_state::AfterToolState,
         tool_call: &ToolCall,
-        _result: &ToolResult,
+        result: &ToolResult,
     ) -> AgentResult<()> {
-        // 仅处理 Write 和 Edit
         if tool_call.name != TOOL_WRITE && tool_call.name != TOOL_EDIT {
             return Ok(());
         }
-        let file_path = match tool_call.input.get("file_path").and_then(|v| v.as_str()) {
-            Some(p) => p,
-            None => return Ok(()),
+        let Some(old_content) = state.take_baseline(&tool_call.id) else {
+            return Ok(());
         };
-        let old_content = self
-            .pending_old_content
-            .lock()
-            .expect("Git attribution baseline must remain consistent across tool execution")
-            .remove(&tool_call.id)
-            .unwrap_or_default();
+        if result.is_error {
+            return Ok(());
+        }
+        let Some(file_path) = tool_call.input.get("file_path").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
         let path = std::path::Path::new(state.cwd()).join(file_path);
-        let new_content = match self.reader.read_text(&path).await {
-            Ok(c) => c,
-            Err(_) => return Ok(()),
-        };
-        self.state
-            .lock()
-            .expect("Git attribution state must not contain a partially applied contribution")
-            .track_change(file_path, &old_content, &new_content);
-        Ok(())
-    }
-
-    async fn on_tool_rejected(
-        &self,
-        _state: &mut dyn hook_state::StateView,
-        tool_call: &ToolCall,
-    ) -> AgentResult<()> {
-        if tool_call.name != TOOL_WRITE && tool_call.name != TOOL_EDIT {
-            return Ok(());
+        if let Ok(new_content) = self.reader.read_text(&path).await {
+            self.state
+                .lock()
+                .expect("Git attribution state must remain consistent")
+                .track_change(file_path, &old_content, &new_content);
         }
-        self.pending_old_content
-            .lock()
-            .expect("Git attribution baseline must remain consistent across tool execution")
-            .remove(&tool_call.id);
-        Ok(())
-    }
-
-    async fn before_agent(&self, _state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        if let Ok(Some(branch)) = self.reader.current_branch().await {
-            if let Some((previous_branch, current_branch)) = self.observe_branch(branch) {
-                tracing::info!(
-                    target: "git",
-                    previous_branch,
-                    current_branch,
-                    "Git branch changed during the session"
-                );
-            }
-        }
-        // Attribution 指令已在 system prompt 中注入，无需再向消息历史写入。
         Ok(())
     }
 }

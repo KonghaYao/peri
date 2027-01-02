@@ -3,12 +3,13 @@
 //! 规则（设计 §配置面接入）：
 //! - 合并：global 与 workspace 逐 key 覆盖（workspace 同名键胜出），显式 false 可
 //!   关闭 global 的 true；差异提取与 MetaHarness 同款（见 `app::AppConfig`）。
-//! - 校验：键必须在注册表内；未知键在解析后剔除并 warn，不进入本投影。
+//! - 校验：键必须在注册表内；已退役历史键静默剔除，真正未知键在解析后剔除并 warn，
+//!   都不进入本投影。
 //! - 投影：由**合并后 settings** 派生；未覆盖与未知 id 一律 false。
 //!
 //! 类型 [`BetaFlags`] 定义在契约 crate（`peri-acp-types`）：它同时是会话冻结载体
-//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。ACP 注册表仅含
-//! `async-compact-v1`。[`is_known`] 另外接受 TUI 本地键（`history-window-v1`、
+//! （`FrozenContext`）的成员，消费方不重新解析 flag 语义。
+//! [`is_known`] 另外接受 TUI 本地键（`history-window-v1`、
 //! `history-v2`）。
 
 use crate::app::PeriConfig;
@@ -29,6 +30,12 @@ pub const HISTORY_V2: &str = "history-v2";
 #[must_use]
 pub fn is_known(id: &str) -> bool {
     id == HISTORY_WINDOW_V1 || id == HISTORY_V2 || peri_acp_types::beta_flags::find(id).is_some()
+}
+
+/// 是否是已退役的 beta 历史 id（旧配置残留按无操作静默剔除，不告警）。
+#[must_use]
+pub fn is_retired(id: &str) -> bool {
+    peri_acp_types::beta_flags::is_retired(id)
 }
 
 /// 由合并后 settings 派生有效值，并标注每个覆盖的**来源层**（诊断用）。

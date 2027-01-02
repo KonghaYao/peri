@@ -265,7 +265,7 @@ fn builtin_direct_bridges() -> Vec<Arc<dyn BaseTool>> {
 /// 真实装配面 direct 工具集：14 Core + 3 Meta（其中 2 web + 1 artifact 由 builtin
 /// 实例的 MCP 桥提供）。
 ///
-/// 与 ToolSearchMiddleware.before_agent 的声明段数据源同构（shared_tools 中
+/// 与 ToolSearchMiddleware.before_reason_catalog 的声明段数据源同构（shared_tools 中
 /// is_direct() = true 的工具；Meta 三件套与 Core 由同一装配面注册）。各工具
 /// 使用真实构造器，保证声明模板即线上模板。
 ///

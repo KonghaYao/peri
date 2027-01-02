@@ -57,7 +57,7 @@ async fn each_session_resolves_against_its_own_catalog() {
     for catalog in [&first, &second] {
         let middleware = ToolSearchMiddleware::new(Arc::clone(&shared), Arc::clone(catalog));
         middleware
-            .before_agent(&mut LocalToolsState::new(Arc::clone(catalog)))
+            .before_reason_catalog(&mut LocalToolsState::new(Arc::clone(catalog)))
             .await
             .unwrap();
     }

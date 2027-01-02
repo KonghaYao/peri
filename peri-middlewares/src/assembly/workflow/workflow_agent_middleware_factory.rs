@@ -134,8 +134,8 @@ pub(super) fn build_workflow_middlewares(
         }
     }
 
-    // [v2] CompactMiddleware 已移除——Workflow agent 的自动 compact 由 v2
-    // stages/compact.rs 统一接管（run_react_loop 在每轮开头调 compact_v2::run_compact）。
+    // [v2] CompactMiddleware 已移除——Workflow agent 的 Async Compact 由 v2
+    // stages/compact.rs 在执行循环的 Compact 阶段统一调度。
 
     middlewares
 }
@@ -266,7 +266,7 @@ impl WorkflowAgentMiddlewareFactory {
     ///
     /// W4b（F4/J5）：**本地扫描已删除**——两个技能工具在调用时直接读会话级
     /// MCP skill registry 的当前投影（`registry` 形参；workflow agent 与主链
-    /// 消费同一份目录，不再只看 project-level，也不再经过 before_agent 快照）。
+    /// 消费同一份目录，不再只看 project-level，也不再经过 before_reason_catalog 快照）。
     pub(super) fn workflow_tools(
         _cwd: &str,
         disabled: &std::collections::HashSet<String>,

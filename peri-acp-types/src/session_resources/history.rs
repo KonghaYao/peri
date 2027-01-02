@@ -19,7 +19,7 @@ use crate::thread::ThreadMeta;
 /// 执行关键的有效视图：恢复后真正要跑的那一份上下文。
 ///
 /// 与 [`super::SessionSnapshot`] 的差别只在**范围**，不在一致性要求：两者都是一次一致读取。
-/// 被 Full/Smart compact 排除的 own 条目**不在这里返回**——它们仍存在于存储中，
+/// 被压缩提交排除的 own 条目**不在这里返回**——它们仍存在于存储中，
 /// 完整历史（含已排除正文）是另一条接口，见 [`super::SessionResources::load_session_history`]。
 ///
 /// 排除与投影判定属于存储事实，由后端在读取时给出：调用方直接消费这里的集合语义，

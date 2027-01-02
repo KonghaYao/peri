@@ -1,18 +1,18 @@
 //! `SessionDataPort` 的 SQLite 接线；数据面主体文件只保留类型、模块装配与测试挂载。
 
 use super::{
-    async_trait, binding_row_state_on, compaction, context, frozen_bytes_on, frozen_state_on,
-    machine_id_on, projection_json, recovery_scope_statement_with, session_rows,
-    strict_thread_root_on, thread_root_on, ActiveSessionSnapshot, AgentStatus, Arc,
-    BindingRowState, BindingState, ChildResumeRecord, ChildSnapshot, CloseSettlement,
-    CompactionChange, ForkSnapshot, FrozenSnapshotBytes, FrozenState, HashMap, HistoryCursor,
-    HistoryForwardCursor, HistoryPage, HistoryPageBounds, HistorySegment, MessageFlags, MessageId,
-    MqCancelOutcome, MqEnqueueOutcome, MqEntry, MqFilter, MqInput, MqReceiveOutcome,
-    MqReceiveSelection, NewSession, NewSessionDraft, Ordering, PersistedPayload,
-    PersistenceRecovery, ResolvedWorkspace, RewindBoundary, RewindCandidate, RewindOutcome,
-    ScopedThreadPage, ScopedThreadQuery, SessionBinding, SessionDataPort, SessionMetaPatch,
-    SessionResourceResult, SessionSnapshot, SqliteSessionData, TerminalSettlementOutcome, ThreadId,
-    ThreadMeta, ThreadRootFailure, TrustedSystemReminder, WorkState,
+    async_trait, binding_row_state_on, compaction, context, frozen_state_on, machine_id_on,
+    projection_json, recovery_scope_statement_with, session_rows, strict_thread_root_on,
+    thread_root_on, ActiveSessionSnapshot, AgentStatus, Arc, BindingRowState, BindingState,
+    ChildResumeRecord, ChildSnapshot, CloseSettlement, CompactionChange, ForkSnapshot,
+    FrozenSnapshotBytes, FrozenState, HashMap, HistoryCursor, HistoryForwardCursor, HistoryPage,
+    HistoryPageBounds, HistorySegment, MessageFlags, MessageId, MqCancelOutcome, MqEnqueueOutcome,
+    MqEntry, MqFilter, MqInput, MqReceiveOutcome, MqReceiveSelection, NewSession, NewSessionDraft,
+    Ordering, PersistedPayload, PersistenceRecovery, ResolvedWorkspace, RewindBoundary,
+    RewindCandidate, RewindOutcome, ScopedThreadPage, ScopedThreadQuery, SessionBinding,
+    SessionDataPort, SessionMetaPatch, SessionResourceResult, SessionSnapshot, SqliteSessionData,
+    TerminalSettlementOutcome, ThreadId, ThreadMeta, ThreadRootFailure, TrustedSystemReminder,
+    WorkState,
 };
 use peri_acp_types::session_resources::history::TranscriptRestoreState;
 
@@ -22,10 +22,6 @@ use crate::sessions::sqlite_store::row_mapping::THREAD_META_COLUMNS;
 impl SessionDataPort for SqliteSessionData {
     fn local_dispatch_namespace(&self) -> Option<&std::path::Path> {
         (!self.database.is_read_only()).then_some(self.database.db_path.as_path())
-    }
-
-    fn compact_slots(&self) -> Option<&dyn peri_acp_types::session_resources::CompactSlotWriter> {
-        Some(self)
     }
 
     fn oauth_credentials_for_workspace(
@@ -126,22 +122,7 @@ impl SessionDataPort for SqliteSessionData {
         let mut tx = sqlx::Connection::begin(&mut *connection)
             .await
             .map_err(|error| super::map_sqlx(&error))?;
-        let meta = context::load_meta_on(&mut tx, id, THREAD_META_COLUMNS)
-            .await
-            .map_err(super::read_failure)?;
-        let parent = meta.parent_thread_id.clone();
-        let binding = match binding_row_state_on(&mut tx, id).await? {
-            BindingRowState::Bound(binding) => BindingState::Bound(binding),
-            BindingRowState::Absent if parent.is_some() => BindingState::ExternalOrUnregistered,
-            BindingRowState::Absent => BindingState::Missing,
-        };
-        let frozen = match frozen_bytes_on(&mut tx, id)
-            .await
-            .map_err(super::read_failure)?
-        {
-            Some(bytes) => FrozenState::Present(FrozenSnapshotBytes::new(bytes)),
-            None => FrozenState::LegacyAbsent,
-        };
+        let (meta, binding, frozen) = super::helpers::snapshot_header(&mut tx, id).await?;
         let payloads = context::load_payloads_on(&mut tx, id)
             .await
             .map_err(super::read_failure)?;
@@ -177,29 +158,19 @@ impl SessionDataPort for SqliteSessionData {
         let mut tx = sqlx::Connection::begin(&mut *connection)
             .await
             .map_err(|error| super::map_sqlx(&error))?;
-        let meta = context::load_meta_on(&mut tx, id, THREAD_META_COLUMNS)
-            .await
-            .map_err(super::read_failure)?;
-        let parent = meta.parent_thread_id.clone();
-        let binding = match binding_row_state_on(&mut tx, id).await? {
-            BindingRowState::Bound(binding) => BindingState::Bound(binding),
-            BindingRowState::Absent if parent.is_some() => BindingState::ExternalOrUnregistered,
-            BindingRowState::Absent => BindingState::Missing,
-        };
-        let frozen = match frozen_bytes_on(&mut tx, id)
-            .await
-            .map_err(super::read_failure)?
-        {
-            Some(bytes) => FrozenState::Present(FrozenSnapshotBytes::new(bytes)),
-            None => FrozenState::LegacyAbsent,
-        };
-        let payloads = context::load_active_payloads_on(&mut tx, id)
+        let (meta, binding, frozen) = super::helpers::snapshot_header(&mut tx, id).await?;
+        let mut payloads = context::load_active_payloads_on(&mut tx, id)
             .await
             .map_err(super::read_failure)?;
         let state = context::load_transcript_restore_state_on(&mut tx, id, THREAD_META_COLUMNS)
             .await
             .map_err(super::read_failure)?;
         tx.commit().await.map_err(|error| super::map_sqlx(&error))?;
+        peri_acp_types::store::history::restore_compact_order_read(
+            &mut payloads,
+            &state.own_flags,
+            PersistedPayload::id,
+        );
         Ok(ActiveSessionSnapshot {
             meta,
             binding,
@@ -753,7 +724,14 @@ impl SessionDataPort for SqliteSessionData {
         id: &ThreadId,
         change: &CompactionChange,
     ) -> SessionResourceResult<()> {
-        let mut tx = self.begin_compaction(id).await?;
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        self.require_session(&mut tx, id).await?;
         compaction::commit_compaction_lifecycle_on(&mut tx, id, change)
             .await
             .map_err(super::write_failure)?;
@@ -855,6 +833,14 @@ impl SessionDataPort for SqliteSessionData {
         session_rows::write_work_state(&self.database.pool, id, state)
             .await
             .map_err(super::write_failure)
+    }
+
+    async fn stop_work_for_inputs(
+        &self,
+        id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        self.stop_work_for_inputs_mq(id, inputs).await
     }
 
     async fn try_begin_automatic_work(&self, id: &ThreadId) -> SessionResourceResult<bool> {

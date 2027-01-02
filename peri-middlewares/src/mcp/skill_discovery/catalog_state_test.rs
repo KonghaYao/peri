@@ -59,14 +59,12 @@ async fn assert_failed_catalog(registry: Arc<McpSkillRegistry>) {
     ));
     assert!(!registry.discovery_in_progress());
     let discover = DiscoverSkillsTool::new(Some(registry.clone()));
-    let error = discover
+    let output = discover
         .invoke(serde_json::json!({}), ToolContext::new(&[], "."))
         .await
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("Reconnect the failed provider to reload the catalog"));
-    assert!(!error.to_string().contains("initializing"));
+        .expect("empty failed catalog must not hard-reject discovery");
+    assert_eq!(output, "[]");
+    assert!(!output.contains("initializing"));
     let skill = SkillTool::new(Some(registry));
     let error = skill
         .invoke(
@@ -75,9 +73,15 @@ async fn assert_failed_catalog(registry: Arc<McpSkillRegistry>) {
         )
         .await
         .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("Reconnect the failed provider to reload the catalog"));
+    assert!(
+        error.to_string().contains("not found"),
+        "unexpected: {error}"
+    );
+    assert!(
+        error.to_string().contains("could not be read"),
+        "not-found 应附带目录失败提示: {error}"
+    );
+    assert!(!error.to_string().contains("initializing"));
 }
 
 /// [回归测试] L2：成功空清单与读取失败必须有不同的模型可见结果。
@@ -366,9 +370,9 @@ async fn cancelled_skills_list_does_not_publish_ready_empty() {
     assert!(registry.discovery_state("srv").is_none());
 }
 
-/// [回归测试] 一个来源失败不能掩盖其他来源；失败只补模型摘要告警。
+/// [回归测试] 一个来源失败不能掩盖其他来源；有可用技能/摘要时不注入阻塞告警。
 #[tokio::test]
-async fn failed_provider_keeps_healthy_catalog_and_warns_in_summary() {
+async fn failed_provider_keeps_healthy_catalog_without_blocking_summary() {
     let registry =
         discover_response(serde_json::json!({"error": {"code": -32603, "message": "unavailable"}}))
             .await;
@@ -401,7 +405,7 @@ async fn failed_provider_keeps_healthy_catalog_and_warns_in_summary() {
         .with_frozen_summary("FROZEN CATALOG".into());
     let summary =
         peri_agent::middleware::r#trait::Middleware::prompt_contribution(&middleware).unwrap();
-    assert!(summary.starts_with("FROZEN CATALOG"));
-    assert!(summary.contains("catalog may be incomplete"));
+    assert_eq!(summary, "FROZEN CATALOG");
+    assert!(!summary.contains("catalog may be incomplete"));
     assert!(!summary.contains("unavailable"));
 }

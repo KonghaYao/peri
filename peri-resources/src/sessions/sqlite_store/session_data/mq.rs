@@ -48,7 +48,7 @@ const INSERT_TERMINAL_RESULT_MQ_SQL: &str = "INSERT INTO thread_mq
 ///
 /// 结果投递回 child 自己时由调用方跳过，避免把刚写的终态重新提升为 `working`。
 const PROMOTE_RECEIVER_ON_TERMINAL_SQL: &str = "UPDATE threads SET work_state = 'working'
-    WHERE id = ?1 AND work_state = 'idle' AND agent_status = 'active'
+    WHERE id = ?1 AND work_state IN ('idle', 'stopped') AND agent_status = 'active'
       AND EXISTS (SELECT 1 FROM thread_mq WHERE thread_id = ?1 AND id = ?2)
       AND EXISTS (SELECT 1 FROM threads WHERE id = ?3 AND agent_status = 'active')";
 
@@ -76,7 +76,7 @@ impl SqliteSessionData {
         let policy = crate::sessions::mq_rows::policy_json(&input.policy);
         let kind = crate::sessions::mq_rows::kind_token(input.kind)?;
         let source = crate::sessions::mq_rows::source_token(&input.source)?;
-        let ensures_processing = input.policy.ensures_processing();
+        let ensures_processing = crate::sessions::mq_rows::grants_work(&input);
         let message_id = input.id.as_uuid().to_string();
         let incoming = RawMqRow {
             id: &message_id,
@@ -98,10 +98,7 @@ impl SqliteSessionData {
         // （本机写入由 `BEGIN IMMEDIATE` 串行化，跨进程的竞争者也被同一把锁挡住）。
         // 这时不重试出新行，而是回到事实判定。
         if let Some(outcome) = self.mq_enqueue_fact(&mut tx, thread_id, &incoming).await? {
-            // 已移交历史的消息不再要求继续工作：重复接纳不能把它重新提升为 working。
-            let pending = outcome.disposition != MqEnqueueDisposition::AlreadyHandedOff;
-            self.maintain_work_intent_on_accept(&mut tx, thread_id, ensures_processing && pending)
-                .await?;
+            // 重投只核对旧事实，不再授予运行资格。
             tx.commit()
                 .await
                 .map_err(|_| super::commit_failure(Some(thread_id.clone())))?;
@@ -143,11 +140,7 @@ impl SqliteSessionData {
         Ok(outcome)
     }
 
-    /// 接纳维护目标工作意图：只有 `EnsureProcessing` 授予执行资格，且只把 `idle`
-    /// 提升为 `working`——`stopped` 不被被动回调解除（设计 §5.2）。
-    ///
-    /// 终态 thread 不参与提升：它的 `working` 只是旧执行残留，迟到的接纳不能再把它
-    /// 变成「待续跑」；显式 resume 走认领写入，不经过这里。
+    /// 首次接纳授予独立资格，终态 thread 仍需显式恢复。
     async fn maintain_work_intent_on_accept(
         &self,
         connection: &mut SqliteConnection,
@@ -159,13 +152,42 @@ impl SqliteSessionData {
         }
         sqlx::query(
             "UPDATE threads SET work_state = 'working'
-             WHERE id = ?1 AND work_state = 'idle' AND agent_status = 'active'",
+             WHERE id = ?1 AND work_state IN ('idle', 'stopped') AND agent_status = 'active'",
         )
         .bind(thread_id.as_str())
         .execute(&mut *connection)
         .await
         .map_err(|error| super::map_sqlx(&error))?;
         Ok(())
+    }
+
+    pub(super) async fn stop_work_for_inputs_mq(
+        &self,
+        thread_id: &ThreadId,
+        inputs: &[MessageId],
+    ) -> SessionResourceResult<()> {
+        self.writable()?;
+        let mut tx = self
+            .database
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        self.require_session(&mut tx, thread_id).await?;
+        let state = if pending_ensures_processing(&mut tx, thread_id, inputs).await? {
+            "working"
+        } else {
+            "stopped"
+        };
+        sqlx::query("UPDATE threads SET work_state = ?1 WHERE id = ?2 AND agent_status = 'active'")
+            .bind(state)
+            .bind(thread_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| super::map_sqlx(&error))?;
+        tx.commit()
+            .await
+            .map_err(|_| super::commit_failure(Some(thread_id.clone())))
     }
 
     /// turn 收尾：没有待处理的 `EnsureProcessing` 条目才把 `working` 收敛为 `idle`。
@@ -184,7 +206,7 @@ impl SqliteSessionData {
             .await
             .map_err(|error| super::map_sqlx(&error))?;
         self.require_session(&mut tx, thread_id).await?;
-        if pending_ensures_processing(&mut tx, thread_id).await? {
+        if pending_ensures_processing(&mut tx, thread_id, &[]).await? {
             tx.commit()
                 .await
                 .map_err(|_| super::commit_failure(Some(thread_id.clone())))?;
@@ -220,7 +242,7 @@ impl SqliteSessionData {
             }
             // 用户 prompt 的稳定 ID 由幂等键派生：只有正文一致才是同一次提交的重试。
             // 其它来源沿用「已移交即忽略」的既有语义。
-            if crate::sessions::mq_rows::same_id_requires_same_content(
+            if crate::sessions::mq_rows::same_id_requires_same_content_tokens(
                 incoming.kind,
                 incoming.source,
             ) && !crate::sessions::mq_rows::same_payload(&content, incoming.payload_json)
@@ -247,10 +269,15 @@ impl SqliteSessionData {
             ));
         }
         // 逐列比对**已序列化的形态**：两边的 token 由同一份序列化派生，文本相等即值相等。
+        // 仅 prompt+user_input 要求正文全等；其它来源复用旧 ID 时保留既有待发行。
+        let strict = crate::sessions::mq_rows::same_id_requires_same_content_tokens(
+            incoming.kind,
+            incoming.source,
+        );
         let same = row.3 == incoming.kind
             && row.4 == incoming.source
             && row.5 == incoming.policy_json
-            && crate::sessions::mq_rows::same_payload(&row.6, incoming.payload_json)
+            && (!strict || crate::sessions::mq_rows::same_payload(&row.6, incoming.payload_json))
             && row.7.as_deref() == incoming.original_draft;
         if !same {
             return Err(crate::sessions::failure::conflict(
@@ -482,13 +509,16 @@ impl SqliteSessionData {
                 match message_fact(&mut *connection, &message_id).await? {
                     Some((owner, content)) => {
                         if owner == thread_id.as_str()
-                            && crate::sessions::mq_rows::same_payload(
+                            && (!crate::sessions::mq_rows::same_id_requires_same_content(
+                                entry.kind,
+                                &entry.source,
+                            ) || crate::sessions::mq_rows::same_payload(
                                 &content,
                                 &crate::sessions::mq_rows::payload_json(
                                     &entry.payload,
                                     &entry.plugin_selections,
                                 )?,
-                            )
+                            ))
                         {
                             MqReceiveStatus::AlreadyPresent
                         } else {
@@ -578,27 +608,38 @@ impl SqliteSessionData {
             .await
             .map_err(|error| super::map_sqlx(&error))?;
         self.require_session(&mut tx, child).await?;
-        // 幂等判据是「这次结算是否已落地」，不是「状态是否相同」：同状态但不同
-        // 正文的 panic 兜底重放也必须被吞掉。判定与写入同在本次 `BEGIN IMMEDIATE`
-        // 内，ID 只按主键等值查询（`thread_mq.id` / `messages.message_id`）。
         let message_id = input.id.as_uuid().to_string();
         let current = stored_agent_status(&mut tx, child).await?;
-        if current.is_terminal() && settlement_landed(&mut tx, target, &message_id).await? {
-            // 结算已落地，但这条 child 可能是经只写 `agent_status` 的旧路径收尾的：
-            // 收敛残留的 `working`，幂等重放不会把它留成待续跑。
+        if target != child {
+            self.require_session(&mut tx, target).await?;
+        }
+        if current.is_terminal() {
+            if let Some((owner, _)) = message_fact(&mut tx, &message_id).await? {
+                if owner != target.as_str() {
+                    return Err(crate::sessions::failure::conflict(
+                        "message id already belongs to another thread's history",
+                    ));
+                }
+            }
+            if let Some(row) = mq_row_by_id(&mut tx, &message_id).await? {
+                if row.0 != target.as_str() {
+                    return Err(crate::sessions::failure::conflict(
+                        "message id already belongs to another thread",
+                    ));
+                }
+            }
+            // 已终态 child 的重复/变化结算（含 panic 兜底）是成功 no-op：不覆盖终态、
+            // 不追加结果行，只收敛残留工作意图。跨 thread 的结果 ID 冲突仍如实拒绝。
             converge_terminal_work_state(&mut tx, child, current).await?;
             tx.commit()
                 .await
                 .map_err(|_| super::commit_failure(Some(child.clone())))?;
-            return Ok(settled_without_write(input));
-        }
-        if target != child {
-            self.require_session(&mut tx, target).await?;
+            return Ok(crate::sessions::mq_rows::settled_without_write(input));
         }
         let payload =
             crate::sessions::mq_rows::payload_json(&input.payload, &input.plugin_selections)?;
         let policy = crate::sessions::mq_rows::policy_json(&input.policy);
-        let ensures_processing = input.policy.ensures_processing();
+        let ensures_processing = crate::sessions::mq_rows::grants_work(&input);
         let kind = crate::sessions::mq_rows::kind_token(input.kind)?;
         let source = crate::sessions::mq_rows::source_token(&input.source)?;
         let enqueued_at = crate::sessions::mq_rows::enqueued_at_now();
@@ -628,26 +669,25 @@ impl SqliteSessionData {
             .await
             .map_err(|error| super::map_sqlx(&error))?;
         let outcome = if inserted.rows_affected() == 1 {
-            Some(MqEnqueueOutcome {
+            MqEnqueueOutcome {
                 disposition: MqEnqueueDisposition::Inserted,
                 entry: crate::sessions::mq_rows::decode_entry(incoming)?,
-            })
+            }
         } else {
             // 0 行不是成功：先按既有事实归类。跨 thread 冲突在这里返回；同 ID 已落地
-            // 返回 `AlreadyHandedOff`/`Existing`；都没有且 child 已终态则本次是 no-op。
-            let fact = self.mq_enqueue_fact(&mut tx, target, &incoming).await?;
-            if fact.is_none() && !current.is_terminal() {
-                // 批前快照为 active 且没有任何结果事实，条件插入仍 0 行：状态不可解释，
-                // 不能把未写入报告成成功。
-                return Err(crate::sessions::failure::conflict(
-                    "child terminal settlement lost its active row",
-                ));
+            // 返回 `AlreadyHandedOff`/`Existing`；都没有说明状态不可解释。
+            match self.mq_enqueue_fact(&mut tx, target, &incoming).await? {
+                Some(fact) => fact,
+                None => {
+                    return Err(crate::sessions::failure::conflict(
+                        "child terminal settlement lost its active row",
+                    ));
+                }
             }
-            fact
         };
-        // 只有本次仍能把 child 从 `active` 写成终态时才继续；已终态的结算只收敛残留
-        // 工作意图。提升在终态之前，且只认目标 MQ 里仍存在的本次结果行（设计 §5.3）。
-        if !current.is_terminal() {
+        // 只有本次仍能把 child 从 `active` 写成终态时才继续；提升在终态之前，且只认
+        // 目标 MQ 里仍存在的本次结果行（设计 §5.3）。
+        if inserted.rows_affected() == 1 {
             if ensures_processing && target != child {
                 sqlx::query(PROMOTE_RECEIVER_ON_TERMINAL_SQL)
                     .bind(target.as_str())
@@ -672,14 +712,11 @@ impl SqliteSessionData {
                     "child terminal settlement lost its active row",
                 ));
             }
-        } else {
-            // 终态先提交、工作意图后到：收敛残留的 `working`，不覆盖终态也不新增结果行。
-            converge_terminal_work_state(&mut tx, child, current).await?;
         }
         tx.commit()
             .await
             .map_err(|_| super::commit_failure(Some(child.clone())))?;
-        Ok(outcome.unwrap_or_else(|| settled_without_write(input)))
+        Ok(outcome)
     }
 
     /// 无结果终态：`BEGIN IMMEDIATE` 内一次条件更新 `agent_status` 与 `work_state`。
@@ -835,14 +872,19 @@ async fn mq_row_by_id(
 async fn pending_ensures_processing(
     connection: &mut SqliteConnection,
     thread_id: &ThreadId,
+    stopped: &[MessageId],
 ) -> SessionResourceResult<bool> {
-    let rows: Vec<(String,)> = sqlx::query_as(SELECT_THREAD_MQ_POLICIES_SQL)
+    let rows: Vec<(String, String)> = sqlx::query_as(SELECT_THREAD_MQ_POLICIES_SQL)
         .bind(thread_id.as_str())
         .fetch_all(&mut *connection)
         .await
         .map_err(|error| super::map_sqlx(&error))?;
-    for (policy_json,) in &rows {
-        if crate::sessions::mq_rows::policy_ensures_processing(policy_json)? {
+    let stopped: std::collections::HashSet<_> =
+        stopped.iter().map(|id| id.as_uuid().to_string()).collect();
+    for (id, policy_json) in &rows {
+        if !stopped.contains(id)
+            && crate::sessions::mq_rows::policy_ensures_processing(policy_json)?
+        {
             return Ok(true);
         }
     }
@@ -876,42 +918,6 @@ async fn stored_agent_status(
     status
         .parse()
         .map_err(|_| crate::sessions::failure::corrupt("stored agent status is not readable"))
-}
-
-/// 按稳定消息 ID 判断这次结算是否已经落在目标 thread：MQ 行或历史行恰好一处成立。
-///
-/// 只做主键等值查询，不扫描；调用方必须已在同一事务内。
-async fn settlement_landed(
-    connection: &mut SqliteConnection,
-    target: &ThreadId,
-    message_id: &str,
-) -> SessionResourceResult<bool> {
-    if mq_row_by_id(&mut *connection, message_id)
-        .await?
-        .is_some_and(|row| row.0 == target.as_str())
-    {
-        return Ok(true);
-    }
-    Ok(message_fact(&mut *connection, message_id)
-        .await?
-        .is_some_and(|(owner, _)| owner == target.as_str()))
-}
-
-/// 另一个终态已经写下时的成功结果：本次没有写入任何行，entry 只是请求投影。
-fn settled_without_write(input: MqInput) -> MqEnqueueOutcome {
-    MqEnqueueOutcome {
-        disposition: MqEnqueueDisposition::Existing,
-        entry: MqEntry {
-            id: input.id,
-            enqueued_at: crate::sessions::mq_rows::enqueued_at_now(),
-            kind: input.kind,
-            source: input.source,
-            payload: input.payload,
-            policy: input.policy,
-            original_draft: input.original_draft,
-            plugin_selections: input.plugin_selections,
-        },
-    }
 }
 
 /// 终态已提交时收敛残留的 `working`：同一事务内只改工作意图，不改写终态、不写 MQ。

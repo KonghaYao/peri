@@ -286,6 +286,10 @@ pub trait GoalController: Send + Sync {
     /// 默认 no-op 保持第三方/测试控制器兼容。
     async fn acknowledge_recovery(&self) {}
 
+    /// 模型明确拒绝继续时，停止 Active goal 的恢复周期，保留目标及其状态。
+    /// 自行安排周期恢复的控制器需覆盖本方法。
+    fn stop_active_recovery(&self) {}
+
     /// 一次可恢复的终态错误结束了当前 turn，但 goal 仍为 Active。
     ///
     /// `reason` 是稳定的短标签（如 `model_error` / `compact_failed`），

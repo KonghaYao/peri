@@ -9,13 +9,9 @@
 
 use std::sync::Arc;
 
-#[path = "hook_groups.rs"]
-mod hook_groups;
-
 use parking_lot::RwLock;
 use peri_acp_types::command::command_route::RouteEntry;
 use peri_acp_types::cron::CronSchedulerPort;
-use peri_acp_types::hooks::{RegisteredHook, SettingsHooksPort};
 use peri_acp_types::mcp::McpSubscriptionPort;
 use peri_acp_types::permission::SharedPermissionMode;
 use peri_acp_types::plugin::{PluginLoadResult, PluginManagerPort};
@@ -37,12 +33,7 @@ pub(crate) use host_capabilities::discover_prepared_plugins;
 
 pub use host_capabilities::PreparedPlugins;
 
-pub(super) use host_capabilities::build_session_end_task;
 pub use host_capabilities::HostAssemblyInput;
-
-/// 组装 settings hook 组（实现见 `host/hook_groups.rs`：plugin → global →
-/// project → local，顺序即迁移前 TUI/print/stdio 三处一致的既有顺序）。
-pub use hook_groups::assemble_hook_groups;
 
 pub use host_capabilities::build_session_manager;
 

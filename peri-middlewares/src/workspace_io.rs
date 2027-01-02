@@ -52,6 +52,8 @@ pub enum WorkspaceReadError {
     InvalidPath,
     #[error("workspace read timed out")]
     Timeout,
+    #[error("workspace file not found")]
+    NotFound,
     #[error("workspace read failed")]
     ReadFailed,
     #[error("invalid workspace read response")]
@@ -168,15 +170,17 @@ impl McpWorkspaceFileReader {
 impl WorkspaceFileReader for McpWorkspaceFileReader {
     async fn read_text(&self, path: &Path) -> Result<String, WorkspaceReadError> {
         let path = path.to_str().ok_or(WorkspaceReadError::InvalidPath)?;
-        self.request(
-            "workspace/readText",
-            Some(serde_json::json!({"path": path})),
-        )
-        .await?
-        .get("text")
-        .and_then(|text| text.as_str())
-        .map(str::to_string)
-        .ok_or(WorkspaceReadError::InvalidResponse)
+        let response = self
+            .request(
+                "workspace/readText",
+                Some(serde_json::json!({"path": path})),
+            )
+            .await?;
+        match response.get("text") {
+            Some(serde_json::Value::String(text)) => Ok(text.clone()),
+            Some(serde_json::Value::Null) => Err(WorkspaceReadError::NotFound),
+            _ => Err(WorkspaceReadError::InvalidResponse),
+        }
     }
 
     async fn read_mention(

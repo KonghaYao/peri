@@ -607,8 +607,6 @@ pub struct TaskReceipt {
 pub enum SkippedPostHook {
     /// `after_tool`：需要真实 turn 事实，idle 执行下不可用。
     AfterToolNotAvailableWithoutTurn,
-    /// `on_error`：同上。
-    OnErrorNotAvailableWithoutTurn,
 }
 
 impl SkippedPostHook {
@@ -616,7 +614,6 @@ impl SkippedPostHook {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::AfterToolNotAvailableWithoutTurn => "after_tool:not_available_without_turn",
-            Self::OnErrorNotAvailableWithoutTurn => "on_error:not_available_without_turn",
         }
     }
 }

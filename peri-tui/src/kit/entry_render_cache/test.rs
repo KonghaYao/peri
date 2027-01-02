@@ -415,6 +415,7 @@ fn same_hash_different_variant_cannot_hit_previous_payload() {
         text: "system replacement".into(),
         level: TuiNoteLevel::Info,
         content_hash: vm.content_hash(),
+        standalone: false,
     });
     assert_eq!(
         cache.ensure(&replacement, &grid, context, 0, ZoneTransition::None),

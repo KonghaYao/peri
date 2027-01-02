@@ -115,21 +115,18 @@ async fn wait_for_cancelled_done(harness: &ActivationHarness) {
 }
 
 async fn stop(harness: &ActivationHarness, sessions: &mut HashMap<String, SessionState>) {
-    let outcome = crate::host::notify::handle_notification(
+    let _outcome = crate::host::notify::handle_notification(
         "session/cancel",
         &json!({"sessionId": harness.session_id}),
         sessions,
         &harness.cfg,
     )
     .await;
-    if let Some(request) = outcome.continuation {
-        harness.sender.send(request).unwrap();
-    }
 }
 
 #[tokio::test]
 #[serial]
-async fn explicit_stop_after_failure_does_not_release_a_new_child_error() {
+async fn new_child_error_after_stop_requests_a_new_attempt() {
     let mut harness = ActivationHarness::new().await;
     harness._mock.remove_async().await;
     harness.start_scheduler();
@@ -148,38 +145,30 @@ async fn explicit_stop_after_failure_does_not_release_a_new_child_error() {
     ).await;
     assert!(result.unwrap_err().message.contains("400"));
     stop(&harness, &mut *harness.sessions.lock().await).await;
+    failure.assert_async().await;
+    failure.remove_async().await;
+    let ok = harness
+        ._server
+        .mock("POST", mockito::Matcher::Any)
+        .with_status(200)
+        .with_header("content-type", "text/event-stream")
+        .with_body(STOP_SSE_BODY)
+        .expect(1)
+        .create_async()
+        .await;
     harness
         .complete_task("after-stop", BgTaskKind::Agent, false)
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    failure.assert_async().await;
-    assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
+    harness.wait_for_terminals(2).await;
+    ok.assert_async().await;
     assert!(harness
         .cfg
         .session_manager
         .v2_queue_for(&harness.session_id)
         .unwrap()
-        .has_ensure_processing()
+        .is_empty()
         .await
-        .expect("test MQ policy"));
-    let sessions = harness.sessions.lock().await;
-    let state = &sessions[&harness.session_id];
-    assert!(!state.continuation_in_flight);
-    assert!(!state.continuation_armed);
-    assert!(!state.continuation_mq_steering_pending);
-    assert!(state.cancel_token.is_none());
-    assert_eq!(
-        harness
-            .recorded
-            .notifications()
-            .iter()
-            .filter(|(method, params)| method == "session/update"
-                && params["update"]["sessionUpdate"] == "state_update"
-                && params["update"]["state"] == "idle")
-            .count(),
-        1
-    );
-    drop(sessions);
+        .unwrap());
     harness
         .cfg
         .session_manager
@@ -188,8 +177,11 @@ async fn explicit_stop_after_failure_does_not_release_a_new_child_error() {
 
 #[tokio::test]
 #[serial]
-async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn() {
-    let mut harness = ActivationHarness::new().await;
+async fn stop_preserves_each_independent_delivery() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (server, first_seen, release) = spawn_held_model_server(listener);
+    let mut harness = ActivationHarness::with_base_url(&base_url).await;
     harness.start_scheduler();
     let ticket = harness
         .cfg
@@ -223,17 +215,10 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
             crate::host::PromptOrigin::User, None, &sessions, &locks, &transport, &cfg, &sender,
         ).await
         });
-    tokio::time::timeout(Duration::from_secs(15), async {
-        while !harness
-            .cfg
-            .session_manager
-            .is_idle_suspended(&harness.session_id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("real parent must be suspended waiting for its independent child");
+    tokio::time::timeout(Duration::from_secs(10), first_seen)
+        .await
+        .unwrap()
+        .unwrap();
     stop(&harness, &mut *harness.sessions.lock().await).await;
     let response = tokio::time::timeout(Duration::from_secs(10), prompt)
         .await
@@ -269,23 +254,12 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
     harness
         .complete_task("second-child", BgTaskKind::Agent, false)
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(queue.has_ensure_processing().await.expect("test MQ policy"));
-    assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
-    assert_eq!(
-        harness
-            .recorded
-            .notifications()
-            .iter()
-            .filter(|(method, params)| method == "session/update"
-                && params["update"]["sessionUpdate"] == "state_update"
-                && params["update"]["state"] == "idle")
-            .count(),
-        2
-    );
+    harness.wait_for_terminals(3).await;
+    assert!(queue.is_empty().await.unwrap());
+    let _ = release.send(());
+    server.abort();
     let sessions = harness.sessions.lock().await;
     let state = &sessions[&harness.session_id];
-    assert!(!state.continuation_armed);
     assert!(!state.continuation_in_flight);
     assert!(state.cancel_token.is_none());
     drop(sessions);
@@ -295,73 +269,81 @@ async fn stopped_user_turn_allows_exactly_one_automatic_independent_child_turn()
         .pre_close_session(&harness.session_id);
 }
 
-/// Stop suppresses autonomous activation: a deferred monitor wake stays in the
-/// queue and does not start a turn. The next user prompt re-enables activation
-/// and consumes the deferred message inside that turn.
+/// 收尾的 Stop 写入不得覆盖在途新到达消息的资格。
 #[tokio::test]
 #[serial]
-async fn stop_suppression_blocks_defer_until_the_next_user_prompt_restores_it() {
+async fn stop_and_new_input_are_scoped_by_admitted_identity() {
     let mut harness = ActivationHarness::new().await;
     harness.start_scheduler();
-    harness.listen();
-    stop(&harness, &mut *harness.sessions.lock().await).await;
-    assert!(!crate::host::activation::mq_allowed(&harness.cfg, &harness.session_id).await);
-
     let queue = harness
         .cfg
         .session_manager
         .v2_queue_for(&harness.session_id)
         .unwrap();
-    queue
-        .push_async(QueuedMessage::defer(
-            MessageSource::McpNotification,
-            BaseMessage::human("monitor alert"),
-        ))
-        .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(
-        harness
-            .recorded
-            .notifications()
-            .iter()
-            .all(|(method, params)| method != "session/update"
-                || params["update"]["state"] != "idle"),
-        "a suppressed defer must not start a turn"
-    );
-    assert!(
-        queue.has_ensure_processing().await.expect("test MQ policy"),
-        "the defer stays queued"
-    );
-
-    let response = crate::host::dispatch_prompt_turn(
-        json!({"sessionId": harness.session_id, "message": {
-            "role": "user", "content": "continue after stop"
-        }}),
+    let old = QueuedMessage::defer(MessageSource::McpNotification, BaseMessage::human("old"));
+    queue.enqueue(old.clone()).await.unwrap();
+    let gate = crate::host::prompt_dispatch::admission_gate::install(&format!(
+        "{}:admitted",
+        harness.session_id
+    ));
+    let attempt = super::admission_activation_tests::dispatch(
+        &harness,
         crate::host::PromptOrigin::User,
         None,
-        &harness.sessions,
-        &harness.locks,
-        &harness.transport,
-        &harness.cfg,
-        &harness.sender,
-    )
-    .await
-    .unwrap();
-    assert_eq!(response["stopReason"], "end_turn");
-    assert!(
-        harness
+    );
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        .await
+        .unwrap();
+    harness.listen();
+    let stop = {
+        let mut states = harness.sessions.lock().await;
+        let activation = harness
             .cfg
             .session_manager
             .get_session(&harness.session_id)
             .unwrap()
             .activation
-            .is_allowed(),
-        "a user prompt restores automatic activation"
+            .clone();
+        let outcome = crate::host::notify::handle_notification(
+            "session/cancel",
+            &json!({"sessionId": harness.session_id}),
+            &mut states,
+            &harness.cfg,
+        )
+        .await;
+        queue.enqueue(old).await.unwrap();
+        assert!(!activation.can_activate(&queue).await.unwrap());
+        queue
+            .enqueue(QueuedMessage::defer(
+                MessageSource::McpNotification,
+                BaseMessage::human("new"),
+            ))
+            .await
+            .unwrap();
+        assert!(activation.can_activate(&queue).await.unwrap());
+        outcome
+    };
+    crate::host::notify::persist_notification_effects(
+        "session/cancel",
+        &harness.cfg,
+        stop.stop_targets,
+        stop.context_usage_invalidations,
+    )
+    .await;
+    assert_eq!(
+        harness
+            .cfg
+            .session_resources
+            .load_session_meta(&harness.session_id)
+            .await
+            .unwrap()
+            .work_state,
+        peri_acp_types::thread::WorkState::Working
     );
-    assert!(
-        queue.is_empty().await.expect("test MQ len"),
-        "the user turn consumes the deferred wake"
-    );
+    gate.release.notify_one();
+    assert!(attempt.await.unwrap().unwrap().is_null());
+    harness.wait_for_terminals(1).await;
+    assert!(queue.is_empty().await.unwrap());
     harness
         .cfg
         .session_manager
@@ -512,4 +494,85 @@ async fn stop_on_steered_managed_turn_suppresses_activation_and_continuation() {
         .cfg
         .session_manager
         .pre_close_session(&harness.session_id);
+}
+
+#[tokio::test]
+#[serial]
+async fn stopped_shell_stays_live_without_holding_the_next_answer_open() {
+    use crate::host::pending_continuation::PendingContinuationProbe;
+
+    let harness = ActivationHarness::new().await;
+    let id = &harness.session_id;
+    let manager = harness
+        .cfg
+        .session_manager
+        .get_session(id)
+        .unwrap()
+        .task_manager
+        .clone();
+    let probe = PendingContinuationProbe::new(&harness.sessions, &harness.cfg);
+    let ticket = manager
+        .register(BgTaskRegistration {
+            task_id: "previous".into(),
+            kind: BgTaskKind::Shell,
+            summary: "background shell".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    harness
+        .task_tickets
+        .lock()
+        .unwrap()
+        .insert("previous".into(), ticket);
+    assert!(probe.pending_continuation(id).await);
+    stop(&harness, &mut *harness.sessions.lock().await).await;
+
+    let reply = crate::host::dispatch_prompt_turn(
+        json!({"sessionId": id, "message": {"role": "user", "content": "unrelated"}}),
+        crate::host::PromptOrigin::User,
+        None,
+        &harness.sessions,
+        &harness.locks,
+        &harness.transport,
+        &harness.cfg,
+        &harness.sender,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["stopReason"], "end_turn");
+    // 模型端点也接受辅助请求。按本轮写入的回答和发给客户端的终态核对交付。
+    let history = harness
+        .cfg
+        .session_resources
+        .load_session_history(id)
+        .await
+        .unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter_map(|payload| payload.as_message())
+            .filter(|msg| matches!(msg, BaseMessage::Ai { .. }) && msg.content() == "done")
+            .count(),
+        1,
+        "新一轮只能提交一次回答"
+    );
+    let events = harness.recorded.notifications();
+    let mut ends = events.iter().filter(|(method, params)| {
+        method == "session/update" && params["update"]["stopReason"] == "end_turn"
+    });
+    let (_, end) = ends.next().expect("新一轮必须发布终态");
+    assert_eq!(end["_meta"]["peri.pendingContinuation"], false);
+    assert!(ends.next().is_none(), "同一轮不得重复发布终态");
+    assert!(manager.requires_live_host());
+    assert!(manager.expects_delivery());
+    assert!(!probe.pending_continuation(id).await);
+    harness
+        .complete_task("previous", BgTaskKind::Shell, true)
+        .await;
+    assert!(!manager.registrations().contains_key("previous"));
+    assert!(
+        probe.pending_continuation(id).await,
+        "new MQ result still wakes"
+    );
 }

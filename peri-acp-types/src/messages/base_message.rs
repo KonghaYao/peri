@@ -88,6 +88,10 @@ pub enum BaseMessage {
         /// `has_tool_calls()` 和 `tool_calls()` 都以此字段为准——确保两者始终同步。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_calls: Vec<ToolCallRequest>,
+        /// Exact source versions consumed by this committed model response.
+        /// History-only metadata, never projected into a provider request.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        used_inputs: Vec<(MessageId, String)>,
     },
 
     #[serde(rename = "system")]
@@ -124,6 +128,7 @@ impl BaseMessage {
 
     pub fn ai(content: impl Into<MessageContent>) -> Self {
         Self::Ai {
+            used_inputs: Vec::new(),
             id: MessageId::new(),
             content: content.into(),
             tool_calls: Vec::new(),
@@ -135,6 +140,7 @@ impl BaseMessage {
         tool_calls: Vec<ToolCallRequest>,
     ) -> Self {
         Self::Ai {
+            used_inputs: Vec::new(),
             id: MessageId::new(),
             content: content.into(),
             tool_calls,
@@ -160,6 +166,7 @@ impl BaseMessage {
             })
             .collect();
         Self::Ai {
+            used_inputs: Vec::new(),
             id: MessageId::new(),
             content: MessageContent::Blocks(blocks),
             tool_calls,
@@ -325,7 +332,13 @@ impl BaseMessage {
     pub fn clone_with_content(&self, content: MessageContent) -> Self {
         match self {
             Self::Human { id, .. } => Self::Human { id: *id, content },
-            Self::Ai { id, tool_calls, .. } => Self::Ai {
+            Self::Ai {
+                id,
+                tool_calls,
+                used_inputs,
+                ..
+            } => Self::Ai {
+                used_inputs: used_inputs.clone(),
                 id: *id,
                 content,
                 tool_calls: tool_calls.clone(),

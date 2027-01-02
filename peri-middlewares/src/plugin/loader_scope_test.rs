@@ -3,7 +3,7 @@ fn local_plugin_selection_overrides_project_without_changing_user_selection() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("plugins")).unwrap();
-    std::fs::create_dir_all(project.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(project.path().join(".peri")).unwrap();
     let plugins = ["user", "project", "local"]
         .into_iter()
         .map(|name| {
@@ -19,17 +19,17 @@ fn local_plugin_selection_overrides_project_without_changing_user_selection() {
     )
     .unwrap();
     std::fs::write(
-        home.path().join("settings.json"),
+        home.path().join("plugin-settings.json"),
         r#"{"enabledPlugins":{"user":true}}"#,
     )
     .unwrap();
     std::fs::write(
-        project.path().join(".claude/settings.json"),
+        project.path().join(".peri/plugin-settings.json"),
         r#"{"enabledPlugins":{"project":true}}"#,
     )
     .unwrap();
     std::fs::write(
-        project.path().join(".claude/settings.local.json"),
+        project.path().join(".peri/plugin-settings.local.json"),
         r#"{"enabledPlugins":{"local":true}}"#,
     )
     .unwrap();
@@ -39,7 +39,7 @@ fn local_plugin_selection_overrides_project_without_changing_user_selection() {
     let user = super::select_enabled_plugins(home.path(), None).unwrap();
     assert_eq!(user.plugins.len(), 1);
     assert_eq!(user.plugins[0].id, "user");
-    std::fs::remove_file(project.path().join(".claude/settings.local.json")).unwrap();
+    std::fs::remove_file(project.path().join(".peri/plugin-settings.local.json")).unwrap();
     let inherited = super::select_enabled_plugins(home.path(), Some(project.path())).unwrap();
     assert_eq!(inherited.plugins.len(), 1);
     assert_eq!(inherited.plugins[0].id, "project");
@@ -50,14 +50,14 @@ fn invalid_local_settings_are_reported_instead_of_using_another_scope() {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join("plugins")).unwrap();
-    std::fs::create_dir_all(project.path().join(".claude")).unwrap();
+    std::fs::create_dir_all(project.path().join(".peri")).unwrap();
     std::fs::write(
         home.path().join("plugins/installed_plugins.json"),
         r#"{"version":2,"plugins":[]}"#,
     )
     .unwrap();
     std::fs::write(
-        project.path().join(".claude/settings.local.json"),
+        project.path().join(".peri/plugin-settings.local.json"),
         "{invalid",
     )
     .unwrap();

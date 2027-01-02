@@ -4,9 +4,9 @@
 //! Provides [`run_session_loop`] which encapsulates the common agent execution
 //! pipeline shared by TUI and stdio through `TransportEventSink`.
 //!
-//! Compact 由 v2 `stages/compact.rs`（`run_react_loop` 在每轮开头调
-//! `compact_v2::run_compact`）统一处理，不再需要外层 loop + resubmit，
-//! 也不再经过 CompactMiddleware。
+//! Compact 阶段在每轮准备时核验待发布任务，按需调度新的后台摘要。
+//! 超窗请求由 `stages::compact::runtime` 在等待任务完成后重入，
+//! 重入时保留请求身份和已经使用的迭代预算。
 //!
 //! # 文件结构（EXECUTOR-SPLIT 选项 B + L5 迁出）
 //!
@@ -32,7 +32,7 @@
 //!   五个 ACP 特有字段端口化为投影值 + 注入闭包 + [`SessionAccessPort`](peri_acp_types::session::SessionAccessPort) /
 //!   [`EventPublisher`](peri_acp_types::event::EventPublisher) / [`EventSubscriber`](peri_acp_types::event::EventSubscriber) 端口（ACP 宿主装配面构造）；
 //! - 事件发射/订阅经契约端口（[`EventPublisher`](peri_acp_types::event::EventPublisher) / [`EventSubscriber`](peri_acp_types::event::EventSubscriber) 适配层
-//!   在 ACP 宿主侧），命令拦截 / stage 装配 / Langfuse / cancel cascade
+//!   在 ACP 宿主侧），命令拦截 / stage 装配 / Langfuse
 //!   全部经注入面接入；
 //! - Langfuse 遥测经 [`LangfuseHooks`]（on_turn_start / on_turn_end /
 //!   bridge_factory 闭包，ACP 宿主从 `LangfuseSession` 构造）；
@@ -43,8 +43,7 @@
 //!
 //! - `intercept_immediate_command` 内的 `tokio::select!` 分支顺序原样保留
 //!   （`cmd.execute` 与 `cancel.cancelled()` 仍按原 biased 顺序，二者均触发 push_done）
-//! - `build_and_execute_agent_v2` 末尾的 cancel cascade 仍在循环失败后触发，
-//!   `LoopResult::Error` 分支先发 `AgentExecutionFailed` 事件再判断 stop_reason
+//! - `build_and_execute_agent_v2` 按本轮取消事实结算，已交接的任务独立收尾。
 //! - `collect_result` 严格 "close → wait_for_pump(10s timeout) → drain recall"；
 //!   泵未送达终态时本轮按失败结算（done 缺失不能报告完成）
 
@@ -96,8 +95,6 @@ pub use prediction::{
 ///
 /// L5 契约化：事实源 `peri-acp-types::command::PromptStopReason`。
 pub use peri_acp_types::command::PromptStopReason;
-
-pub use session_executor::ContinuationRequest;
 
 /// Result of prompt execution.
 ///

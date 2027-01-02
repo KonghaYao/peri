@@ -228,29 +228,8 @@ fn load_marketplace_data() -> Vec<MsEntry> {
 }
 
 fn load_discover_plugins_from_disk() -> Vec<PluginSearchResultItem> {
-    let mut known = peri_middlewares::plugin::load_known_marketplaces(None).unwrap_or_default();
+    let known = peri_middlewares::plugin::load_known_marketplaces(None).unwrap_or_default();
     let cache_dir = peri_middlewares::plugin::marketplaces_cache_dir();
-
-    // 确保 official marketplace 已注册（参考项目行为：自动注入）
-    let has_official = known.iter().any(|km| match &km.source {
-        peri_middlewares::plugin::MarketplaceSource::GitHub { repo } => {
-            repo == "anthropics/claude-plugins-official"
-        }
-        _ => false,
-    });
-    if !has_official {
-        known.push(peri_middlewares::plugin::KnownMarketplace {
-            source: peri_middlewares::plugin::MarketplaceSource::GitHub {
-                repo: "anthropics/claude-plugins-official".into(),
-            },
-            install_location: cache_dir
-                .join("claude-plugins-official")
-                .to_string_lossy()
-                .to_string(),
-            auto_update: true,
-            last_updated: String::new(),
-        });
-    }
 
     let mut plugins: Vec<PluginSearchResultItem> = Vec::new();
     let installed = peri_middlewares::plugin::load_installed_plugins(None).unwrap_or_default();

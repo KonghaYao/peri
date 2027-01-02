@@ -71,7 +71,9 @@ pub(super) async fn resume_subagent_impl(
         task_manager,
         on_bg_complete,
         langfuse_bridge,
+        #[cfg(test)]
         on_subagent_start,
+        #[cfg(test)]
         on_subagent_stop,
         register_runtime,
         deregister_runtime,
@@ -224,7 +226,7 @@ pub(super) async fn resume_subagent_impl(
     }
 
     // 2. 恢复已有 child 时保留该 child 自身已保存快照（ARC-FROZEN-001：主会话
-    //    Full compact 刷新不影响已有 child）。legacy 无快照或未注入解码端口时
+    //   摘要发布后的刷新不影响已有 child）。legacy 无快照或未注入解码端口时
     //    回退到父会话当前快照 / config 回退（与 spawn 的父侧解析一致）。
     let saved_snapshot = match persisted_frozen {
         FrozenState::Present(raw) => {
@@ -434,6 +436,7 @@ pub(super) async fn resume_subagent_impl(
         thread_id.clone(),
         agent_name.clone(),
         prompt_text,
+        #[cfg(test)]
         cwd,
         max_iterations,
         bg_event_sender,
@@ -443,7 +446,9 @@ pub(super) async fn resume_subagent_impl(
         Some(Arc::clone(&session_resources)),
         terminal_route,
         deregister_runtime,
+        #[cfg(test)]
         on_subagent_start,
+        #[cfg(test)]
         on_subagent_stop,
         register_runtime,
         parent_agent_id,

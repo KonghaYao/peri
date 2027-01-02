@@ -1,4 +1,4 @@
-use crate::agent::compact_v2::projection::MicroCompactPlan;
+use crate::agent::compact_v2::projection::FixturePlan;
 use crate::agent::compact_v2::projection::ProjectionAction;
 use crate::agent::compact_v2::projection::ProjectionActionEntry;
 use crate::agent::compact_v2::projection::ProjectionTarget;
@@ -201,7 +201,7 @@ fn duplicate_or_conflicting_tool_result_actions_fail_closed_for_render_and_estim
             },
         ],
     ] {
-        let plan = MicroCompactPlan {
+        let plan = FixturePlan {
             actions: actions.clone(),
             ..Default::default()
         };

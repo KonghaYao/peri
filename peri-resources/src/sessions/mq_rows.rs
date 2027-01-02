@@ -11,10 +11,20 @@ use peri_acp_types::session::{MqEntry, MqFilter, MqReceiveItemOutcome, MqReceive
 use peri_acp_types::session::{MqHeader, MqWatermark};
 use peri_acp_types::session_resources::SessionResourceResult;
 
-/// 按 thread 读取全部 MQ 行：`ORDER BY (enqueued_at, id)` 就是消费顺序。
-///
-/// 投影过滤（来源 / 水位 / 上限）在 Rust 侧应用：两种执行器的 SQL 因此逐字相同，远端不需要
-/// 为「来源集合」拼可变长度的 `IN (?, ?, ...)`。
+/// 绑定单个 JSON 参数，发送选择不受 SQL 参数个数上限约束。
+pub(in crate::sessions) fn selected_ids_json(
+    ids: &[peri_acp_types::messages::MessageId],
+) -> String {
+    let labels: Vec<_> = ids.iter().map(|id| id.as_uuid().to_string()).collect();
+    serde_json::Value::from(labels).to_string()
+}
+
+pub(in crate::sessions) const SELECT_RECEIVE_MQ_SQL: &str =
+    "SELECT id, enqueued_at, kind, source, policy_json, payload_json, original_draft
+    FROM thread_mq WHERE thread_id = $1
+      AND (source <> 'user_input' OR id IN (SELECT jsonb_array_elements_text($2::text::jsonb)))
+    ORDER BY enqueued_at, id";
+
 pub(in crate::sessions) const SELECT_THREAD_MQ_SQL: &str =
     "SELECT id, enqueued_at, kind, source, policy_json, payload_json, original_draft
     FROM thread_mq WHERE thread_id = $1 ORDER BY enqueued_at, id";
@@ -29,7 +39,8 @@ pub(in crate::sessions) const SELECT_THREAD_MQ_BY_ID_SQL: &str =
 /// 行在 `thread_mq` 里就是「尚未移交」。工作意图收尾据此确认没有仍要求继续处理
 /// 的新工作（`docs/design/17-session-durability.md`「准入与收尾」）。
 pub(in crate::sessions) const SELECT_THREAD_MQ_POLICIES_SQL: &str =
-    "SELECT policy_json FROM thread_mq WHERE thread_id = $1";
+    "SELECT id, policy_json FROM thread_mq WHERE thread_id = $1
+      AND source NOT IN ('session_recovery', 'user_input')";
 
 /// 条件插入：历史或 MQ 已有同 ID、或目标 thread 不存在时不插入（影响 0 行）。
 ///
@@ -229,16 +240,22 @@ pub(in crate::sessions) fn filter_entries(
     selected
 }
 
-/// 两条 payload 是否表示同一条消息（按规范化信封比较）。
+/// 同一输入的重投必须保留正文和插件选择。重连后可能只剩历史信封可供核对。
 ///
 /// 不逐字比字符串：legacy 行可能存的是未包裹的裸 `BaseMessage`，逐字比较会把「同一内容」
 /// 判成冲突，从而删掉一条其实已经移交过的待发项。解不开的一侧一律视为不同内容——冲突路径
 /// 删除 MQ 行且不写历史，宁可失败关闭也不重复追加。
 pub(in crate::sessions) fn same_payload(left: &str, right: &str) -> bool {
     let normalize = |text: &str| {
-        peri_acp_types::store::deserialize_persisted_payload(text)
+        peri_acp_types::store::deserialize_persisted_payload_with_selections(text)
             .ok()
-            .and_then(|payload| peri_acp_types::store::serialize_persisted_payload(&payload).ok())
+            .and_then(|(payload, selections)| {
+                peri_acp_types::store::serialize_persisted_payload_with_selections(
+                    &payload,
+                    &selections,
+                )
+                .ok()
+            })
     };
     match (normalize(left), normalize(right)) {
         (Some(left), Some(right)) => left == right,
@@ -246,18 +263,56 @@ pub(in crate::sessions) fn same_payload(left: &str, right: &str) -> bool {
     }
 }
 
-/// 同 ID 已移交时，历史正文是否必须与本次入队正文一致。
+/// 同 ID 已移交时，历史正文是否必须与本次入队一致。
 ///
 /// 只有用户提交的 prompt 用稳定身份派生（ACP v2 幂等键 `UUIDv5(sessionId‖key)`），
 /// 因此「同 ID 不同正文」是可检测的客户端冲突，必须如实报告而不是静默去重。系统提醒、
 /// 子代理结果等来源沿用既有语义：它们的稳定 ID 由内容派生，重放时正文不同只说明调用方
 /// 复用了一个旧 ID，投递路径不能因此失败。
-pub(in crate::sessions) fn same_id_requires_same_content(kind: &str, source: &str) -> bool {
+pub(in crate::sessions) fn same_id_requires_same_content_tokens(kind: &str, source: &str) -> bool {
     kind == KIND_PROMPT && source == SOURCE_USER_INPUT
+}
+
+pub(in crate::sessions) fn same_id_requires_same_content(
+    kind: peri_acp_types::session::MessageKind,
+    source: &peri_acp_types::session::MessageSource,
+) -> bool {
+    kind == peri_acp_types::session::MessageKind::Prompt
+        && *source == peri_acp_types::session::MessageSource::UserInput
 }
 
 const KIND_PROMPT: &str = "prompt";
 const SOURCE_USER_INPUT: &str = "user_input";
+
+/// 已终态 child 的重复/变化结算成功 no-op：本次没有写入任何行，entry 只是请求投影。
+pub(in crate::sessions) fn settled_without_write(
+    input: peri_acp_types::session::MqInput,
+) -> peri_acp_types::session::MqEnqueueOutcome {
+    peri_acp_types::session::MqEnqueueOutcome {
+        disposition: peri_acp_types::session::MqEnqueueDisposition::Existing,
+        entry: MqEntry {
+            id: input.id,
+            enqueued_at: enqueued_at_now(),
+            kind: input.kind,
+            source: input.source,
+            payload: input.payload,
+            policy: input.policy,
+            original_draft: input.original_draft,
+            plugin_selections: input.plugin_selections,
+        },
+    }
+}
+
+/// 编辑器暂存必须经显式选择。崩溃后原稿可读，但不能从原稿推断发送决定。
+pub(in crate::sessions) fn grants_work(input: &peri_acp_types::session::MqInput) -> bool {
+    // A reminder only explains a preexisting grant. An in-flight recovery
+    // that loses to Stop cannot manufacture another grant by inserting it.
+    input.policy.ensures_processing()
+        && input.source != peri_acp_types::session::MessageSource::SessionRecovery
+        // A user submission is authorized by the host's selected ticket,
+        // including the direct prompt enqueued after admission.
+        && input.source != peri_acp_types::session::MessageSource::UserInput
+}
 
 /// 把逐项判定收敛成结果；顺序与选择一致。
 pub(in crate::sessions) fn item_outcome(

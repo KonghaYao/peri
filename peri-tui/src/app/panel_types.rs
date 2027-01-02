@@ -8,7 +8,6 @@ pub enum PanelKind {
     Model,
     Login,
     Agent,
-    Hooks,
     Config,
     ThreadBrowser,
     Mcp,

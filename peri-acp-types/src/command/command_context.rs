@@ -61,7 +61,7 @@ pub struct CommandContext {
     pub parsed_args: Option<ParsedArgs>,
     /// 取消令牌，用于 Ctrl+C 打断长时间运行的命令（如 compact 的 LLM 调用）。
     pub cancel_token: CancellationToken,
-    /// 会话资源门面：rewind/compact 等需要读写会话历史的命令经此访问。
+    /// 会话资源门面。rewind 等需要读写会话历史的命令经此访问。
     ///
     /// `None` = 该上下文没有持久化后端（打印/测试路径）；命令按「无持久化」处理，
     /// 不另建存储旁路。

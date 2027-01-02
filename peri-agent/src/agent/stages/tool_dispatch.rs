@@ -19,6 +19,8 @@ use tokio_util::sync::CancellationToken;
 mod stage_effective_tool_dispatcher;
 use stage_effective_tool_dispatcher as effective_dispatcher;
 mod execution;
+pub(super) mod mcp_guard;
+pub(crate) mod tool_output_budget;
 
 use crate::agent::events_v2::RenderEvent;
 use crate::agent::react::{Reasoning, ToolCall, ToolResult};
@@ -37,6 +39,7 @@ pub use tool_dispatcher::invocation_dispatcher;
 pub use tool_dispatcher::DispatchOutcome;
 
 pub use tool_dispatcher::dispatch_tools;
+pub(super) use tool_dispatcher::dispatch_with_receipt;
 
 #[cfg(test)]
 use tool_dispatcher::handle_consecutive_failures;

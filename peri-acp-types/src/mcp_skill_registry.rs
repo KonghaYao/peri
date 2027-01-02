@@ -111,7 +111,7 @@ impl McpSkillRegistry {
             .collect()
     }
 
-    /// before_agent 投影：比对 connected（name, handle）列表。
+    /// before_reason_catalog 投影：比对 connected（name, handle）列表。
     ///
     /// - registry 中不在 connected 的 server 被移除；有移除才锁外触发 on_change。
     /// - connected 中无条目或 handle 变化（`!Arc::ptr_eq`，重连）的进入
@@ -159,7 +159,7 @@ impl McpSkillRegistry {
     ///
     /// 返回「本调用是否置位者」（审查 M1）：同代已 Started → false；
     /// 新连接或新代 → true，调用方负责 spawn——
-    /// 装配后立即 / 连接完成事件 / before_agent 并发调用时防重复发现任务。
+    /// 装配后立即 / 连接完成事件 / before_reason_catalog 并发调用时防重复发现任务。
     ///
     /// on_change 语义（评审 LOW-2）：一般插入/覆盖为 Started 不触发；**例外**——
     /// 覆盖前为 `Discovered` 且 entries 非空时触发一次（旧条目从 `all_skills`

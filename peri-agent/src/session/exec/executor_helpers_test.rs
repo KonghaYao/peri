@@ -116,7 +116,7 @@ fn test_route_entry() -> RouteEntry {
         CommandEntryKind, CommandLifecycle, CommandProvenance, CommandSource,
     };
     RouteEntry {
-        fullname: "core:compact".to_string(),
+        fullname: "core:echo".to_string(),
         aliases: vec![],
         description: "fake immediate command for tests".to_string(),
         kind: CommandEntryKind::Command,
@@ -151,8 +151,7 @@ fn make_intercept_request<'a>(
         Arc::new(CompactConfig::default);
     InterceptRequest {
         mcp_pool: None,
-        frozen_refresh: None,
-        async_result_mailbox: None,
+
         goal_controller: None,
         content,
         history_payloads: std::borrow::Cow::Owned(
@@ -196,11 +195,11 @@ fn no_match_lookup() -> crate::session::exec::executor_helpers::intercept::Comma
     Arc::new(|_text: &str| None)
 }
 
-/// 命中 Fake CommandHandler 的 command_lookup mock（/compact 路径；
+/// 命中 Fake CommandHandler 的 command_lookup mock（/echo 路径；
 /// P1-6：返回 `ResolvedCommand`，args 词法切分由注册表 resolve 完成）。
 fn immediate_lookup() -> crate::session::exec::executor_helpers::intercept::CommandLookupFn {
     Arc::new(|text: &str| {
-        if text == "compact" {
+        if text == "echo" {
             Some(ResolvedCommand {
                 entry: Arc::new(test_route_entry()),
                 args: String::new(),
@@ -592,9 +591,9 @@ async fn test_intercept_clear_alias_reset_hits_registry_and_handles() {
 /// [TRAP] Immediate 命令拦截后必须调用 `push_done`，否则 TUI 永久 loading
 /// （issue_2026-05-29-immediate-command-missing-push-done）
 #[tokio::test]
-async fn test_intercept_compact_command_calls_push_done() {
+async fn test_intercept_echo_command_calls_push_done() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![];
     let cancel = AgentCancellationToken::new();
     let mock_sink = Arc::new(MockEventSink::new());
@@ -628,7 +627,7 @@ async fn test_intercept_compact_command_calls_push_done() {
 #[tokio::test]
 async fn test_intercept_command_done_carries_request_id() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![];
     let cancel = AgentCancellationToken::new();
     let mock_sink = Arc::new(MockEventSink::new());
@@ -663,7 +662,7 @@ async fn test_intercept_command_done_carries_request_id() {
 #[tokio::test]
 async fn test_intercept_command_done_without_request_id_stays_none() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![];
     let cancel = AgentCancellationToken::new();
     let mock_sink = Arc::new(MockEventSink::new());
@@ -730,12 +729,12 @@ async fn test_intercept_no_match_does_not_call_push_done() {
 /// cancel 信号已触发时：intercept 仍返回 Some（已拦截），且必然调用 push_done。
 ///
 /// 注意：tokio::select! 对已 ready 的 cancel 和快速完成的命令执行是竞速关系，
-/// 对瞬时命令（如 /compact）执行分支可能先完成。本测试只验证不变量：
+/// 对瞬时命令（如 /echo）执行分支可能先完成。本测试只验证不变量：
 /// 无论哪个分支执行，push_done 都被调用、结果非 None。
 #[tokio::test]
 async fn test_intercept_with_cancelled_token_still_returns_some() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![BaseMessage::human("hello"), BaseMessage::ai("world")];
     let cancel = AgentCancellationToken::new();
     // 预先 cancel，与命令执行竞速
@@ -775,7 +774,7 @@ async fn test_intercept_with_cancelled_token_still_returns_some() {
 #[tokio::test]
 async fn test_intercept_immediate_returns_empty_recall_items() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![];
     let cancel = AgentCancellationToken::new();
     let sink: Arc<dyn EventSink> = Arc::new(MockEventSink::new());
@@ -810,7 +809,7 @@ async fn test_intercept_immediate_returns_empty_recall_items() {
 #[tokio::test]
 async fn test_intercept_immediate_ok_always_true() {
     // Arrange
-    let content = MessageContent::text("/compact");
+    let content = MessageContent::text("/echo");
     let history: Vec<BaseMessage> = vec![];
     let cancel = AgentCancellationToken::new();
     let sink: Arc<dyn EventSink> = Arc::new(MockEventSink::new());
@@ -961,6 +960,4 @@ mod command_feedback_tests;
 #[path = "executor_helpers/terminal_mapping_test.rs"]
 mod terminal_mapping_tests;
 
-#[path = "executor_helpers/compact_cancel_test.rs"]
-mod compact_cancel_tests;
 include!("executor_pending_tasks_test.rs");

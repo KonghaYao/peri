@@ -277,9 +277,12 @@ pub(crate) async fn read_text(cwd: &str, request: CustomRequest) -> Result<Custo
         .filter(|path| !path.is_empty())
         .ok_or_else(|| McpError::invalid_params("workspace/readText requires path", None))?;
     let path = std::path::Path::new(cwd).join(path);
-    let text = tokio::fs::read_to_string(path)
-        .await
-        .map_err(|_| McpError::internal_error("workspace text read failed", None))?;
+    // 新文件基线是可预期缺失：返回 null 而不是错误响应，避免 rmcp 把常规缺失记为 WARN。
+    let text = match tokio::fs::read_to_string(path).await {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(McpError::internal_error("workspace text read failed", None)),
+    };
     Ok(CustomResult::new(serde_json::json!({ "text": text })))
 }
 

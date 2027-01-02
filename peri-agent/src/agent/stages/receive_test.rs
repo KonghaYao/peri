@@ -57,11 +57,103 @@ fn make_context() -> StageContext {
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
+#[tokio::test]
+async fn stop_during_pending_enqueue_leaves_late_task_result_for_new_attempt() {
+    use crate::agent::stages::{run_react_loop, LoopResult};
+    let context = make_context();
+    let queue = &context.session.queue;
+    let writing = queue.begin_detached_enqueue();
+    let mut run = Box::pin(run_react_loop(context.clone(), 2));
+    assert!(futures::poll!(&mut run).is_pending());
+    context.session.turn.cancel_token.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), run)
+        .await
+        .expect("Stop must not wait for independent producer");
+    assert!(matches!(result, LoopResult::Interrupted));
+    queue.push_sync(QueuedMessage::defer(
+        MessageSource::SubAgentComplete,
+        BaseMessage::human("later result"),
+    ));
+    drop(writing);
+    assert!(context.session.transcript.read().is_empty());
+    assert!(queue
+        .has_required_for_run(&context.session.turn.execution_binding())
+        .await
+        .expect("pending result"));
+}
+
+#[tokio::test]
+async fn stop_during_read_only_selection_preserves_the_mq_row() {
+    let context = make_context();
+    let queue = &context.session.queue;
+    queue.push_sync(QueuedMessage::defer(
+        MessageSource::SubAgentComplete,
+        BaseMessage::human("task result"),
+    ));
+    let (entered, _hold) = queue.gate_next_query();
+    let mut reading = Box::pin(super::run_receive(ReceiveInput {
+        context: context.clone(),
+    }));
+    assert!(futures::poll!(&mut reading).is_pending());
+    entered.await.expect("MQ query started");
+    context.session.turn.cancel_token.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), reading)
+        .await
+        .expect("Stop interrupts the read");
+    assert!(matches!(result, Err(crate::error::AgentError::Interrupted)));
+    assert_eq!(queue.len_sync(), 1);
+    assert!(context.session.transcript.read().is_empty());
+}
+
+#[tokio::test]
+async fn stop_during_atomic_receive_preserves_commit_and_delivery() {
+    use crate::agent::stages::{run_react_loop, LoopResult};
+    use crate::session::user_input_mailbox::UserInputMailbox;
+    use peri_acp_types::session::{EnqueueUserInputRequest, SessionInbox, UserInputState};
+    let mut context = make_context();
+    let inbox = Arc::new(SessionInbox::new(Arc::new(context.session.queue.clone())));
+    let mailbox = UserInputMailbox::new("session".into(), inbox, Arc::new(|_| {}));
+    context.session.user_input_mailbox = Some(mailbox.clone());
+    let input_id = uuid::Uuid::now_v7().to_string();
+    mailbox
+        .enqueue(&EnqueueUserInputRequest {
+            session_id: "session".into(),
+            generation: mailbox.generation().into(),
+            command_id: "prompt".into(),
+            input_id: input_id.clone(),
+            content: MessageContent::text("prompt"),
+            original_draft: "prompt".into(),
+            plugin_selections: Vec::new(),
+        })
+        .await
+        .expect("enqueue");
+    let ticket = mailbox.reserve_run().expect("admit prompt");
+    assert!(
+        mailbox
+            .attach_attempt(&ticket, context.session.turn.cancel_token.as_ref().clone())
+            .await
+    );
+    let (entered, release) = context.session.queue.gate_next_receive();
+    let mut run = Box::pin(run_react_loop(context.clone(), 2));
+    assert!(futures::poll!(&mut run).is_pending());
+    entered.await.expect("MQ transfer started");
+    mailbox.stop().await;
+    release.send(()).expect("commit remains in flight");
+    assert!(matches!(run.await, LoopResult::Interrupted));
+    assert_eq!(context.session.transcript.read().len(), 1);
+    let snapshot = mailbox.snapshot().await;
+    assert!(snapshot.items.is_empty());
+    assert_eq!(snapshot.terminal_items.len(), 1);
+    assert_eq!(snapshot.terminal_items[0].input_id, input_id);
+    assert_eq!(snapshot.terminal_items[0].state, UserInputState::Delivered);
+    assert_eq!(mailbox.pending_delivery_notifications().len(), 1);
+}
+
 /// monitor ALERT 被覆盖后不保留 mailbox 回执；同 ID 重投仍由 MQ 历史拒绝。
 #[tokio::test]
 async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
     use peri_acp_types::monitor;
-    let mut context = make_context();
+    let context = make_context();
     let id = monitor::monitor_alert_delivery_id("monitor-webots", 1);
     let alert = monitor::monitor_alert_reminder("monitor-webots", Some("webots"), 1, Some(1))
         .expect("the monitor alert reminder fixture result is required for this assertion");
@@ -83,26 +175,7 @@ async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
     .await
     .expect("the run receive fixture result is required for this assertion");
     assert_eq!(output.consumed_count, 1);
-    let mailbox = &context.session.async_result_mailbox;
-    assert_eq!(mailbox.pending_count(), 1);
-    let receipt = mailbox
-        .capture_request("attempt", "request", &[id])
-        .expect("the capture request fixture result is required for this assertion");
-    assert_eq!(
-        mailbox
-            .cover_after_commit(&receipt, None)
-            .expect("the cover after commit fixture result is required for this assertion"),
-        1
-    );
-    assert_eq!(mailbox.pending_count(), 0);
-    assert!(
-        mailbox.covered_is_empty(),
-        "a covered monitor alert must not leave a permanent receipt"
-    );
-
-    // 重投幂等由 MQ 历史保证：清空 mailbox 热态后同一身份仍是 AlreadyHandedOff。
-    context.session.async_result_mailbox =
-        Arc::new(crate::session::async_result_mailbox::AsyncResultMailbox::default());
+    assert!(context.session.transcript.read().get(id).is_some());
     let replay = context
         .session
         .queue
@@ -127,8 +200,7 @@ async fn monitor_alert_consumption_does_not_retain_covered_receipt() {
         .consumed_count,
         0
     );
-    assert_eq!(context.session.async_result_mailbox.pending_count(), 0);
-    assert!(context.session.async_result_mailbox.covered_is_empty());
+    assert_eq!(context.session.transcript.read().len(), 1);
 }
 
 /// 排空本轮发射的 `SystemReminder` 事件并计数（交付去重的可观察出口）。
@@ -155,7 +227,14 @@ async fn exhausted_receive_preserves_only_fresh_ensure_processing_inputs() {
         .session
         .queue
         .push_sync(QueuedMessage::prompt(MessageSource::UserInput, initial));
-    let watermark = context.session.queue.admission_watermark_sync();
+    let initial_ids = context
+        .session
+        .queue
+        .activation_ids()
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
     let passive = BaseMessage::human("passive input");
     let passive_id = passive.id();
     context
@@ -186,7 +265,7 @@ async fn exhausted_receive_preserves_only_fresh_ensure_processing_inputs() {
         ReceiveInput {
             context: context.clone(),
         },
-        watermark,
+        Some(&initial_ids),
     )
     .await
     .expect("the run receive with budget fixture result is required for this assertion");
@@ -693,6 +772,37 @@ async fn stop_intent_bound_to_current_execution_stops() {
         context.session.queue.suppressed_messages().is_empty(),
         "当前执行的 Stop 不得被当作过期消息"
     );
+}
+
+/// 同页行在选中与提交之间被其它写者消费（Missing）时继续后续页，不因无进展直接失败。
+#[tokio::test]
+async fn missing_page_rows_retry_toward_stop_beyond_page() {
+    let context = make_context();
+    let queue = context.session.queue.clone();
+    for i in 0..64 {
+        queue.push_sync(QueuedMessage::info(
+            MessageSource::McpNotification,
+            BaseMessage::human(format!("notification {i}")),
+        ));
+    }
+    queue.push_sync(bound_stop(context.session.turn.execution_binding()));
+    let (entered, release) = queue.gate_next_receive();
+    let running = tokio::spawn(async move {
+        crate::agent::stages::receive::run_receive(ReceiveInput { context }).await
+    });
+    entered.await.expect("first page receive started");
+    queue
+        .owner()
+        .clear()
+        .await
+        .expect("rows disappear before commit");
+    release.send(()).expect("release receive gate");
+    let output = running
+        .await
+        .expect("receive task joins")
+        .expect("missing rows must retry instead of failing the turn");
+    assert_eq!(output.consumed_count, 0);
+    assert!(!output.stop_requested);
 }
 
 /// resume 后新执行收到旧 Stop：抑制、不停新 run、不写 transcript。

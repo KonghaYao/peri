@@ -147,7 +147,11 @@ async fn workflow_start_requires_approval_in_default_mode() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
 
     assert_eq!(result.name, tc.name);
     assert_eq!(
@@ -164,7 +168,10 @@ async fn workflow_start_rejection_blocks_execution_without_partial_start() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
 
     // 只有 Ok 才会进入工具分派；Err 即调度前终止，不存在已启动的子链。
     assert!(
@@ -196,7 +203,10 @@ async fn workflow_start_requires_approval_in_accept_edits_mode() {
 
     // 对照：AcceptEdits 下 Write 仍免审批（编辑工具自动放行）。
     let write = super::make_tool_call("Write");
-    mw.before_tool(&mut state, &write).await.unwrap();
+    mw.before_tools_batch(&mut state, std::slice::from_ref(&write))
+        .await
+        .remove(0)
+        .unwrap();
     assert!(
         broker.requested_tools().is_empty(),
         "AcceptEdits 下 Write 不得进入审批"
@@ -204,7 +214,11 @@ async fn workflow_start_requires_approval_in_accept_edits_mode() {
 
     // Workflow 不是编辑工具 → 仍必须审批。
     let tc = workflow_start_call();
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
     assert_eq!(result.name, tc.name);
     assert_eq!(broker.requested_tools(), vec![tc.name.clone()]);
 }
@@ -221,7 +235,10 @@ async fn workflow_start_auto_mode_deny_does_not_prompt_or_execute() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0);
 
     assert!(matches!(
         result,
@@ -253,7 +270,11 @@ async fn workflow_start_auto_mode_unsure_falls_back_to_single_approval() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
 
     assert_eq!(result.name, tc.name);
     assert_eq!(classifier.calls(), vec![tc.name.clone()]);
@@ -276,7 +297,11 @@ async fn workflow_start_auto_mode_allow_does_not_prompt() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
 
     assert_eq!(result.name, tc.name);
     assert_eq!(classifier.calls(), vec![tc.name.clone()]);
@@ -303,7 +328,10 @@ async fn workflow_non_start_tools_do_not_enter_approval() {
             .filter(|tool| tool.original_name != "Workflow");
         for tool in matching_tools {
             let tc = workflow_tool_call(tool.original_name, serde_json::json!({}));
-            let result = mw.before_tool(&mut state, &tc).await;
+            let result = mw
+                .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+                .await
+                .remove(0);
             assert!(
                 result.is_ok(),
                 "`{}` 不应触发审批，实际: {result:?}",
@@ -348,7 +376,10 @@ async fn workflow_start_via_tool_invoke_requires_approval() {
             input,
         };
 
-        let result = mw.before_tool(&mut state, &tc).await;
+        let result = mw
+            .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+            .await
+            .remove(0);
 
         assert!(matches!(
             result,
@@ -386,7 +417,10 @@ async fn malformed_tool_invoke_requires_approval_fail_closed() {
             name: crate::tool_search::TOOL_INVOKE_NAME.to_string(),
             input,
         };
-        let result = mw.before_tool(&mut state, &tc).await;
+        let result = mw
+            .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+            .await
+            .remove(0);
         assert!(matches!(
             result,
             Err(AgentError::ToolRejected {
@@ -411,7 +445,11 @@ async fn disabled_permission_middleware_keeps_workflow_chain_semantics() {
     let mut state = super::approval_state();
     let tc = workflow_start_call();
 
-    let result = mw.before_tool(&mut state, &tc).await.unwrap();
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&tc))
+        .await
+        .remove(0)
+        .unwrap();
 
     assert_eq!(result.name, tc.name);
 }

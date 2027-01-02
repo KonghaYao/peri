@@ -10,14 +10,14 @@ use crate::mcp::client::OAuthStatus;
 use crate::mcp::ClientStatus;
 use peri_agent::session::{MessageKind, MessageQueue};
 
-// ─── before_agent：MCP skill 发现投映（验收 7/13/14）────────────────────────
+// ─── before_reason_catalog：MCP skill 发现投映（验收 7/13/14）────────────────────────
 
 use peri_acp_types::command::command_route::{
     CommandEntryKind, CommandLifecycle, CommandProvenance, CommandSource,
 };
 use peri_acp_types::mcp_skills::{HandleToken, McpSkillRegistry, ServerDiscoveryState};
 use peri_acp_types::skills::SkillMetadata;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::agent::AgentCancellationToken;
 use rmcp::model::Resource;
 

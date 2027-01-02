@@ -10,7 +10,7 @@ pub(super) const LIST_ITEMS: &[&str] = &[
     "src/kit/theme.rs",
     "src/kit/markdown/mod.rs",
     "src/kit/panels/mod.rs",
-    "src/kit/panels/hooks.rs",
+    "src/kit/panels/config.rs",
     "src/kit/panels/mcp.rs",
     "src/kit/panels/cron.rs",
     "src/kit/popups/mod.rs",

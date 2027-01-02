@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::event::BackgroundTaskResult;
 use crate::session::MessageSource;
 
+/// Last check before a live child releases the parent's route to its inbox.
+pub type PendingAgentWork<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
 /// Runtime evidence owned by a task producer, never reconstructed from a task ID.
 /// Implementations live with the task registry; adapters only retain the ticket.
 pub trait TaskRegistrationReceipt: Send + Sync {
@@ -21,6 +24,9 @@ pub trait TaskRegistrationReceipt: Send + Sync {
     fn is_settled(&self) -> bool;
     fn source_identity(&self) -> Option<&str>;
     fn initiator_session_id(&self) -> Option<String>;
+    fn retain_agent_inbox<'a>(&'a self, pending: PendingAgentWork<'a>) -> PendingAgentWork<'a> {
+        pending
+    }
 }
 
 /// One registration's completion capability and retained acceptance evidence.
@@ -54,6 +60,11 @@ impl TaskRegistrationTicket {
     pub fn same_registration(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+    /// Serialize the final check with sends to this registration, even when a
+    /// later execution reuses its child ID.
+    pub async fn retain_agent_inbox(&self, pending: impl Future<Output = bool> + Send) -> bool {
+        self.0.retain_agent_inbox(Box::pin(pending)).await
+    }
 }
 
 impl std::fmt::Debug for TaskRegistrationTicket {
@@ -64,6 +75,9 @@ impl std::fmt::Debug for TaskRegistrationTicket {
             .finish()
     }
 }
+
+/// Keep exact registrations across a handoff. Task IDs alone may be reused.
+pub type TaskRegistrations = std::collections::HashMap<String, TaskRegistrationTicket>;
 
 /// 后台任务类别
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,6 +618,26 @@ pub trait TaskManager: std::any::Any + Send + Sync {
     /// No owned execution or unresolved external cleanup remains. UI task count is insufficient.
     fn is_execution_idle(&self) -> bool {
         false
+    }
+    /// Host retirement must include child resources and in-flight delivery,
+    /// even when no task is visible as running.
+    fn requires_live_host(&self) -> bool {
+        self.active_count_including_children() > 0
+            || self.has_unsettled_external()
+            || self.has_pending_deliveries()
+    }
+    /// Transfer a live host lease to registrations that outlived the caller.
+    /// Release it when their execution and delivery are both settled.
+    fn retain_task_host(&self, _lease: &Arc<dyn Send + Sync>) {}
+    fn registrations(&self) -> TaskRegistrations {
+        TaskRegistrations::new()
+    }
+    /// A caller can exclude earlier registrations without cancelling their delivery.
+    fn expects_delivery_except(&self, _earlier: &TaskRegistrations) -> bool {
+        self.expects_delivery()
+    }
+    fn expects_delivery(&self) -> bool {
+        self.active_count() > 0 || self.has_pending_deliveries()
     }
     /// 向下转型（装配面需要具体类型时用，如 /bg 的 SubAgent 发起）。
     fn as_any(&self) -> &dyn std::any::Any;

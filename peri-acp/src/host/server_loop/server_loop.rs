@@ -379,8 +379,7 @@ impl ServerLoop<'_> {
             let lifecycle_session_id = super::super::extract_session_id(&params, "").to_owned();
             let mut close_gate = false;
             if matches!(method.as_str(), "session/close" | "session/delete") {
-                // 关闭要取得生命周期锁，必须先让在飞 turn 停下来：中断面与
-                // `session/cancel` 相同（本轮根令牌 + Cascade 子 agent）。等锁期间
+                // 关闭要取得生命周期锁，先停止本轮并清理级联子任务。等锁期间
                 // 只置可逆的准入闸门 `close_in_flight`（排队中的 prompt 不得抢在
                 // 关闭之前拿锁）；`closing` 与 `pre_close_session` 属于已成立的关闭
                 // 事实，只允许在 `close_session` 确认持久化关闭意图之后设置。

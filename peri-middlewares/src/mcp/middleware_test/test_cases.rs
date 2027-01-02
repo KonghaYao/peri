@@ -1,8 +1,8 @@
 use super::{
-    client, AgentCancellationToken, AgentState, Arc, BaseTool, ClientStatus, HandleToken,
-    McpClientHandle, McpClientPool, McpMiddleware, McpResourceTool, McpSkillRegistry, MessageKind,
-    MessageQueue, Middleware, OAuthStatus, ReminderAudience, ReminderCategory, ReminderDelivery,
-    ReminderSeverity, Resource, ServerDiscoveryState, SkillMetadata,
+    client, AgentCancellationToken, Arc, BaseTool, ClientStatus, HandleToken, McpClientHandle,
+    McpClientPool, McpMiddleware, McpResourceTool, McpSkillRegistry, MessageKind, MessageQueue,
+    Middleware, OAuthStatus, ReminderAudience, ReminderCategory, ReminderDelivery,
+    ReminderSeverity, Resource, ServerDiscoveryState, SkillMetadata, TestAgentState,
 };
 use crate::mcp::middleware::MCP_TOOL_USAGE_HINT;
 
@@ -43,7 +43,7 @@ pub(super) fn test_collect_tools_empty_pool() {
     assert!(!tools[2].is_direct());
 }
 
-// ─── first_turn_reminder：首 turn 概览 ───────────────────────────────────────
+// ─── connection_summary：首轮概览 ───────────────────────────────────────
 
 /// 空池（无任何服务器配置）→ None（零噪音）
 #[test]
@@ -91,17 +91,14 @@ pub(super) fn hint_mentions_paths_update_tool_and_limits() {
 }
 
 /// 空池时首轮仍注入自助更新提示（summary 固定为「MCP 自助更新」）。
-#[tokio::test]
-async fn first_turn_reminder_empty_pool_still_mentions_update() {
+#[test]
+fn connection_summary_empty_pool_still_mentions_update() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     let mw = McpMiddleware::new(pool);
-    let mut state = TestMiddlewareState::new();
-    <McpMiddleware as Middleware>::first_turn_reminder(&mw, &mut state)
-        .await
-        .expect("first_turn_reminder 不应失败");
-    let drained = state.queue.drain_all_sync();
-    assert_eq!(drained.len(), 1, "空池也必须产生自助更新提示");
-    let reminder = match &drained[0].payload {
+    let message = peri_agent::middleware::capabilities::SystemMcp::connection_summary(&mw)
+        .expect("connection_summary 不应失败")
+        .expect("空池也必须产生自助更新提示");
+    let reminder = match &message.payload {
         peri_agent::session::QueuedPayload::SystemReminder(reminder) => reminder.as_reminder(),
         other => panic!("expected canonical reminder, got {other:?}"),
     };
@@ -387,10 +384,10 @@ pub(super) fn test_before_model_pushes_info_messages() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     pool.mark_initialized();
     let mw = McpMiddleware::new(Arc::clone(&pool));
-    let mut state = TestMiddlewareState::new();
+    let state = TestMiddlewareState::new();
 
     // 空缓冲：无消息
-    futures::executor::block_on(mw.push_status_changes(&mut state));
+    futures::executor::block_on(mw.push_status_changes(&state));
     assert!(state.queue.drain_all_sync().is_empty(), "空缓冲不应推送");
 
     // 两条变化 + 首条附 tool search 提示
@@ -403,7 +400,7 @@ pub(super) fn test_before_model_pushes_info_messages() {
     }
     pool.record_status_change("github", Some(&ClientStatus::Connected));
 
-    futures::executor::block_on(mw.push_status_changes(&mut state));
+    futures::executor::block_on(mw.push_status_changes(&state));
     let drained = state.queue.drain_all_sync();
     let texts: Vec<String> = drained
         .iter()
@@ -432,7 +429,7 @@ pub(super) fn test_before_model_pushes_info_messages() {
     );
 
     // 缓冲已 drain：再次调用无操作
-    futures::executor::block_on(mw.push_status_changes(&mut state));
+    futures::executor::block_on(mw.push_status_changes(&state));
     assert!(state.queue.drain_all_sync().is_empty(), "缓冲恰好一次");
 
     // 队列内消息均为 canonical Info + Lifecycle/MCP mapping
@@ -463,7 +460,7 @@ pub(super) fn test_before_model_pushes_info_messages() {
 pub(super) fn test_before_model_pushes_custom_notification_info_reminder() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     let mw = McpMiddleware::new(Arc::clone(&pool));
-    let mut state = TestMiddlewareState::new();
+    let state = TestMiddlewareState::new();
 
     pool.record_custom_notification(
         "showcase",
@@ -471,7 +468,7 @@ pub(super) fn test_before_model_pushes_custom_notification_info_reminder() {
         Some(&serde_json::json!({"runId": "run-1", "status": "started"})),
     );
 
-    futures::executor::block_on(mw.push_status_changes(&mut state));
+    futures::executor::block_on(mw.push_status_changes(&state));
     let drained = state.queue.drain_all_sync();
     assert_eq!(drained.len(), 1, "无连接状态变化时通知仍须投递");
     let message = &drained[0];
@@ -500,7 +497,7 @@ pub(super) fn test_before_model_pushes_custom_notification_info_reminder() {
     assert_eq!(reminder.metadata["method"], "demo/task-status");
     assert!(reminder.body.contains("run-1"));
 
-    futures::executor::block_on(mw.push_status_changes(&mut state));
+    futures::executor::block_on(mw.push_status_changes(&state));
     assert!(
         state.queue.drain_all_sync().is_empty(),
         "缓冲恰好 drain 一次"
@@ -513,14 +510,14 @@ pub(super) fn test_tool_search_hint_once_per_instance() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     pool.mark_initialized();
     let mw = McpMiddleware::new(Arc::clone(&pool));
-    let mut state = TestMiddlewareState::new();
+    let state = TestMiddlewareState::new();
 
     for round in 0..2 {
         pool.clients
             .write()
             .insert("github".to_string(), make_connected_handle("github", 1));
         pool.record_status_change("github", Some(&ClientStatus::Disconnected));
-        futures::executor::block_on(mw.push_status_changes(&mut state));
+        futures::executor::block_on(mw.push_status_changes(&state));
         let texts: Vec<String> = state
             .queue
             .drain_all_sync()
@@ -628,7 +625,7 @@ pub(super) async fn wait_discovered(reg: &McpSkillRegistry, server: &str) {
 /// 投影 → Started 置位；同 handle 第二轮不重复 spawn；真实空清单任务完成后
 /// 变 Discovered{[]}；全程 state 无消息推送（验收 13 半边）。
 #[tokio::test]
-pub(super) async fn before_agent_marks_started_then_completes_silently() {
+pub(super) async fn before_reason_catalog_marks_started_then_completes_silently() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     let handle = insert_skill_handle(
         &pool,
@@ -638,10 +635,12 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
     let reg = Arc::new(McpSkillRegistry::new());
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
     // 第一轮：同步置 Started（同 handle）
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     let token: HandleToken = handle.clone();
     match reg.discovery_state("srv") {
         Some(ServerDiscoveryState::Started { handle: h }) => {
@@ -649,11 +648,17 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
         }
         other => panic!("应 Started: {other:?}"),
     }
-    assert_eq!(state.messages().len(), 0, "before_agent 静默（验收 13）");
+    assert_eq!(
+        state.messages().len(),
+        0,
+        "before_reason_catalog 静默（验收 13）"
+    );
 
     // 第二轮（current_thread runtime：spawn 任务尚未被调度，投影仍见 Started）：
     // 不重复 spawn——状态仍 Started 且 handle 不变
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     match reg.discovery_state("srv") {
         Some(ServerDiscoveryState::Started { handle: h }) => {
             assert!(
@@ -676,10 +681,10 @@ pub(super) async fn before_agent_marks_started_then_completes_silently() {
     assert_eq!(state.messages().len(), 0, "发现完成仍静默");
 }
 
-/// 断连：pool 条目移除 → before_agent 投影移除 registry 条目并触发
+/// 断连：pool 条目移除 → before_reason_catalog 投影移除 registry 条目并触发
 /// on_change（恰好一次）。
 #[tokio::test]
-pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() {
+pub(super) async fn before_reason_catalog_disconnect_removes_entry_and_fires_on_change() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -690,15 +695,19 @@ pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() 
     })));
     let mw = McpMiddleware::new(Arc::clone(&pool))
         .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(reg.discovery_state("srv").is_some(), "首轮投影应置位");
     assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
 
     // 断连：移除 pool 条目 → 投影清理 registry
     pool.clients.write().remove("srv");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         reg.discovery_state("srv").is_none(),
         "断连后 registry 条目应移除"
@@ -713,16 +722,18 @@ pub(super) async fn before_agent_disconnect_removes_entry_and_fires_on_change() 
 
 /// 旧任务尚未调度时立即换代：显式断连或直接替换均独立发现，停止会 join 全部代次。
 #[tokio::test]
-pub(super) async fn before_agent_reconnect_new_handle_rescans() {
+pub(super) async fn before_reason_catalog_reconnect_new_handle_rescans() {
     for observe_disconnect in [false, true] {
         let (mut owner, pool) = owned_discovery_pool();
         let reg = Arc::new(McpSkillRegistry::new());
         let mw = McpMiddleware::new(Arc::clone(&pool))
             .with_skill_discovery(Some(Arc::clone(&reg)), AgentCancellationToken::new());
-        let mut state = AgentState::new("/tmp");
+        let mut state = TestAgentState::new("/tmp");
 
         let h1 = insert_skill_handle(&pool, "srv", vec![]);
-        Middleware::before_agent(&mw, &mut state).await.unwrap();
+        Middleware::before_reason_catalog(&mw, &mut state)
+            .await
+            .unwrap();
         let h1_token: HandleToken = h1.clone();
         match reg.discovery_state("srv") {
             Some(ServerDiscoveryState::Started { handle }) => {
@@ -734,14 +745,18 @@ pub(super) async fn before_agent_reconnect_new_handle_rescans() {
 
         if observe_disconnect {
             pool.clients.write().remove("srv");
-            Middleware::before_agent(&mw, &mut state).await.unwrap();
+            Middleware::before_reason_catalog(&mw, &mut state)
+                .await
+                .unwrap();
             assert!(reg.discovery_state("srv").is_none());
         }
 
         // 本测试运行于 current_thread；上述钩子没有让出执行权，旧任务尚未
         // 首次 poll。新代不能依赖旧任务完成、轮询重试或时间延迟才能注册。
         let h2 = insert_skill_handle(&pool, "srv", vec![]);
-        Middleware::before_agent(&mw, &mut state).await.unwrap();
+        Middleware::before_reason_catalog(&mw, &mut state)
+            .await
+            .unwrap();
         let h2_token: HandleToken = h2.clone();
         match reg.discovery_state("srv") {
             Some(ServerDiscoveryState::Started { handle }) => {
@@ -779,9 +794,9 @@ pub(super) async fn before_agent_reconnect_new_handle_rescans() {
     }
 }
 
-/// cancel token 已触发 → before_agent 零动作（不投影、不置位）。
+/// cancel token 已触发 → before_reason_catalog 零动作（不投影、不置位）。
 #[tokio::test]
-pub(super) async fn before_agent_cancelled_token_noop() {
+pub(super) async fn before_reason_catalog_cancelled_token_noop() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let reg = Arc::new(McpSkillRegistry::new());
@@ -789,9 +804,11 @@ pub(super) async fn before_agent_cancelled_token_noop() {
     cancel.cancel();
     let mw =
         McpMiddleware::new(Arc::clone(&pool)).with_skill_discovery(Some(Arc::clone(&reg)), cancel);
-    let mut state = AgentState::new("/tmp");
+    let mut state = TestAgentState::new("/tmp");
 
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert!(
         reg.discovery_state("srv").is_none(),
         "cancel 已触发不应置位"
@@ -799,14 +816,16 @@ pub(super) async fn before_agent_cancelled_token_noop() {
     assert_eq!(state.messages().len(), 0);
 }
 
-/// registry 未装配（默认 new()）→ before_agent 直接返回（无发现行为）。
+/// registry 未装配（默认 new()）→ before_reason_catalog 直接返回（无发现行为）。
 #[tokio::test]
-pub(super) async fn before_agent_without_registry_noop() {
+pub(super) async fn before_reason_catalog_without_registry_noop() {
     let (_mcp_owner, pool) = owned_discovery_pool();
     insert_skill_handle(&pool, "srv", vec![]);
     let mw = McpMiddleware::new(pool);
-    let mut state = AgentState::new("/tmp");
-    Middleware::before_agent(&mw, &mut state).await.unwrap();
+    let mut state = TestAgentState::new("/tmp");
+    Middleware::before_reason_catalog(&mw, &mut state)
+        .await
+        .unwrap();
     assert_eq!(state.messages().len(), 0);
 }
 

@@ -7,10 +7,10 @@ use super::{
     EventBus, EventBusConfig, EventHandles, ExecutorEvent, Formatter, FrozenSessionData,
     GoalController, HashSet, LangfuseBridgeLike, LoadedPlugin, McpPoolPort, McpSkillRegistry,
     MessageQueue, MiddlewareChain, MiddlewareChainAssembler, OnBgCompleteFn, ReactLLM,
-    RegisteredHook, RetryEventForwarder, RwLock, Session, SessionInbox, SessionMcpCatalogPort,
-    SessionResources, SharedToolMap, SkillRoot, StageContext, SubAgentMiddlewarePort,
-    SubagentLlmFactory, SystemPromptBuilder, TaskManager, ThreadPersistence, TodoItem,
-    ToolInvocationResolver, ToolSearchPort, UserInteractionBroker,
+    RetryEventForwarder, RwLock, Session, SessionMcpCatalogPort, SessionResources, SharedToolMap,
+    SkillRoot, StageContext, SubAgentMiddlewarePort, SubagentLlmFactory, SystemPromptBuilder,
+    TaskManager, ThreadPersistence, TodoItem, ToolInvocationResolver, ToolSearchPort,
+    UserInteractionBroker,
 };
 
 // ── 装配/构建输入（原 SessionContext 投影 + 注入面）──────────────────────────
@@ -29,7 +29,7 @@ pub struct StageBuildInput {
     /// 会话 ID（主 agent LLM session_id 注入 + 事件身份）
     pub session_id: String,
     pub attempt_id: peri_acp_types::identity::AttemptId,
-    /// 取消令牌（Session 共享）
+    /// 本轮执行令牌。
     pub cancel: tokio_util::sync::CancellationToken,
     /// 用户交互 broker（HITL 审批）
     pub broker: Arc<dyn UserInteractionBroker>,
@@ -43,9 +43,7 @@ pub struct StageBuildInput {
     pub agent_catalog: Arc<dyn peri_acp_types::ports::AgentCatalogPort>,
     /// 已加载插件
     pub plugin_loaded: Vec<LoadedPlugin>,
-    /// Hook 组（每组一个 HookMiddleware 实例）
-    pub hook_groups: Vec<Vec<RegisteredHook>>,
-    /// session 启动来源（hook 注入用）
+    /// session 启动来源
     pub session_start_source: Option<String>,
     /// Cron 调度器端口（print 模式 turn 级 CronOwner 用）
     pub cron_scheduler: Option<Arc<dyn CronSchedulerPort>>,
@@ -62,16 +60,12 @@ pub struct StageBuildInput {
     /// 当前会话 thread ID
     pub thread_id: Option<String>,
     /// 会话级后台结果处理责任 owner（ACP 宿主跨 prompt 注入；None 时本地新建）。
-    pub async_result_mailbox: Option<Arc<crate::session::async_result_mailbox::AsyncResultMailbox>>,
     /// 会话级后台异步摘要任务（ACP 宿主跨 prompt 注入；None 时本地新建）。
     pub pending_compact: Option<Arc<crate::agent::stages::compact::PendingCompact>>,
-    /// Host-owned bounded consumption ledger, shared across ordinary user turns.
-    pub compact_exposure:
-        Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
     // ── 注入面（原 ACP 特有构造）──
-    /// 模型名称（GitAttribution / hook 注入用）
+    /// 模型名称（GitAttribution 用）
     pub model_name: String,
-    /// 模型显示名（hook / Langfuse bridge 用）
+    /// 模型显示名（Langfuse bridge 用）
     pub provider_name: String,
     /// 上下文窗口（已含 context_1m 调整；token 监控）
     pub context_window: u32,
@@ -99,11 +93,6 @@ pub struct StageBuildInput {
     pub langfuse_bridge_factory: Option<Arc<dyn Fn() -> Arc<dyn LangfuseBridgeLike> + Send + Sync>>,
     /// 会话级共享 v2 MessageQueue（每 turn 同一实例，跨 turn 存活）
     pub shared_queue: MessageQueue,
-    /// 会话级 SessionInbox（allow_await_wake 路径；ACP 装配点判断）
-    pub idle_inbox: Option<Arc<SessionInbox>>,
-    /// 会话级 idle-suspended 标志（await_wake 挂起期间置 true；宿主
-    /// dispatch_prompt_turn 据此把挂起期间到达的用户 prompt 注入 inbox）。
-    pub idle_suspended_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// session 级 cron bridge 惰性启动器（SessionManager 路径；无则走
     /// print 模式 turn 级 CronOwner）
     pub launch_cron_bridge: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
@@ -118,10 +107,6 @@ pub struct StageBuildInput {
     pub command_registry: Option<Arc<CommandRegistry>>,
     /// tool invocation resolver（wrapper-aware canonical resolver）
     pub tool_invocation_resolver: Arc<dyn ToolInvocationResolver>,
-    /// compact 前置 hook（hook_groups 非空时 ACP 装配点构造）
-    pub compact_pre_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    /// compact 后置 hook（hook_groups 非空时 ACP 装配点构造）
-    pub compact_post_hook: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
     /// 装配期关闭的 middleware 名集合（源自当前 `FrozenSessionData` 的
     /// `v2_frozen.meta_harness.disabled_middlewares` 投影；
     /// 顶层链过滤——设计 §2.5）。
@@ -211,11 +196,10 @@ pub struct AgentComponents {
 // 本函数不再挂载 turn 级 CronOwner——经注入的 `launch_cron_bridge` 触发。
 //
 // 仅 print 模式（-p，无 SessionManager）走本函数的 turn 级挂载：
-// 1. 创建 SessionInbox（await-wake wrapper around shared_queue）。
-// 2. 从 CronScheduler 端口订阅 trigger_rx。
-// 3. 启动 CronTrigger→String 桥接任务。
-// 4. 创建并启动 CronOwner（trigger_rx → inbox）。
-// 5. 通过 Session::set_async_owners 注入到 Session。
+// 1. 从 CronScheduler 端口订阅 trigger_rx。
+// 2. 启动 CronTrigger→String 桥接任务。
+// 3. 创建并启动 CronOwner（trigger_rx → inbox）。
+// 4. 通过 Session::set_async_owners 注入到 Session。
 
 /// v2 builder 产物
 pub struct V2AgentOutput {
@@ -275,27 +259,15 @@ pub fn build_stage_context(
     let compact_llm_for_v2 = auxiliary_model
         .clone()
         .or_else(|| cached_llm.map(|c| c.auxiliary_model.clone()));
-    // 异步压缩只由冻结的 beta flag 开启；装配期读取一次，执行路径不重读配置。
-    let async_compact = frozen_session
-        .v2_frozen()
-        .beta_flags
-        .is_enabled(peri_acp_types::beta_flags::ASYNC_COMPACT_V1);
 
     // 提取 cron_scheduler（端口直接 subscribe；无 SessionManager 的 print 路径）
     let cron_scheduler = input.cron_scheduler.clone();
 
     // 会话级共享变量（注入面）
     let shared_queue = input.shared_queue.clone();
-    let idle_inbox = input.idle_inbox.clone();
 
     // 无 session manager 时只在此创建一次回退实例，工具、host 与后台 probe 必须同源。
     let task_manager = task_manager.unwrap_or_else(|| Arc::new(TaskManager::new()));
-    // 有界等待：从本会话首次出现未结算任务起算，超过 HANDOFF_MAX_WAIT 后
-    // 不再无限等待，改由 loop 退出路径写可观测交接（§7.3）。
-    let bounded_wait = crate::agent::async_tasks::handoff::BoundedWait::new(
-        crate::agent::async_tasks::handoff::handoff_max_wait(),
-    );
-    // 完成提醒读取后台活动本身；turn 等待另受有界计时器约束。
     let has_active_background_tasks: Option<Arc<dyn Fn() -> bool + Send + Sync>> = {
         let manager = task_manager.clone();
         let mcp_pool = input.mcp_pool.clone();
@@ -307,47 +279,6 @@ pub fn build_stage_context(
                     .is_some_and(|pool| pool.has_active_tasks(&session_id))
         }))
     };
-    let idle_should_wait: Option<Arc<dyn Fn() -> bool + Send + Sync>> = {
-        let manager = task_manager.clone();
-        let mcp_pool = input.mcp_pool.clone();
-        let session_id = session_id.clone();
-        let bounded_wait = Arc::clone(&bounded_wait);
-        Some(Arc::new(move || {
-            let mcp_busy = mcp_pool
-                .as_ref()
-                .is_some_and(|pool| pool.has_active_tasks(&session_id));
-            bounded_wait.should_wait(manager.active_count() > 0 || mcp_busy)
-        }))
-    };
-    let handoff_deadline: Option<Arc<dyn Fn() -> Option<tokio::time::Instant> + Send + Sync>> = {
-        let bounded_wait = Arc::clone(&bounded_wait);
-        Some(Arc::new(move || bounded_wait.deadline()))
-    };
-    let pending_handoff: Option<
-        Arc<dyn Fn() -> Option<crate::agent::async_tasks::handoff::PendingHandoff> + Send + Sync>,
-    > = {
-        let manager = task_manager.clone();
-        let bounded_wait = Arc::clone(&bounded_wait);
-        Some(Arc::new(move || {
-            if !bounded_wait.take_due() {
-                return None;
-            }
-            let tasks = manager.pending_handoff_tasks();
-            if tasks.is_empty() {
-                return None;
-            }
-            Some(
-                crate::agent::async_tasks::handoff::PendingHandoff::bounded_wait(
-                    tasks,
-                    bounded_wait.waited(),
-                ),
-            )
-        }))
-    };
-    // Subscribe before the Receive loop can probe active_count. The watch
-    // version is only a retained wake signal; registry remains the state owner.
-    let idle_registry = task_manager.registry().subscribe_activity();
-
     // 调用 build_agent 构造完整 agent（含中间件链 + LLM）
     // L3：build_agent 消费的字段先 clone 一份（host 注入需要在主 session
     // 创建后使用同一份数据）
@@ -394,10 +325,13 @@ pub fn build_stage_context(
     session.set_frozen_local_md(frozen_session.claude_local_md().map(Arc::from));
     session.bind_live_frozen(frozen_session.live_snapshot());
 
-    let turn = session.start_attempt_with_id(input.attempt_id.clone());
+    let turn = crate::session::AttemptContext::new_with_attempt_id(
+        Arc::from(cwd.as_str()),
+        Arc::new(cancel_arc.child_token()),
+        input.attempt_id.clone(),
+    );
     let transcript = session.transcript();
     let queue = session.queue().clone();
-    let async_result_mailbox = session.async_result_mailbox();
 
     // 创建 EventBus
     let (event_bus, event_handles) = EventBus::new(EventBusConfig::default());
@@ -427,6 +361,7 @@ pub fn build_stage_context(
             task_manager: &task_manager,
             on_bg_complete: &on_bg_complete,
             bg_event_tx,
+            compact_llm: compact_llm_for_v2.clone(),
         },
     );
 
@@ -460,8 +395,6 @@ pub fn build_stage_context(
     // collect_tools 借用后被 move 进 builder，顺序不可调换）
     let builder = StageContext::builder(turn, transcript, queue)
         .with_agent_id(main_agent_id)
-        .with_async_result_mailbox(async_result_mailbox)
-        .with_compact_exposure(session.compact_exposure())
         .with_pending_compact(session.pending_compact())
         .with_llm(react_llm)
         .with_tools(session_tools)
@@ -474,30 +407,14 @@ pub fn build_stage_context(
 
     let builder = dependencies::configure_stage(
         builder,
-        input,
         dependencies::StageDependencies {
             goal_controller,
             context_budget,
             compact_config,
             compact_llm_for_v2,
-            async_compact,
-            idle_inbox,
-            idle_should_wait,
             has_active_background_tasks,
         },
     );
-
-    let builder = builder.with_idle_registry(idle_registry);
-    let builder = if let Some(probe) = pending_handoff {
-        builder.with_pending_handoff(probe)
-    } else {
-        builder
-    };
-    let builder = if let Some(probe) = handoff_deadline {
-        builder.with_handoff_deadline(probe)
-    } else {
-        builder
-    };
 
     let context = builder.build();
     input
@@ -524,7 +441,6 @@ impl Debug for StageBuildInput {
             .field("session_id", &self.session_id)
             .field("plugin_skill_roots_len", &self.plugin_skill_roots.len())
             .field("plugin_loaded_len", &self.plugin_loaded.len())
-            .field("hook_groups_len", &self.hook_groups.len())
             .field(
                 "session_start_source_present",
                 &self.session_start_source.is_some(),
@@ -540,10 +456,6 @@ impl Debug for StageBuildInput {
                 &self.session_resources.is_some(),
             )
             .field("thread_id_present", &self.thread_id.is_some())
-            .field(
-                "async_result_mailbox_present",
-                &self.async_result_mailbox.is_some(),
-            )
             .field("pending_compact_present", &self.pending_compact.is_some())
             .field("model_name", &self.model_name)
             .field("provider_name", &self.provider_name)
@@ -555,11 +467,6 @@ impl Debug for StageBuildInput {
                 &self.langfuse_bridge_factory.is_some(),
             )
             .field("frozen_decoder_present", &self.frozen_decoder.is_some())
-            .field("idle_inbox_present", &self.idle_inbox.is_some())
-            .field(
-                "idle_suspended_flag_present",
-                &self.idle_suspended_flag.is_some(),
-            )
             .field(
                 "launch_cron_bridge_present",
                 &self.launch_cron_bridge.is_some(),
@@ -573,11 +480,6 @@ impl Debug for StageBuildInput {
                 &self.mcp_skill_registry.is_some(),
             )
             .field("command_registry_present", &self.command_registry.is_some())
-            .field("compact_pre_hook_present", &self.compact_pre_hook.is_some())
-            .field(
-                "compact_post_hook_present",
-                &self.compact_post_hook.is_some(),
-            )
             .field(
                 "meta_harness_disabled_len",
                 &self.meta_harness_disabled.len(),

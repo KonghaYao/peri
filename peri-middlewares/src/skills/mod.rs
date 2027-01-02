@@ -31,8 +31,6 @@ pub use skills_middleware::format_discovery_protocol;
 pub use skills_middleware::format_discovery_protocol_for_tools;
 pub(crate) use skills_middleware::skill_activation_failed_message;
 pub(crate) use skills_middleware::skill_ambiguous_message;
-pub(crate) use skills_middleware::skill_catalog_failed_message;
-pub(crate) use skills_middleware::skill_catalog_initializing_message;
 pub(crate) use skills_middleware::skill_catalog_unavailable_message;
 pub(crate) use skills_middleware::skill_not_found_message;
 pub(crate) use skills_middleware::skill_preload_budget_message;

@@ -45,7 +45,7 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
     assert_eq!(
         late.disposition,
         MqEnqueueDisposition::Existing,
-        "已终态的不同结果 ID 只能成功 no-op"
+        "已终态 child 的不同结果 ID 只成功 no-op"
     );
     assert_eq!(
         terminal_facts(&fixture, &child).await,
@@ -71,7 +71,7 @@ async fn finalize_does_not_overwrite_terminal_with_a_different_result_id() {
     }
 }
 
-/// 同一结果 ID 重复结算仍是幂等 no-op（判据是 ID 已落地，不是状态相同）。
+/// 已终态 child 的重放与变化正文（含 panic 兜底）都是成功 no-op，保留首次结果。
 #[tokio::test]
 async fn finalize_replaying_the_same_result_id_is_a_noop() {
     use peri_acp_types::thread::{AgentStatus, WorkState};
@@ -80,27 +80,92 @@ async fn finalize_replaying_the_same_result_id_is_a_noop() {
     let child = fixture.thread("child").await;
     let target = fixture.thread("parent").await;
     let id = MessageId::new();
-    for (status, body) in [
-        (AgentStatus::Done, "result A"),
-        (AgentStatus::Error, "panic B"),
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
     ] {
-        fixture
+        let outcome = fixture
             .data
             .finalize_child_terminal(
                 &child,
-                status,
+                AgentStatus::Done,
                 WorkState::Idle,
                 &target,
-                terminal_input(id, body),
+                terminal_input(id, "result A"),
             )
             .await
             .unwrap();
+        assert_eq!(outcome.disposition, expected);
     }
+    let replay = fixture
+        .data
+        .finalize_child_terminal(
+            &child,
+            AgentStatus::Error,
+            WorkState::Idle,
+            &target,
+            terminal_input(id, "panic B"),
+        )
+        .await
+        .expect("已终态 child 的重复/变化结算必须成功 no-op");
+    assert_eq!(replay.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         terminal_facts(&fixture, &child).await,
         ("done".to_owned(), Some("idle".to_owned()))
     );
     assert_eq!(super::mq_count(&fixture, &target).await, 1);
+}
+
+#[tokio::test]
+async fn retried_result_cannot_terminate_a_resumed_child() {
+    use peri_acp_types::thread::{AgentStatus, WorkState};
+
+    let fixture = Fixture::new().await;
+    let child = fixture.thread("child").await;
+    let target = fixture.thread("parent").await;
+    let message = terminal_input(MessageId::new(), "original result");
+    for expected in [
+        MqEnqueueDisposition::Inserted,
+        MqEnqueueDisposition::Existing,
+        MqEnqueueDisposition::AlreadyHandedOff,
+    ] {
+        let outcome = fixture
+            .data
+            .finalize_child_terminal(
+                &child,
+                AgentStatus::Done,
+                WorkState::Idle,
+                &target,
+                message.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.disposition, expected);
+        if expected == MqEnqueueDisposition::Inserted {
+            sqlx::query(
+                "UPDATE threads SET agent_status = 'active', work_state = 'working' WHERE id = ?1",
+            )
+            .bind(child.as_str())
+            .execute(&fixture.store.database.pool)
+            .await
+            .unwrap();
+        } else if expected == MqEnqueueDisposition::Existing {
+            assert_eq!(super::mq_count(&fixture, &target).await, 1);
+            fixture
+                .data
+                .mq_receive(
+                    &target,
+                    super::selection(&outcome.entry, super::MqReceiveDisposition::Commit),
+                )
+                .await
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        terminal_facts(&fixture, &child).await,
+        ("active".to_owned(), Some("working".to_owned()))
+    );
+    assert_eq!(super::mq_count(&fixture, &target).await, 0);
 }
 
 /// 结果投递回 child 自己（恢复期自投递）不是新的接收方，不得提升工作意图。
@@ -265,7 +330,11 @@ async fn late_finalize_converges_terminal_child_residual_working() {
             )
             .await
             .unwrap();
-        assert_eq!(outcome.disposition, MqEnqueueDisposition::Existing);
+        assert_eq!(
+            outcome.disposition,
+            MqEnqueueDisposition::Existing,
+            "迟到结算成功 no-op"
+        );
         assert_eq!(
             terminal_facts(&fixture, &child).await,
             (

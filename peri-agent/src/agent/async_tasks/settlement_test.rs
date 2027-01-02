@@ -103,6 +103,7 @@ async fn all_owned_kinds_publish_before_terminal_and_wake_idle_consumer() {
 #[test]
 fn rejected_delivery_is_visible_retained_and_retried_once() {
     let (registry, ticket) = registered(BgTaskKind::Agent);
+    assert!(registry.expects_delivery(), "直属 Agent 仍需向父会话回报");
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |result, kind| {
@@ -120,6 +121,7 @@ fn rejected_delivery_is_visible_retained_and_retried_once() {
     ));
     assert_eq!(registry.active_count(), 1);
     assert_eq!(registry.snapshot().tasks[0].status, "delivery_pending");
+    assert!(registry.expects_delivery());
     assert!(matches!(
         registry.cancel("task"),
         Err(BackgroundRegistryError::TaskCompleting(_))
@@ -127,6 +129,7 @@ fn rejected_delivery_is_visible_retained_and_retried_once() {
     assert_eq!(registry.retry_pending_deliveries(), 1);
     assert_eq!(registry.active_count(), 0);
     assert_eq!(registry.snapshot().tasks[0].status, "completed");
+    assert!(!registry.expects_delivery());
     assert!(!registry
         .settle_completed(&ticket, result(), delivery)
         .expect("the settle completed fixture result is required for this assertion"));
@@ -159,6 +162,8 @@ fn cancelled_shell_cleanup_is_delivered_without_ghost_completion() {
     registry
         .cancel("task")
         .expect("the cancel fixture result is required for this assertion");
+    assert_eq!(registry.active_count(), 0);
+    assert!(registry.expects_delivery(), "清理回执尚未入队");
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |result, kind| {
@@ -175,6 +180,7 @@ fn cancelled_shell_cleanup_is_delivered_without_ghost_completion() {
         .expect("the settle completed fixture result is required for this assertion"));
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     assert_eq!(registry.snapshot().tasks[0].status, "cancelled");
+    assert!(!registry.expects_delivery());
 }
 
 #[test]
@@ -199,10 +205,14 @@ fn cancelled_cleanup_retry_cannot_report_idle_while_delivery_is_in_flight() {
     let attempts = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&attempts);
     let delivery: OnBgCompleteFn = Arc::new(move |_, _| {
-        assert!(!owner
+        let registry = owner
             .upgrade()
-            .expect("the upgrade fixture result is required for this assertion")
-            .external_settled());
+            .expect("the upgrade fixture result is required for this assertion");
+        assert!(!registry.external_settled());
+        assert!(
+            registry.expects_delivery(),
+            "原投递和重试中的结果都尚未提交"
+        );
         if called.fetch_add(1, Ordering::SeqCst) == 0 {
             Err("temporarily unavailable".into())
         } else {
@@ -213,8 +223,10 @@ fn cancelled_cleanup_retry_cannot_report_idle_while_delivery_is_in_flight() {
         .settle_completed(&ticket, result(), delivery)
         .is_err());
     assert!(!registry.external_settled());
+    assert!(registry.expects_delivery(), "取消后的清理结果仍待重投");
     assert_eq!(registry.retry_pending_deliveries(), 1);
     assert!(registry.external_settled());
+    assert!(!registry.expects_delivery());
 }
 
 /// [回归测试] 当前进程的暂时投递失败不能依赖下一次用户输入才能恢复。
@@ -479,7 +491,7 @@ async fn automatic_retry_uses_original_delivery_identity_without_duplicate_queue
 }
 
 #[test]
-fn frozen_queue_route_rejects_conflicting_payload_or_source_without_waking() {
+fn frozen_queue_route_ignores_changed_payload_and_rejects_conflicting_source_without_waking() {
     let queue = MessageQueue::new();
     let mut wake = queue.subscribe_wake();
     let route =
@@ -500,14 +512,13 @@ fn frozen_queue_route_rejects_conflicting_payload_or_source_without_waking() {
     changed.output = "changed payload".into();
     let changed_reminder =
         crate::session::async_router::background_result_reminder(&changed, BgTaskKind::Agent);
-    assert!(route
+    route
         .accept(
             delivery_id,
             &changed_reminder,
-            MessageSource::SubAgentComplete
+            MessageSource::SubAgentComplete,
         )
-        .unwrap_err()
-        .contains("conflicting"));
+        .expect("非严格来源复用旧 ID 变化正文按既有忽略，不重复唤醒");
     assert!(route
         .accept(delivery_id, &reminder, MessageSource::ShellComplete)
         .unwrap_err()
@@ -639,6 +650,7 @@ async fn aborted_agent_does_not_fabricate_cleanup_delivery() {
     tokio::task::yield_now().await;
     tokio::time::advance(std::time::Duration::from_millis(2999)).await;
     assert!(!abort.is_finished());
+    assert!(registry.expects_delivery(), "协作取消仍可回报");
     tokio::time::advance(std::time::Duration::from_millis(1)).await;
     tokio::task::yield_now().await;
     tokio::task::yield_now().await;
@@ -647,6 +659,10 @@ async fn aborted_agent_does_not_fabricate_cleanup_delivery() {
     assert_eq!(registry.snapshot().tasks[0].status, "cancelled");
     registry.scope.close();
     assert!(!registry.scope.wait().await);
+    assert!(
+        !registry.expects_delivery(),
+        "强制中断后没有可唤醒执行的生产者"
+    );
     assert!(
         !registry.scope.is_idle(),
         "abort lost execution cleanup evidence"
@@ -743,7 +759,6 @@ fn terminal_settlement_must_not_block_the_only_runtime_worker() {
 /// 重试成功后同一结果才结算并落库。
 #[tokio::test]
 async fn awaited_settlement_retries_a_failed_commit_before_acknowledging() {
-    use crate::session::async_result_mailbox::AsyncResultMailbox;
     use crate::session::test_resources::TestSession;
     use peri_acp_types::session::MessageSource;
     use peri_acp_types::system_reminder::TrustedSystemReminder;
@@ -788,18 +803,13 @@ async fn awaited_settlement_retries_a_failed_commit_before_acknowledging() {
     }
 
     let session = TestSession::open().await;
-    let mailbox = Arc::new(AsyncResultMailbox::new("session", "thread"));
     let route = Arc::new(FirstCommitReadOnly {
-        failing:
-            crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
-                MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
-                Arc::clone(&mailbox),
-            ),
-        writable:
-            crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
-                session.queue(),
-                Arc::clone(&mailbox),
-            ),
+        failing: crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
+            MessageQueue::bind(session.read_only_resources().await, session.thread_id()),
+        ),
+        writable: crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(
+            session.queue(),
+        ),
         attempts: AtomicUsize::new(0),
     });
     let delivery = crate::session::bg_complete::task_bg_complete_callback(route.clone());

@@ -79,6 +79,24 @@ fn c2_chain_collection_matches_static_declaration() {
 /// C2 契约 3：关闭 DefaultSystemPromptMiddleware / LangMiddleware → 链上
 /// 无持有者、收集结果无对应段落（基础段 + persona / language 全部消失）。
 #[test]
+fn default_system_prompt_continues_from_compacted_progress() {
+    let sections = DefaultSystemPromptMiddleware::sections(None);
+    let runtime = sections
+        .iter()
+        .find(|section| section.id == "07_runtime")
+        .expect("base prompt must carry 07_runtime section");
+    let content = runtime.content.as_str();
+    assert!(content.contains("cumulative modified-files list"));
+    assert!(content.contains("pending-edit verbatim snippet"));
+    assert!(content.contains("instead of pre-reading all files"));
+    assert!(content.contains(
+        "the final answer must cover all historical modifications, not only the latest round"
+    ));
+}
+
+/// C2 契约 3：关闭 DefaultSystemPromptMiddleware / LangMiddleware → 链上
+/// 无持有者、收集结果无对应段落（基础段 + persona / language 全部消失）。
+#[test]
 fn c2_disable_holders_removes_sections_from_chain() {
     let mut ctx = super::base_context();
     ctx.meta_harness_disabled
@@ -251,10 +269,9 @@ impl GoalController for ReminderGoalController {
 }
 
 /// [回归测试] fallback manager 曾仅注入工具，未注入完成提醒 probe 与子任务 host。
-/// 经真实 stage builder 和生产 Todo/Goal 槽位装配，不手工设置 idle_should_wait。
+/// 用真实阶段装配验证 Todo、Goal 和子任务宿主共享同一任务管理器。
 #[tokio::test]
 async fn test_stage_completion_reminders_share_assembled_task_manager() {
-    use peri_acp_types::session::SessionInbox;
     use peri_acp_types::tasks::{BgTaskKind, BgTaskRegistration, TaskManager as _};
     use peri_agent::agent::react::AgentOutput;
     use peri_agent::agent::stages::middleware_runner;
@@ -298,7 +315,6 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 permission_mode: SharedPermissionMode::new(PermissionMode::Default),
                 plugin_skill_roots: vec![],
                 plugin_loaded: vec![],
-                hook_groups: vec![],
                 session_start_source: None,
                 cron_scheduler: None,
                 mcp_pool: None,
@@ -307,9 +323,7 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 shared_tools: Arc::new(RwLock::new(BTreeMap::new())),
                 session_resources: None,
                 thread_id: None,
-                async_result_mailbox: None,
                 pending_compact: None,
-                compact_exposure: Arc::default(),
                 model_name: "test".into(),
                 provider_name: "test".into(),
                 context_window: 128_000,
@@ -330,17 +344,13 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
                 render_system_prompt: Arc::new(|_, _| String::new()),
                 system_builder: Arc::new(|_, _, _, _| String::new()),
                 langfuse_bridge_factory: None,
-                shared_queue: queue.clone(),
-                idle_inbox: Some(Arc::new(SessionInbox::new(Arc::new(queue)))),
-                idle_suspended_flag: None,
+                shared_queue: queue,
                 launch_cron_bridge: None,
                 launch_mcp_subscription: None,
                 mcp_skill_registry: None,
                 command_registry: None,
                 tool_invocation_resolver: Arc::new(peri_agent::tools::DirectToolInvocationResolver),
-                compact_pre_hook: None,
                 frozen_decoder: None,
-                compact_post_hook: None,
                 meta_harness_disabled: Default::default(),
             };
             let assembler = CaptureAssembler(parking_lot::Mutex::new(None));
@@ -474,13 +484,134 @@ async fn test_stage_completion_reminders_share_assembled_task_manager() {
             assert_eq!(built.session.queue().drain_all_sync().len(), 1);
             assert_eq!(controller.0.load(std::sync::atomic::Ordering::SeqCst), 1);
             let mut blocked = output;
-            blocked.block_continue = Some("stop_hook_block".into());
+            blocked.block_continue = Some("earlier_reminder".into());
             let result = middleware_runner::run_after_agent(&built.context, blocked)
                 .await
                 .unwrap();
-            assert_eq!(result.block_continue.as_deref(), Some("stop_hook_block"));
+            assert_eq!(result.block_continue.as_deref(), Some("earlier_reminder"));
             assert!(built.session.queue().is_empty_sync());
             assert_eq!(controller.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
     }
+}
+
+/// [回归测试] 主会话 stage 装配必须把 compact 策略、有效窗口与摘要模型
+/// 写入子任务宿主，子代理才能继承主会话的自动压缩配置。
+#[tokio::test]
+async fn subagent_host_inherits_stage_compact_policy() {
+    use peri_acp_types::compact::CompactConfig;
+    use peri_agent::session::exec::executor::FrozenSessionData;
+    use peri_agent::session::exec::stage_builder;
+    use peri_agent::session::exec::stage_builder::StageBuildInput;
+    use peri_agent::session::FrozenContext;
+    use peri_agent::session::MessageQueue;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let queue = MessageQueue::new();
+    let compact_config = CompactConfig {
+        async_compact_threshold: 0.42,
+        ..CompactConfig::default()
+    };
+    let input = StageBuildInput {
+        agent_catalog: Arc::new(crate::host_ports::NoopAgentCatalog),
+        cwd: fixture.path().to_string_lossy().into_owned(),
+        session_id: "compact-assembly".into(),
+        attempt_id: peri_acp_types::identity::AttemptId::new(),
+        cancel: Default::default(),
+        broker: Arc::new(FakeBroker),
+        permission_mode: SharedPermissionMode::new(PermissionMode::Default),
+        plugin_skill_roots: vec![],
+        plugin_loaded: vec![],
+        session_start_source: None,
+        cron_scheduler: None,
+        mcp_pool: None,
+        session_mcp_catalog: None,
+        tool_search_index: Arc::new(ToolSearchIndex::new()),
+        shared_tools: Arc::new(RwLock::new(BTreeMap::new())),
+        session_resources: None,
+        thread_id: None,
+        pending_compact: None,
+        model_name: "test".into(),
+        provider_name: "test".into(),
+        context_window: 4_096,
+        language: None,
+        compact_config: compact_config.clone(),
+        retry_events: Default::default(),
+        primary_llm_factory: Arc::new(|| Arc::new(FakeModel)),
+        auto_classifier_factory: Arc::new(|| {
+            Arc::new(tokio::sync::Mutex::new(Box::new(FakeModel)))
+        }),
+        llm_factory: Arc::new(|_| {
+            crate::subagent::test_support::fixture_source(Arc::new(FakeLlm), "fixture-scripted")
+        }),
+        provider_fp: "test".into(),
+        render_system_prompt: Arc::new(|_, _| String::new()),
+        system_builder: Arc::new(|_, _, _, _| String::new()),
+        langfuse_bridge_factory: None,
+        shared_queue: queue,
+        launch_cron_bridge: None,
+        launch_mcp_subscription: None,
+        mcp_skill_registry: None,
+        command_registry: None,
+        tool_invocation_resolver: Arc::new(peri_agent::tools::DirectToolInvocationResolver),
+        frozen_decoder: None,
+        meta_harness_disabled: Default::default(),
+    };
+    let auxiliary: Option<Arc<dyn peri_model::Model>> = Some(Arc::new(FakeModel));
+    let (built, _) = stage_builder::build_stage_context(
+        &input,
+        &ProductionChainAssembler,
+        None,
+        FrozenSessionData::from_frozen_parts(FrozenContext::builder().build(), None),
+        Arc::new(FakeEventHandler),
+        None,
+        vec![],
+        None,
+        auxiliary.clone(),
+        Default::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        built.context.compact.compact_config.as_ref(),
+        Some(&compact_config),
+        "主 StageContext 必须携带 compact_config"
+    );
+    assert_eq!(
+        built
+            .context
+            .compact
+            .context_budget
+            .as_ref()
+            .map(|budget| budget.context_window),
+        Some(4_096),
+        "主 StageContext 必须按有效窗口构造预算"
+    );
+    assert!(built.context.compact.compact_llm.is_some());
+
+    let host = built
+        .session
+        .subagent_host()
+        .expect("主 session 应挂载子任务 host");
+    assert_eq!(
+        host.compact_config.as_ref(),
+        Some(&compact_config),
+        "子任务 host 必须继承 compact_config"
+    );
+    assert_eq!(
+        host.context_window,
+        Some(4_096),
+        "子任务 host 必须携带父 effective_context_window 回退值"
+    );
+    let host_llm = host
+        .compact_llm
+        .as_ref()
+        .expect("子任务 host 必须携带摘要模型 compact_llm");
+    assert!(Arc::ptr_eq(
+        host_llm,
+        auxiliary.as_ref().expect("auxiliary model")
+    ));
 }

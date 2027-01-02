@@ -1,4 +1,26 @@
-# 本机编译缓存（sccache）使用说明
+# 本机快速验证与编译缓存
+
+<a id="quick"></a>
+## 改一处代码后快速验证
+
+反复修改同一个功能时，先用 `--test-only` 运行相关用例，改完再用 `mise run quick` 检查直接改动的包。
+在仓库根目录运行，每步打印实际命令和用时。Clippy 失败后不会继续编译测试。
+
+```bash
+mise run quick -- -p peri-agent --test-only user_input_mailbox
+mise run quick
+mise run quick -- -p peri-agent --test-only --exact session::user_input_mailbox::tests::takeback_fences_abandoned_enqueue_before_cold_recovery
+mise run quick -- -p peri-agent --test stream_interruption_test
+mise run quick -- -p peri-tui --bin peri --lint-only
+```
+
+- 默认读取工作树、暂存区和未跟踪文件，选择直接改动的包。共享构建输入触发 workspace 范围。没有命中时需显式指定 `-p`。重复使用 `-p` 可选择多个包，显式选择会替代自动选择。
+- 默认目标是 `--lib`。此时 Clippy 使用测试配置，覆盖库单测和共享代码，跳过 `#[cfg(not(test))]` 分支。改了集成测试或二进制时，用 `--test NAME` 或 `--bin NAME` 指定对应目标。测试名过滤只影响 nextest 的执行范围，零命中返回失败。
+- 复用 Cargo 补丁、锁文件和 nextest 默认配置。快检不扩展反向依赖，不能替代[提交门和 CI](../standards/testing.md#test-gates-001)。检查依赖方用 `mise run check:changed`，全量检查用 `mise run lint` 和 `mise run test`。
+- 同一轮迭代尽量固定包、目标、profile 和 target 路径。Cargo 默认允许开发构建增量编译。若本地继承了 CI 的 `CARGO_INCREMENTAL=0`，可在开发终端执行 `unset CARGO_INCREMENTAL`。增量缓存需要额外磁盘空间，首轮可能更慢。无需安装 sccache。
+- 比较速度时，先各预热一次，再每轮实际修改同一处测试输入，至少记录三次并比较中位数。避免同时启动多个使用相同 target 的 Cargo 进程。看到 `Blocking waiting for file lock` 时应把锁等待单独记录。
+
+## 可选的 sccache
 
 本页记录在本机复用 Rust/C 编译产物的 opt-in 方案：用法、命中条件、能力边界与回退。
 它不构成仓库规则；权威构建入口仍是 `scripts/cargo-rmcp-patched.sh`，缓存能力边界以

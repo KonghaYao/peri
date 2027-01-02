@@ -69,7 +69,6 @@ async fn active_execution_directory_invalidates_file_cache_and_updates_title() {
         SERVICE_SNAPSHOT.state().read().model_alias,
         "workspace-model"
     );
-    assert_eq!(HOOK_LIST.state().read()[0].plugin_name, "target-hooks");
     assert_eq!(MCP_SERVERS.state().read()[0].name, "target-mcp");
     ACTIVE_EXECUTION_CWD.set(None);
     ACTIVE_SESSION_ID.set(String::new());
@@ -91,7 +90,6 @@ async fn closing_session_clears_session_projection_on_next_commit() {
     ACTIVE_SESSION_ID.set(String::new());
     super::tick_once(&source, &mut refresh).await.expect("closing session clears session projection on next commit: fixture task and request must complete successfully");
     assert!(CURRENT_SESSION_TITLE.state().read().is_empty());
-    assert!(HOOK_LIST.state().read().is_empty());
     assert!(PLUGIN_LIST.state().read().is_empty());
     assert!(MCP_SERVERS.state().read().is_empty());
     assert!(CRON_JOBS.state().read().is_empty());

@@ -3,7 +3,6 @@
 use super::AgentOverrides;
 use super::AgentRuntime;
 use super::Arc;
-use super::AtomicBool;
 use super::BaseMessage;
 use super::CancellationToken;
 use super::CommandRegistry;
@@ -19,7 +18,6 @@ use super::SessionResources;
 use super::SharedPermissionMode;
 use super::ThreadId;
 use super::Utc;
-use super::WorkState;
 
 /// 后台任务管理器工厂（装配注入面）：session 创建时调用一次，产出 per-session
 /// 的 `Arc<dyn TaskManager>`（Agent 层 per-session 聚合：registry + bg shell 执行；
@@ -58,25 +56,13 @@ pub struct AcpSession {
     /// 内部 `Arc<Mutex<VecDeque>> + Arc<Notify>`，clone 共享底层。
     pub v2_message_queue: peri_acp_types::session::MessageQueue,
     pub(crate) activation: Arc<SessionActivation>,
-    /// Session-level inbox (await-wake wrapper around v2_message_queue).
-    ///
-    /// Created lazily on first access via `SessionManager::session_inbox_for`.
-    /// Used by the executor to block during idle (`await_wake`) and by
-    /// `AsyncRouter` to push bg_results/workflow events with wake notification.
-    ///
-    /// `None` means the session doesn't support async wake (e.g., print mode
-    /// without a SessionManager). The executor falls back to direct return.
+    /// 长驻收件路径，Loop 退出后仍接收任务回报。
     pub session_inbox: Option<Arc<peri_acp_types::session::SessionInbox>>,
     /// Agent-owned user input lifecycle, shared across prompt attempts.
     pub(crate) user_input_mailbox:
         Option<Arc<peri_agent::session::user_input_mailbox::UserInputMailbox>>,
-    /// 会话级后台结果处理责任 owner（跨 prompt 复用；关闭会话即释放）。
-    pub(crate) async_result_mailbox:
-        Arc<peri_agent::session::async_result_mailbox::AsyncResultMailbox>,
     /// Bounded runtime evidence, retained across normal prompts and dropped on cold load.
-    pub(crate) compact_exposure:
-        Arc<parking_lot::Mutex<peri_agent::agent::compact_v2::exposure::ExposureLedger>>,
-    /// 会话级后台异步摘要任务；跨 turn 存活，显式取消/关闭/rewind 失效。
+    /// 会话级后台异步摘要任务；跨 turn 存活，关闭/rewind 失效。
     pub(crate) pending_compact: Arc<peri_agent::agent::stages::compact::PendingCompact>,
     pub(crate) user_input_events_cancel: CancellationToken,
     /// Session 级 cron bridge（lazy-init，跨 turn 存活；close_session 时随本结构 drop）。
@@ -104,10 +90,6 @@ pub struct AcpSession {
     pub(crate) recovery_execution_block:
         parking_lot::Mutex<Option<peri_acp_types::recovery::RecoveryFailureView>>,
     pub(crate) task_events_cancel: CancellationToken,
-    /// idle-suspended 标志：executor 在 await_wake 挂起期间置 true（跨 turn
-    /// 持久，Arc 共享）。宿主 `dispatch_prompt_turn` 据此把挂起期间到达的
-    /// 用户 prompt 注入 inbox 唤醒 loop（而非在 prompt lock 上阻塞）。
-    pub idle_suspended: Arc<AtomicBool>,
     /// Session 级 MCP skill 远端注册表（发现任务写入，Skills 侧读取合并；
     /// 随本结构 drop 释放，杜绝全局挂点——验收 14）。
     pub mcp_skill_registry: Arc<McpSkillRegistry>,
@@ -276,6 +258,15 @@ impl AcpSession {
             .lock()
             .as_ref()
             .map(|delivery| delivery.parent.clone())
+    }
+
+    pub(crate) fn recovery_task_cancel(&self) -> Option<CancellationToken> {
+        self.recovery_parent
+            .lock()
+            .as_ref()?
+            .task
+            .as_ref()
+            .map(|binding| binding.cancel_token.clone())
     }
 
     /// 取走待投递的父 thread 与本次恢复种子：一次 turn 只投递一次。
@@ -548,23 +539,16 @@ impl SessionManager {
     }
 
     pub async fn cancel_session(&self, session_id: &str) {
-        if let Some(mut session) = self.inner.sessions.get_mut(session_id) {
-            if let Some(mailbox) = &session.user_input_mailbox {
-                mailbox.stop().await;
-            }
-            // Cascade/Independent 判定与终止执行归 Agent 层（L5：cancel 最终
-            // 执行权在 Agent，top-level.md §2/§9）；此处仅定位并传递注册表。
-            peri_acp_types::session::cancel_cascade_agents(session.active_agents.values());
-
-            // Cancel the current token so all clones (held by link tasks,
-            // permission loops) detect cancellation. Then replace with a fresh
-            // token so subsequent prompts on the same session are not affected.
-            // CancellationToken has no reset() — once cancelled it stays cancelled.
-            session.cancel_token.cancel();
-            session.cancel_token = CancellationToken::new();
-            session.pending_compact.cancel();
-            // 用户取消同样终止当前恢复周期，避免定时器在用户取消后唤醒会话。
+        // Stop belongs to the current attempt's mailbox token. The session
+        // lifetime token also owns the activation listener and independent routes.
+        if let Some(mailbox) = self.user_input_mailbox_for(session_id) {
+            mailbox.stop().await;
+        }
+        if let Some(session) = self.inner.sessions.get(session_id) {
+            session.activation.suppress();
             session.goal_state.cancel_recovery();
+            session.v2_message_queue.request_recheck();
+            peri_acp_types::session::cancel_cascade_agents(session.active_agents.values());
         }
     }
 
@@ -621,7 +605,7 @@ impl SessionManager {
         self.cron_bridge_for(session_id);
     }
 
-    /// 取消指定 session 的所有 cascade 子 agent（暴露给 TUI/stdio 用于 session/cancel）。
+    /// 显式取消恢复任务时，连同该任务拥有的级联子任务一起清理。
     pub fn cancel_cascade_children_for(&self, session_id: &str) {
         let cancelled = match self.inner.sessions.get(session_id) {
             Some(session) => session.cancel_cascade_children(),
@@ -640,13 +624,27 @@ impl SessionManager {
             );
             return;
         };
+        let targets: Vec<_> = cancelled
+            .into_iter()
+            .map(|thread_id| {
+                let activation = self
+                    .session_id_for_thread(&thread_id)
+                    .and_then(|id| self.get_session(&id))
+                    .map(|runtime| Arc::clone(&runtime.activation));
+                let inputs = activation
+                    .as_ref()
+                    .map(|current| current.inputs())
+                    .unwrap_or_default();
+                (thread_id, activation, inputs)
+            })
+            .collect();
         let resources = Arc::clone(self.session_resources());
         handle.spawn(async move {
-            for thread_id in cancelled {
-                if let Err(error) = resources
-                    .set_work_state(&thread_id, WorkState::Stopped)
-                    .await
-                {
+            for (thread_id, activation, inputs) in targets {
+                if activation.is_some_and(|current| !Arc::ptr_eq(&current.inputs(), &inputs)) {
+                    continue;
+                }
+                if let Err(error) = resources.stop_work_for_inputs(&thread_id, &inputs).await {
                     tracing::warn!(%thread_id, %error, "cascade child work state write failed");
                 }
             }

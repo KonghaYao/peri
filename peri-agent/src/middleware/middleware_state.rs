@@ -1,13 +1,14 @@
-//! MiddlewareState — AgentContext / AgentState 的底层状态适配接口
+//! MiddlewareState — AgentContext / TestAgentState 的底层状态适配接口
 //!
 //! hook 通过 capabilities 中的窄接口访问状态，不接收整个适配器接口。
 //!
-//! ## 与 `AgentState` 的关系
+//! ## 与 `TestAgentState` 的关系
 //!
-//! - `AgentState` 提供 legacy/test 适配，`AgentContext` 提供生产 v2 适配
+//! - `TestAgentState` 提供 legacy/test 适配，`AgentContext` 提供生产 v2 适配
 //! - middleware_runner 通过此 trait 桥接 v2 stages ↔ middleware 钩子
 
-use crate::agent::state::AgentState;
+#[cfg(any(test, feature = "test-support"))]
+use crate::agent::state::TestAgentState;
 use crate::messages::BaseMessage;
 use crate::messages::MessageId;
 
@@ -46,6 +47,10 @@ pub trait MiddlewareState: Send + Sync {
     #[must_use]
     fn messages(&self) -> &[BaseMessage];
     /// 本次输入准备的用户消息身份；legacy/test 适配器没有批次信息。
+    fn first_input_batch(&self) -> bool {
+        true
+    }
+
     fn input_message_ids(&self) -> Option<&[MessageId]> {
         None
     }
@@ -53,7 +58,7 @@ pub trait MiddlewareState: Send + Sync {
     /// 按稳定 MessageId 替换已有可见消息，保持消息顺序和数量。
     ///
     /// 返回 false 表示 ID 不在当前视图，不插入新消息。生产 v2 在
-    /// `before_agent` / `before_input` 链结束后（包括 Err）将替换同步至 transcript；
+    /// `before_input` 链结束后（包括 Err）将替换同步至 transcript；
     /// 该操作用于输入附件转换，不支持 Vec 增删/重排。
     #[must_use]
     fn replace_message(&mut self, message: BaseMessage) -> bool;
@@ -99,44 +104,45 @@ pub trait MiddlewareState: Send + Sync {
     }
 }
 
-/// `AgentState` 的 MiddlewareState 适配；自身完整状态 API 不经 hook 暴露。
+/// `TestAgentState` 的 MiddlewareState 适配；自身完整状态 API 不经 hook 暴露。
 ///
-/// 通过显式 `AgentState::method(self, ...)` 调用避免与 `MiddlewareState` 自身方法递归。
-/// `String` 参数满足 `AgentState` 的 `impl Into<String>` 约束（`String: Into<String>`）。
-impl MiddlewareState for AgentState {
+/// 通过显式 `TestAgentState::method(self, ...)` 调用避免与 `MiddlewareState` 自身方法递归。
+/// `String` 参数满足 `TestAgentState` 的 `impl Into<String>` 约束（`String: Into<String>`）。
+#[cfg(any(test, feature = "test-support"))]
+impl MiddlewareState for TestAgentState {
     fn execution_binding(&self) -> Option<peri_acp_types::session::ExecutionBinding> {
-        AgentState::declared_execution_binding(self)
+        TestAgentState::declared_execution_binding(self)
     }
 
     fn session_id(&self) -> Option<&str> {
-        AgentState::declared_session_id(self)
+        TestAgentState::declared_session_id(self)
     }
 
     /// legacy / 测试适配器：显式声明的 turn 身份投影为模型归属
-    ///（`AgentState::with_turn_identity`）。声明缺失 ⇒ `None`（fail-closed），
+    ///（`TestAgentState::with_turn_identity`）。声明缺失 ⇒ `None`（fail-closed），
     /// 不从 `current_step` 之类的非身份字段拼装。
     fn interaction_attribution(
         &self,
     ) -> Option<peri_acp_types::interaction::InteractionAttribution> {
-        let session_id = AgentState::declared_session_id(self)?;
-        let binding = AgentState::declared_execution_binding(self)?;
+        let session_id = TestAgentState::declared_session_id(self)?;
+        let binding = TestAgentState::declared_execution_binding(self)?;
         Some(peri_acp_types::interaction::InteractionAttribution::model_turn(session_id, binding))
     }
 
     fn cwd(&self) -> &str {
-        AgentState::cwd(self)
+        TestAgentState::cwd(self)
     }
 
     fn messages(&self) -> &[BaseMessage] {
-        AgentState::messages(self)
+        TestAgentState::messages(self)
     }
 
     fn add_message(&mut self, message: BaseMessage) {
-        AgentState::add_message(self, message);
+        TestAgentState::add_message(self, message);
     }
 
     fn replace_message(&mut self, message: BaseMessage) -> bool {
-        let Some(existing) = AgentState::messages_mut(self)
+        let Some(existing) = TestAgentState::messages_mut(self)
             .iter_mut()
             .find(|existing| existing.id() == message.id())
         else {
@@ -147,18 +153,18 @@ impl MiddlewareState for AgentState {
     }
 
     fn current_step(&self) -> usize {
-        AgentState::current_step(self)
+        TestAgentState::current_step(self)
     }
 
     fn push_recall(&mut self, item: String) {
-        AgentState::push_recall(self, item);
+        TestAgentState::push_recall(self, item);
     }
 
     fn drain_recall(&mut self) -> Vec<String> {
-        AgentState::drain_recall(self)
+        TestAgentState::drain_recall(self)
     }
 
     fn v2_queue(&self) -> &crate::session::MessageQueue {
-        AgentState::v2_queue(self)
+        TestAgentState::v2_queue(self)
     }
 }

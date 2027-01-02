@@ -77,7 +77,7 @@ async fn test_refreshed_frozen_snapshot_updates_live_bridge_and_estimate() {
     let messages = [BaseMessage::human("hello")];
     let before = bridge.estimate_request_tokens(&messages, &[]);
 
-    chain.run_after_applied_full_compact().await;
+    chain.refresh_frozen_snapshot().await;
     let after = bridge.estimate_request_tokens(&messages, &[]);
     assert!(
         after > before,
@@ -148,14 +148,14 @@ async fn test_refreshed_estimate_tracks_prefix_and_ignores_dynamic_contributions
     .with_environment_prompt(Some(Arc::from("ENV")))
     .with_session_id("estimate-session");
     let messages = [BaseMessage::human("hello")];
-    chain.run_after_applied_full_compact().await;
+    chain.refresh_frozen_snapshot().await;
     let baseline = bridge.estimate_request_tokens(&messages, &[]);
 
     *current
         .lock()
         .expect("current snapshot mutex must remain unpoisoned") =
         snapshot("BASE", "ENV", &"p".repeat(4000), &"s".repeat(4000));
-    chain.run_after_applied_full_compact().await;
+    chain.refresh_frozen_snapshot().await;
     assert_eq!(
         bridge.estimate_request_tokens(&messages, &[]),
         baseline,
@@ -166,7 +166,7 @@ async fn test_refreshed_estimate_tracks_prefix_and_ignores_dynamic_contributions
         .lock()
         .expect("current snapshot mutex must remain unpoisoned") =
         snapshot(&format!("BASE{}", "x".repeat(400)), "ENV", "P", "S");
-    chain.run_after_applied_full_compact().await;
+    chain.refresh_frozen_snapshot().await;
     assert!(
         bridge.estimate_request_tokens(&messages, &[]) > baseline,
         "刷新后的 base 必须进入估算"

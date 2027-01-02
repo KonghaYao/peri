@@ -86,7 +86,6 @@ fn loaded_plugin(name: &str, marketplace: &str) -> LoadedPlugin {
         agents_dirs: vec![],
         mcp_servers: HashMap::new(),
         data_path: PathBuf::new(),
-        hooks_config: None,
         marketplace: marketplace.into(),
         scope: PluginScope {
             plugin_id: format!("{name}@{marketplace}"),

@@ -306,14 +306,7 @@ impl AgentModelBridge {
         Some(bridge)
     }
 
-    fn build_request(
-        &self,
-        messages: &[BaseMessage],
-        tools: &[&dyn BaseTool],
-    ) -> AgentResult<ModelRequest> {
-        if let Some(bridge) = self.refreshed_bridge() {
-            return bridge.build_request(messages, tools);
-        }
+    fn request_system(&self) -> AgentResult<Option<String>> {
         if self.legacy_embedded_instructions {
             if self.derives_system_prompt {
                 return Err(AgentError::LlmError("V1 frozen prompt contains embedded external instructions; create a new session before deriving an agent prompt".into()));
@@ -326,12 +319,6 @@ impl AgentModelBridge {
                 return Err(AgentError::LlmError("V1 frozen external instructions contain a reserved cache boundary; create a new session".into()));
             }
         }
-        let absorbed = self.absorb_system_message.and_then(|identity| {
-            messages.iter().position(|message| {
-                matches!(message, BaseMessage::System { .. }) && message.id() == identity
-            })
-        });
-        let mut messages = Self::convert_messages_skipping(messages, absorbed)?;
         let dynamic = match self.system_contribution_provider.as_ref() {
             Some(provider) => Some(provider().map_err(|error| AgentError::MiddlewareError {
                 middleware: error.middleware().to_string(),
@@ -367,7 +354,24 @@ impl AgentModelBridge {
             ),
             None => system,
         };
-        if let Some(system) = system {
+        Ok(system)
+    }
+
+    fn build_request(
+        &self,
+        messages: &[BaseMessage],
+        tools: &[&dyn BaseTool],
+    ) -> AgentResult<ModelRequest> {
+        if let Some(bridge) = self.refreshed_bridge() {
+            return bridge.build_request(messages, tools);
+        }
+        let absorbed = self.absorb_system_message.and_then(|identity| {
+            messages.iter().position(|message| {
+                matches!(message, BaseMessage::System { .. }) && message.id() == identity
+            })
+        });
+        let mut messages = Self::convert_messages_skipping(messages, absorbed)?;
+        if let Some(system) = self.request_system()? {
             messages.insert(0, ModelMessage::system_text(system));
         }
         let tools = tools
@@ -585,13 +589,15 @@ impl AgentModelBridge {
                 Some(Ok(ModelStreamEvent::Usage(_))) => {}
                 Some(Ok(ModelStreamEvent::Completed(response))) => {
                     let mut reasoning = Self::response_reasoning(response, streaming.is_some())?;
-                    // 安全截断可能丢弃半截工具；只关闭未交给 dispatch 的提前指示器。
+                    let completion_error = reasoning.completion_error();
+                    // Failed responses and incomplete calls leave no tool for dispatch to close.
                     if let (Some(context), Some((tool_call_id, name))) = (&streaming, &active_tool)
                     {
-                        if !reasoning
-                            .tool_calls
-                            .iter()
-                            .any(|call| &call.id == tool_call_id)
+                        if completion_error.is_some()
+                            || !reasoning
+                                .tool_calls
+                                .iter()
+                                .any(|call| &call.id == tool_call_id)
                         {
                             context.event_bus.emit_render(RenderEvent::ToolEnded {
                                 images: Vec::new(),
@@ -604,6 +610,9 @@ impl AgentModelBridge {
                                 subagent_failure: None,
                             });
                         }
+                    }
+                    if let Some(error) = completion_error {
+                        return Err(AgentError::ModelError(error));
                     }
                     // 流式 chunk 的 messageId 与定型消息 ID 对齐（标准语义）。
                     if let Some(msg) = reasoning.source_message.take() {
@@ -712,10 +721,24 @@ impl ReactLLM for AgentModelBridge {
         self.generate_from_request(ModelRequest::default(), streaming, Some(prepared))
             .await
     }
+
+    fn pin_request_prompt(&self) -> AgentResult<Option<Box<dyn ReactLLM + Send + Sync>>> {
+        if self.live.is_none() && self.system_contribution_provider.is_none() {
+            return Ok(None);
+        }
+        let mut pinned = self.refreshed_bridge().unwrap_or_else(|| self.clone());
+        pinned.system = pinned.request_system()?;
+        // The assembled text already includes all suffixes and legacy checks.
+        pinned.live = None;
+        pinned.system_contribution_provider = None;
+        pinned.external_instructions = None;
+        pinned.environment_prompt = None;
+        pinned.legacy_embedded_instructions = false;
+        Ok(Some(Box::new(pinned)))
+    }
+
     fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
-        // 只读冻结前缀，不构建 provider 请求，也不第二次调用动态贡献 provider。
-        // 项目指令与技能摘要等逐请求贡献在刷新前后都不计入估算。
-        // 冷启动尚未知动态后缀成本；后续有效 usage 会将其纳入权威基线。
+        // Preflight is pure. The final pass sees the pinned system, including dynamic content.
         if let Some(bridge) = self.refreshed_bridge() {
             return bridge.estimate_request_tokens(messages, tools);
         }

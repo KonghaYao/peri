@@ -8,12 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use peri_acp_types::hooks::SettingsHooksPort;
 use peri_acp_types::ports::{AgentCatalogPort, McpPoolPort};
 
 use super::AgentCatalogProvider;
 use super::NoopAgentCatalog;
-use super::SettingsHooksLoader;
 use crate::mcp::agent_face_fixture::AgentFaceFixture;
 
 /// 正例：池与端口都是本 crate 实现 ⇒ 绑定成立，且绑定后目录非空。
@@ -180,35 +178,5 @@ fn bind_agent_catalog_from_pool_rejects_offset_zero_catalog_wrapper() {
         ),
         Err(super::AgentCatalogBindingError::AgentCatalogMismatch),
         "offset 0 包装器不得被当成 AgentCatalogProvider"
-    );
-}
-
-// === settings hooks 直接装配（无任何信任记录） ===
-
-const PROJECT_HOOK: &str =
-    r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}"#;
-const LOCAL_HOOK: &str =
-    r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo local"}]}]}}"#;
-
-/// 项目 / local settings hooks 不依赖信任记录：文件存在即装配。
-#[test]
-fn settings_hooks_load_without_any_trust_record() {
-    let workspace = tempfile::tempdir().unwrap();
-    let claude_dir = workspace.path().join(".claude");
-    std::fs::create_dir_all(&claude_dir).unwrap();
-    std::fs::write(claude_dir.join("settings.json"), PROJECT_HOOK).unwrap();
-    std::fs::write(claude_dir.join("settings.local.json"), LOCAL_HOOK).unwrap();
-
-    let cwd = workspace.path().to_str().unwrap();
-    let port = SettingsHooksLoader;
-    assert_eq!(
-        port.project(cwd).len(),
-        1,
-        "项目 settings hooks 应在无信任记录时直接装配"
-    );
-    assert_eq!(
-        port.local(cwd).len(),
-        1,
-        "local settings hooks 应在无信任记录时直接装配"
     );
 }

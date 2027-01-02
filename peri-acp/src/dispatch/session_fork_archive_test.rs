@@ -27,7 +27,7 @@ async fn own_fork_rejects_unknown_catalog_or_changed_body_without_creating_targe
     let temp = tempfile::tempdir().unwrap();
     let resources = crate::dispatch::session_fork_test::open_facade(&temp).await;
     let workspace = resources.resolve_workspace(temp.path()).await.unwrap();
-    for corruption in ["version", "body", "valid"] {
+    for corruption in ["version", "digest", "length", "chunk", "body", "valid"] {
         let source_id = format!("own-archive-{corruption}");
         crate::dispatch::session_fork_test::create_source(
             &resources,
@@ -57,6 +57,9 @@ async fn own_fork_rejects_unknown_catalog_or_changed_body_without_creating_targe
         .unwrap();
         match corruption {
             "version" => catalog.format_version = 99,
+            "digest" => catalog.members[0].content_digest = "0".repeat(64),
+            "length" => catalog.members[0].canonical_bytes += 1,
+            "chunk" => catalog.members[0].chunk_digests[0] = "0".repeat(64),
             "body" => {
                 pair[1] = PersistedPayload::Message(
                     BaseMessage::tool_result("read", "changed canonical").with_message_id(anchor),
@@ -83,19 +86,18 @@ async fn own_fork_rejects_unknown_catalog_or_changed_body_without_creating_targe
             )
             .await
             .unwrap();
-        let source = crate::dispatch::load_fork_source(&resources, &source_id)
+        let before = crate::dispatch::session_fork_test::session_ids(&resources).await;
+        let loaded = crate::dispatch::load_fork_source(&resources, &source_id).await;
+        if corruption == "valid" {
+            let source = loaded.unwrap();
+            let (target, _) = crate::dispatch::fork_bound_session(
+                &resources,
+                &source,
+                &workspace,
+                chrono::Utc::now().to_rfc3339(),
+            )
             .await
             .unwrap();
-        let before = crate::dispatch::session_fork_test::session_ids(&resources).await;
-        let result = crate::dispatch::fork_bound_session(
-            &resources,
-            &source,
-            &workspace,
-            chrono::Utc::now().to_rfc3339(),
-        )
-        .await;
-        if corruption == "valid" {
-            let (target, _) = result.unwrap();
             let copied = resources.load_session_snapshot(&target).await.unwrap();
             let copied_catalog = copied
                 .flags
@@ -105,10 +107,10 @@ async fn own_fork_rejects_unknown_catalog_or_changed_body_without_creating_targe
             assert_eq!(copied_catalog.source_thread_id, target);
             assert_eq!(copied_catalog.format_version, 1);
         } else {
-            assert!(result
-                .unwrap_err()
-                .to_string()
-                .contains("archive dependencies"));
+            let error = loaded
+                .err()
+                .unwrap_or_else(|| panic!("{corruption}: invalid archive must fail at load"));
+            assert!(error.to_string().contains("archive dependencies"));
             assert_eq!(
                 crate::dispatch::session_fork_test::session_ids(&resources).await,
                 before,

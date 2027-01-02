@@ -1,4 +1,6 @@
-//! 执行预留、attempt 生命周期、停止、idle 唤醒与领取标记。
+//! 执行预留、attempt 生命周期、停止与领取标记。
+
+use std::sync::Arc;
 
 use peri_acp_types::event_v2::StateEvent;
 use peri_acp_types::messages::MessageId;
@@ -6,11 +8,46 @@ use peri_acp_types::session::PluginSelection;
 use peri_acp_types::session::UserInputState;
 use tokio_util::sync::CancellationToken;
 
+use crate::session::user_input_mailbox::mailbox::{InputAdmission, InputDispatch};
 use crate::session::user_input_mailbox::ActiveRun;
 use crate::session::user_input_mailbox::InterruptReason;
+use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::UserInputAttemptOutcome;
 use crate::session::user_input_mailbox::UserInputMailbox;
 use crate::session::user_input_mailbox::UserInputRunTicket;
+
+impl MailboxState {
+    /// attach 已消费本轮 ready。保留后来独立选中的 stdio Prompt，软注入仍随失败撤回。
+    fn selected_prompts(&self, selected: &[MessageId]) -> Vec<String> {
+        self.records
+            .iter()
+            .filter(|record| {
+                record.state == UserInputState::Dispatching
+                    && record.dispatch == InputDispatch::DirectPrompt
+                    && self.ready.contains(&record.input_id)
+                    && super::state::matches_id(record, selected)
+            })
+            .map(|record| record.input_id.clone())
+            .collect()
+    }
+
+    /// 只有独立激活的 Prompt 或任务可以带入普通 Steer。
+    /// 显式重发 Prompt 和 stdio 重试恢复行都只选定本次指定的 ID。
+    fn bind_passive_inputs(&mut self, ticket: &UserInputRunTicket) {
+        if self.records.iter().any(|record| {
+            record.live_dispatch()
+                && (record.dispatch == InputDispatch::Explicit
+                    || record.admission != InputAdmission::Prompt)
+        }) {
+            return;
+        }
+        for record in &mut self.records {
+            if record.admission == InputAdmission::Steer && record.state == UserInputState::Queued {
+                record.boundary_attempt = Some(ticket.clone());
+            }
+        }
+    }
+}
 
 impl UserInputMailbox {
     /// 只预留一次执行，不交接消息；宿主取得既有 prompt lock 后再 attach。
@@ -20,10 +57,10 @@ impl UserInputMailbox {
             return None;
         }
         let mut ticket = crate::session::user_input_mailbox::state::new_ticket();
-        ticket.direct_prompt = state
-            .records
-            .iter()
-            .any(|record| record.direct_prompt && state.ready.contains(&record.input_id));
+        ticket.direct_prompt = state.records.iter().any(|record| {
+            record.dispatch == InputDispatch::DirectPrompt && state.ready.contains(&record.input_id)
+        });
+        state.bind_passive_inputs(&ticket);
         state.active = Some(ActiveRun {
             ticket: ticket.clone(),
             cancel: None,
@@ -77,6 +114,7 @@ impl UserInputMailbox {
                 return None;
             }
             let ticket = crate::session::user_input_mailbox::state::new_ticket();
+            state.bind_passive_inputs(&ticket);
             state.active = Some(ActiveRun {
                 ticket: ticket.clone(),
                 cancel: Some(cancel),
@@ -87,7 +125,7 @@ impl UserInputMailbox {
             state.revision += 1;
             if resume_pending {
                 state.paused = false;
-                crate::session::user_input_mailbox::state::promote_next(&mut state);
+                crate::session::user_input_mailbox::state::promote_next(&mut state, true);
             }
             (
                 ticket,
@@ -98,6 +136,23 @@ impl UserInputMailbox {
         let snapshot = self.snapshot().await;
         self.publish(snapshot);
         Some(ticket)
+    }
+
+    /// 宿主已核对冷子任务的父级。仅让尚未摄取的原委托搭乘这次恢复执行。
+    pub fn bind_recovered_child_prompt(&self, ticket: &UserInputRunTicket) {
+        let mut state = self.state.lock();
+        if state.paused
+            || state.running_ticket() != Some(ticket)
+            || state.records.iter().any(|record| record.live_dispatch())
+        {
+            return;
+        }
+        let mut candidates = state.records.iter_mut().filter(|record| {
+            record.admission == InputAdmission::Direct && record.state == UserInputState::Queued
+        });
+        if let (Some(record), None) = (candidates.next(), candidates.next()) {
+            record.boundary_attempt = Some(ticket.clone());
+        }
     }
 
     /// 当前预留的执行身份。
@@ -181,7 +236,11 @@ impl UserInputMailbox {
     #[must_use]
     pub fn is_steer_interruption(&self, ticket: &UserInputRunTicket) -> bool {
         self.state.lock().active.as_ref().is_some_and(|active| {
-            active.ticket == *ticket && active.reason == InterruptReason::Steer
+            active.ticket == *ticket
+                && matches!(
+                    active.reason,
+                    InterruptReason::Steer | InterruptReason::ResumedAfterStop
+                )
         })
     }
 
@@ -216,6 +275,8 @@ impl UserInputMailbox {
         fallback: UserInputAttemptOutcome,
     ) {
         let (reclaim, promote) = {
+            // 独立 Prompt 的 MQ 查询可能还在途。先等选择成立或失败，再裁决 ready 的归属。
+            let _selection = self.direct_selection.lock().await;
             let mut state = self.state.lock();
             if !state
                 .active
@@ -227,30 +288,40 @@ impl UserInputMailbox {
             let active = state.active.take().expect("已核对执行身份");
             state.model_request_in_flight = false;
             state.revision += 1;
-            state.suspended = false;
             let outcome = active.outcome.unwrap_or(fallback);
             if !state.valid {
                 return;
             }
-            let reclaim = outcome == UserInputAttemptOutcome::Failed
+            // Stop 已同步撤销旧选择。之后的发送即使还在等回执，也不属于旧执行。
+            let reclaim = (outcome == UserInputAttemptOutcome::Failed
+                && !active.reason.was_stopped())
                 || (outcome == UserInputAttemptOutcome::Interrupted
                     && active.reason == InterruptReason::None)
                 || state.paused;
             let promote = !reclaim
                 && active.reason == InterruptReason::None
                 && outcome == UserInputAttemptOutcome::Completed;
-            if reclaim {
-                state.paused = true;
-            }
-            (reclaim, promote)
+            let pending = if reclaim {
+                let selected = if outcome == UserInputAttemptOutcome::Failed && !state.paused {
+                    self.inbox.queue().selected_input_ids()
+                } else {
+                    Vec::new()
+                };
+                let preserved = state.selected_prompts(&selected);
+                state.paused = preserved.is_empty();
+                self.revoke_selections(&mut state, &preserved)
+            } else {
+                None
+            };
+            (pending, promote)
         };
-        if reclaim {
-            self.reclaim().await;
+        if let Some(boundary) = reclaim {
+            self.reclaim(boundary).await;
         } else if promote {
             // 已接受的立即发送优先；普通待办每次只释放队首一条。
             // 这里只做运行期 promotion；真实 `send_inputs` 留给下一次 attach。
             let mut state = self.state.lock();
-            crate::session::user_input_mailbox::state::promote_next(&mut state);
+            crate::session::user_input_mailbox::state::promote_next(&mut state, false);
         }
         let snapshot = self.snapshot().await;
         self.publish(snapshot);
@@ -264,7 +335,7 @@ impl UserInputMailbox {
     pub fn fail_reserved(&self, ticket: &UserInputRunTicket) {
         let cancel = {
             let mut state = self.state.lock();
-            let cancel = {
+            let (cancel, stopped) = {
                 let Some(active) = state
                     .active
                     .as_ref()
@@ -272,33 +343,18 @@ impl UserInputMailbox {
                 else {
                     return;
                 };
-                active.cancel.clone()
+                (active.cancel.clone(), active.reason.was_stopped())
             };
             state.active = None;
             state.model_request_in_flight = false;
             state.revision += 1;
-            state.paused = true;
-            state.suspended = false;
-            for record in &mut state.records {
-                if record.state == UserInputState::Dispatching {
-                    record.state = UserInputState::Queued;
-                    record.handed_off = false;
-                }
+            if !stopped {
+                state.paused = true;
+                self.revoke_selections(&mut state, &[]);
             }
-            state.ready.clear();
-            let reset_ids: Vec<MessageId> = state
-                .records
-                .iter()
-                .filter(|record| record.state == UserInputState::Queued && !record.handed_off)
-                .filter_map(|record| {
-                    uuid::Uuid::parse_str(&record.input_id)
-                        .ok()
-                        .map(MessageId::from)
-                })
-                .collect();
-            // 复位与撤回同一临界区：并发的 dispatch 若在复位之后提交接纳，
-            // 不能被这次撤回删除；复位之前的接纳也不会残留成「已挑选」。
-            self.inbox.queue().withdraw_send_inputs(&reset_ids);
+            for record in &mut state.records {
+                record.confirm_pending();
+            }
             cancel
         };
         if let Some(cancel) = cancel {
@@ -306,17 +362,27 @@ impl UserInputMailbox {
         }
     }
 
-    pub async fn stop(&self) {
-        self.stop_matching(None).await;
+    pub async fn stop(self: &Arc<Self>) {
+        if let Some(reclaim) = self.begin_stop(None) {
+            reclaim.await;
+        }
     }
 
     /// 携带服务端执行身份的 Stop；迟到请求不得取消后来的执行。
-    pub async fn stop_attempt(&self, request_id: &str, generation: &str) -> bool {
-        self.stop_matching(Some((request_id, generation))).await
+    pub async fn stop_attempt(self: &Arc<Self>, request_id: &str, generation: &str) -> bool {
+        let Some(reclaim) = self.begin_stop(Some((request_id, generation))) else {
+            return false;
+        };
+        reclaim.await;
+        true
     }
 
-    async fn stop_matching(&self, target: Option<(&str, &str)>) -> bool {
-        let cancel = {
+    /// 同步撤销本代次的执行和发送许可。仅 MQ 对账可以离开宿主的准入锁后执行。
+    pub fn begin_stop(
+        self: &Arc<Self>,
+        target: Option<(&str, &str)>,
+    ) -> Option<impl std::future::Future<Output = ()> + Send + 'static> {
+        let (cancel, boundary) = {
             let mut state = self.state.lock();
             if let Some((request_id, generation)) = target {
                 if generation != self.generation
@@ -325,11 +391,11 @@ impl UserInputMailbox {
                         active.managed && active.cancel.is_some() && active.ticket.id == request_id
                     })
                 {
-                    return false;
+                    return None;
                 }
             }
+            state.stop_epoch += 1;
             state.paused = true;
-            state.suspended = false;
             state.model_request_in_flight = false;
             let cancel = state.active.as_mut().and_then(|active| {
                 active.reason = InterruptReason::Stop;
@@ -342,13 +408,17 @@ impl UserInputMailbox {
             {
                 state.active = None;
             }
-            cancel
+            (cancel, self.revoke_selections(&mut state, &[]))
         };
         if let Some(cancel) = cancel {
             cancel.cancel();
         }
-        self.reclaim().await;
-        true
+        let mailbox = Arc::clone(self);
+        Some(async move {
+            if let Some(boundary) = boundary {
+                mailbox.reclaim(boundary).await;
+            }
+        })
     }
 
     /// 会话关闭或持久化不确定时冻结当前 owner，旧 generation 永不重新准入。
@@ -361,7 +431,6 @@ impl UserInputMailbox {
         }
         state.valid = false;
         state.paused = true;
-        state.suspended = false;
         state.active = None;
         state.ready.clear();
         for record in &mut state.records {
@@ -373,12 +442,12 @@ impl UserInputMailbox {
         state.revision += 1;
     }
 
-    /// idle 边界与 enqueue 共用同一把锁，覆盖输入在挂起前后到达的两种顺序。
+    /// Test harness: simulate an explicit request to release the next prompt.
+    #[cfg(test)]
     pub(crate) async fn enter_idle(&self) {
         let ready = {
             let mut state = self.state.lock();
-            state.suspended = true;
-            match self.wake_suspended_locked(&mut state) {
+            match self.select_test_prompt_locked(&mut state) {
                 true => crate::session::user_input_mailbox::state::ready_ids(&state),
                 false => Vec::new(),
             }
@@ -391,18 +460,14 @@ impl UserInputMailbox {
         self.publish(snapshot);
     }
 
-    pub(crate) fn leave_idle(&self) {
-        self.state.lock().suspended = false;
-    }
-
-    pub(super) fn wake_suspended_locked(
+    #[cfg(test)]
+    fn select_test_prompt_locked(
         &self,
         state: &mut crate::session::user_input_mailbox::MailboxState,
     ) -> bool {
         // 迟到的 idle 不能恢复 Stop、立即发送收尾或已经取消的旧 attempt。
         if !state.valid
             || state.paused
-            || !state.suspended
             || !state.active.as_ref().is_some_and(|active| {
                 active.reason == InterruptReason::None
                     && active
@@ -415,29 +480,43 @@ impl UserInputMailbox {
         }
         // ready 可能在 enqueue 与 idle 之间已经完成 promotion；不能因未再次
         // promote 而跳过交接，否则输入会停在 ready 且当前执行收不到。
-        if state.ready.is_empty() && !crate::session::user_input_mailbox::state::promote_next(state)
+        if state.ready.is_empty()
+            && !crate::session::user_input_mailbox::state::promote_next(state, false)
         {
             return false;
         }
-        // 交接即占用本次 idle，后续 enqueue 不能在 Receive 开始前追加第二条。
-        state.suspended = false;
         true
     }
 
     /// Receive 已从 MQ 独占取走这些 ID；任何 Stop 都不得再将它们恢复 queued。
     pub(crate) async fn mark_claimed(&self, ids: &[MessageId]) {
+        if ids.is_empty() {
+            return;
+        }
         let changed = {
             let mut state = self.state.lock();
+            if !state.valid {
+                return;
+            }
+            // 重发可能在 Receive 提交前读到行、提交后才发布选择。与发布同锁再清一次，
+            // 包括已被同 ID 的另一条命令核对为 Claimed 的记录。
+            self.inbox.queue().withdraw_send_inputs(ids);
             let mut changed = false;
             for record in &mut state.records {
-                if record.state == UserInputState::Dispatching
-                    && crate::session::user_input_mailbox::state::matches_id(record, ids)
+                // Stop 复位时在途事务可能尚未提交。最终交付以 MQ 原子移交为准。
+                if matches!(
+                    record.state,
+                    UserInputState::Dispatching | UserInputState::Queued
+                ) && crate::session::user_input_mailbox::state::matches_id(record, ids)
                 {
                     record.state = UserInputState::Claimed;
+                    record.handed_off = true;
                     changed = true;
                 }
             }
             if changed {
+                // 在 Act 期间选中并由同一 Attempt 摄取的 ID 不再需要新执行。
+                state.retain_dispatching();
                 state.revision += 1;
             }
             changed

@@ -558,6 +558,7 @@ fn body_placeholder(
         text,
         level: TuiNoteLevel::Info,
         content_hash: hash,
+        standalone: false,
     });
     let target = HistoryDetailTarget {
         content_hash: hash,
@@ -694,6 +695,7 @@ fn system_note(text: String, level: TuiNoteLevel) -> TuiRenderUnit {
         text,
         level,
         content_hash,
+        standalone: false,
     })
 }
 

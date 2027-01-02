@@ -89,6 +89,40 @@ fn builtin_declared_model_visibility_is_applied_to_bridges() {
 }
 
 #[test]
+fn builtin_read_only_declarations_skip_side_effect_guards() {
+    for instance in peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES.iter() {
+        for tool in instance.tools {
+            let bridge = McpToolBridge::new(
+                instance.name,
+                &make_tool(tool.original_name),
+                make_builtin_handle(instance.name),
+            );
+            let expected = !matches!(
+                tool.context_retention,
+                peri_agent::tools::ContextRetention::Recomputable
+                    | peri_agent::tools::ContextRetention::ArchiveRead
+            );
+            assert_eq!(
+                bridge.may_have_side_effects(),
+                expected,
+                "{}/{} 的副作用分类必须来自声明表",
+                instance.name,
+                tool.original_name
+            );
+        }
+    }
+    let external = McpToolBridge::new(
+        "ext",
+        &make_tool("Read"),
+        make_handle("ext", vec![], ClientStatus::Connected),
+    );
+    assert!(
+        external.may_have_side_effects(),
+        "外部 MCP 未声明语义时保持保守"
+    );
+}
+
+#[test]
 fn test_system_direct_flag_preserves_bridge_identity() {
     let bridge = McpToolBridge::new(
         "workspace",

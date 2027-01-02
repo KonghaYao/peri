@@ -4,7 +4,6 @@
 mod admission;
 mod assembly;
 mod child_resume_claim_handle;
-mod compact_slot;
 mod draft_initialization;
 mod session_resources_impl;
 use child_resume_claim_handle as claim;

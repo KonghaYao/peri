@@ -22,10 +22,6 @@ mod invocation;
 mod mcp_activation;
 mod spawn_context;
 
-#[cfg(test)]
-#[path = "subagent_lifecycle_test.rs"]
-mod subagent_lifecycle_tests;
-
 pub use define::SubAgentTool;
 
 mod session_binding;

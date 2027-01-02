@@ -235,8 +235,8 @@ impl McpStartupHarness {
         let tmp = tempfile::TempDir::new().expect("临时目录");
         let home = tmp.path().join("home");
         let workspace = tmp.path().join("workspace");
-        let claude_home = tmp.path().join("claude");
-        for dir in [&home, &workspace, &claude_home] {
+        let plugin_home = tmp.path().join("claude");
+        for dir in [&home, &workspace, &plugin_home] {
             std::fs::create_dir_all(dir).expect("创建临时目录");
         }
         std::fs::write(workspace.join("mcp_fixture.js"), FIXTURE_SCRIPT)
@@ -253,7 +253,7 @@ impl McpStartupHarness {
         let (status_tx, _status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
         let init_pool = Arc::clone(&pool);
         let init_task = tokio::spawn(async move {
-            McpClientPool::run_initialize(init_pool, &workspace, &claude_home, status_tx, None)
+            McpClientPool::run_initialize(init_pool, &workspace, &plugin_home, status_tx, None)
                 .await;
         });
 

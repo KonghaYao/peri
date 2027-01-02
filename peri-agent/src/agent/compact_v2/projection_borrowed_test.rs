@@ -44,6 +44,7 @@ fn human_blocks(id: u128, blocks: Vec<ContentBlock>) -> BaseMessage {
 
 fn ai_blocks(id: u128, blocks: Vec<ContentBlock>, calls: &[(&str, &str)]) -> BaseMessage {
     BaseMessage::Ai {
+        used_inputs: Vec::new(),
         id: message_id(id),
         content: MessageContent::Blocks(blocks),
         tool_calls: calls

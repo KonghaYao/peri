@@ -20,11 +20,12 @@ const UNSETTLED_STATUSES: [&str; 2] = ["running", "completing"];
 /// `unsettled` is the host's tree-wide count and matches what `pendingTasks`
 /// reports. Older projections without it fall back to the status filter.
 fn unsettled_tasks(snapshot: &Value) -> u32 {
+    let retained = u32::from(snapshot["retained"] == true);
     if let Some(unsettled) = snapshot.get("unsettled").and_then(Value::as_u64) {
-        return u32::try_from(unsettled).unwrap_or(u32::MAX);
+        return retained.max(u32::try_from(unsettled).unwrap_or(u32::MAX));
     }
     let Some(tasks) = snapshot.get("tasks").and_then(Value::as_array) else {
-        return 0;
+        return retained;
     };
     let count = tasks
         .iter()
@@ -34,10 +35,22 @@ fn unsettled_tasks(snapshot: &Value) -> u32 {
                 .is_some_and(|status| UNSETTLED_STATUSES.contains(&status))
         })
         .count();
-    u32::try_from(count).unwrap_or(u32::MAX)
+    retained.max(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 impl AcpChild {
+    pub(in crate::actor) fn retain_task_host(&self, lease: &std::sync::Arc<dyn Send + Sync>) {
+        if let Some(tasks) = self.tasks.as_ref().and_then(std::sync::Weak::upgrade) {
+            tasks.retain_task_host(lease);
+        }
+    }
+
+    /// A transport can outlast the local host. A live owner needs a fresh
+    /// retirement check even when the last Turn reported zero tasks.
+    pub(crate) async fn owns_host(&self) -> bool {
+        self.host.lock().await.is_some()
+    }
+
     /// Cron jobs live in the host across turns and are absent from pendingTasks.
     pub(crate) async fn has_active_cron(&self) -> Result<bool, ChildError> {
         let snapshot = self
@@ -86,6 +99,14 @@ mod tests {
         assert_eq!(super::unsettled_tasks(&snapshot), 2);
         assert_eq!(super::unsettled_tasks(&json!({ "tasks": [] })), 0);
         assert_eq!(super::unsettled_tasks(&json!({})), 0);
+    }
+
+    #[test]
+    fn online_obligations_survive_a_zero_task_count() {
+        let mut snapshot = json!({"tasks": [], "unsettled": 0, "retained": true});
+        assert_eq!(super::unsettled_tasks(&snapshot), 1);
+        snapshot["retained"] = json!(false);
+        assert_eq!(super::unsettled_tasks(&snapshot), 0);
     }
 
     /// Child-owned work only appears in the host's tree-wide count.

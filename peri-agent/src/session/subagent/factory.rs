@@ -9,6 +9,10 @@ mod spawn;
 #[path = "factory/completion_delivery_test.rs"]
 mod completion_delivery_tests;
 
+#[cfg(test)]
+#[path = "factory/compact_wiring_test.rs"]
+mod compact_wiring_test;
+
 use crate::session::subagent::types::{SubagentResumeConfig, SubagentSpawnConfig, SubagentSpawned};
 use crate::session::Session;
 pub(super) use claim::ResumeClaim;

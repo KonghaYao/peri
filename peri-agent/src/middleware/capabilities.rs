@@ -1,7 +1,7 @@
 //! Hook 按阶段暴露的真实能力；StateView 不携带可变 queue/catalog 句柄。
 //!
 //! 底层适配器实现 MiddlewareState，hook 只能看到对应的窄接口。
-//! 消息替换仅在 before_agent / before_input 提供，其余阶段不能修改输入缓存。
+//! 消息替换仅在 before_input 提供，其余阶段不能修改输入缓存。
 
 use crate::agent::stages::SharedToolMap;
 use crate::error::AgentResult;
@@ -99,6 +99,9 @@ pub trait QueueState: Send + Sync {
 
 /// Reason 目录重绑能力；目录访问与刷新产生的 recall 在同一阶段提交。
 pub trait CatalogState: Send + Sync {
+    fn notifications(&self) -> Option<&dyn QueueState> {
+        None
+    }
     fn local_tools(&self) -> Option<&SharedToolMap>;
     fn tool_source(&self, _name: &str) -> Option<crate::session::tool_catalog::ToolSource> {
         None
@@ -108,17 +111,14 @@ pub trait CatalogState: Send + Sync {
 
 /// 本次 Receive 接纳的用户输入身份；空集合不能回退扫描历史。
 pub trait InputBatchState: Send + Sync {
+    fn is_first(&self) -> bool;
     /// None 仅表示 legacy 适配器没有批次信息。
     fn input_message_ids(&self) -> Option<&[MessageId]>;
 }
 
 /// 输入批次注入能力：向本次输入准备追加注入消息（附件 / 预载的假工具调用与结果）。
 ///
-/// 与 [`MessageAppend`] 同形（底层同为 `MiddlewareState::add_message` 的双写
-/// 路径），单独成型是为了让「追加」只出现在输入准备阶段：`before_agent`（首批）
-/// 与 `before_input`（中途批次）都能用，其它阶段仍须显式声明 [`MessageAppend`]
-/// 才具备该能力。方法名与 `MessageAppend::add_message` 不同，避免同一类型同时
-/// 具备两种能力时的解析歧义。
+/// 只允许输入准备阶段使用，消息同步写入本次缓存与 transcript。
 ///
 /// ```compile_fail,E0599
 /// use peri_agent::middleware::capabilities::AfterToolState;
@@ -137,10 +137,15 @@ pub trait BeforeInputState:
 {
 }
 
-/// 首次输入准备与初始化：另提供追加消息及初始工具目录重绑能力。
-pub trait BeforeAgentState:
-    BeforeInputState + MessageAppend + CatalogState + HookOutputState
-{
+/// 单向提交到本批执行栈，取消或失败时随批次释放。
+pub trait BaselineSink {
+    fn save_baseline(&mut self, call_id: &str, text: String);
+}
+
+impl BaselineSink for std::collections::HashMap<String, String> {
+    fn save_baseline(&mut self, call_id: &str, text: String) {
+        self.insert(call_id.to_owned(), text);
+    }
 }
 
 /// 工具审批仅观察状态，工具参数修改通过 ToolCall 返回值表达。
@@ -157,7 +162,11 @@ pub trait BeforeAgentState:
 ///     state.set_current_step(99);
 /// }
 /// ```
-pub trait BeforeToolState: StateView + HookOutputState {
+pub trait BeforeToolState: StateView {
+    /// 所有权交给本批执行栈，提前退出也随批次释放。
+    fn baseline_sink(&mut self) -> Option<&mut dyn BaselineSink> {
+        None
+    }
     /// Identity of the pinned execution target, indexed by immutable call ID.
     fn tool_origin(&self, _call_id: &str) -> Option<BoundToolOrigin> {
         None
@@ -180,7 +189,11 @@ pub struct BoundToolOrigin {
 ///     state.add_message(message);
 /// }
 /// ```
-pub trait AfterToolState: StateView + QueueState + HookOutputState {}
+pub trait AfterToolState: StateView + QueueState {
+    fn take_baseline(&mut self, _call_id: &str) -> Option<String> {
+        None
+    }
+}
 
 /// 批次完成（工具结果已提交）后的窄反馈能力：只回注有界反馈 / 显式停止意图，
 /// 由 Receive 唯一消费；不提供 transcript 追加、消息替换或目录写访问。
@@ -197,7 +210,7 @@ pub trait AfterToolState: StateView + QueueState + HookOutputState {}
 ///     state.replace_message(message);
 /// }
 /// ```
-pub trait AfterToolsBatchState: StateView + HookOutputState {
+pub trait AfterToolsBatchState: StateView {
     /// Block：回注有界修正反馈，驱动下一次模型请求看到问题并修正。
     fn enqueue_batch_feedback(
         &mut self,
@@ -211,45 +224,6 @@ pub trait AfterToolsBatchState: StateView + HookOutputState {
     );
 }
 
-/// Hook 输出的投递面（M10 字段路由）：只接受 hook 来源的 canonical reminder，
-/// 不暴露 transcript 追加、消息替换、队列 drain 或目录写权限。
-///
-/// 三种字段各有确定受众：`additionalContext` → 模型；`systemMessage` → 客户端；
-/// `initialUserMessage` → SessionStart 受控准入。投递偏好不决定任务是否执行。
-///
-/// ```compile_fail,E0599
-/// use peri_agent::middleware::capabilities::HookOutputState;
-/// fn cannot_append_history(state: &dyn HookOutputState, message: peri_agent::messages::BaseMessage) {
-///     state.add_message(message);
-/// }
-/// ```
-/// ```compile_fail,E0599
-/// use peri_agent::middleware::capabilities::HookOutputState;
-/// fn cannot_drain_queue(state: &dyn HookOutputState) {
-///     state.v2_producer().drain_all();
-/// }
-/// ```
-pub trait HookOutputState: Send + Sync {
-    /// `additionalContext`：有界、带 hook 来源的 Model reminder（不唤醒新一轮）。
-    fn enqueue_hook_model_reminder(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    );
-
-    /// `systemMessage`：客户端提示（Tui 受众，不进模型上下文）。
-    fn enqueue_hook_client_notice(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    );
-
-    /// `initialUserMessage`：SessionStart 初始消息准入。调用方（hook 中间件）
-    /// 负责「每个会话至多一次」；投递保留 hook 来源，不伪装成用户亲自输入。
-    fn enqueue_session_start_message(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    );
-}
-
 /// Agent 结束：观察结果并经队列投递 goal/stop/todo 反馈。
 ///
 /// ```compile_fail,E0599
@@ -258,7 +232,7 @@ pub trait HookOutputState: Send + Sync {
 ///     state.replace_message(message);
 /// }
 /// ```
-pub trait AfterAgentState: StateView + QueueState + BackgroundActivity + HookOutputState {}
+pub trait AfterAgentState: StateView + QueueState + BackgroundActivity {}
 
 /// 只读后台活动判断，复用 Receive 等待的 session task 事实，不暴露管理器写权限。
 pub trait BackgroundActivity: Send + Sync {
@@ -272,15 +246,14 @@ impl<T: MiddlewareState + ?Sized> BackgroundActivity for T {
     }
 }
 
-/// 模型调用前：可追加消息和投递状态通知，不提供输入替换或目录写访问。
-///
-/// ```compile_fail,E0599
-/// use peri_agent::{messages::BaseMessage, middleware::capabilities::BeforeModelState};
-/// fn cannot_edit_cached_input(state: &mut dyn BeforeModelState, message: BaseMessage) {
-///     state.replace_message(message);
-/// }
-/// ```
-pub trait BeforeModelState: StateView + MessageAppend + QueueState {}
+/// 会话的系统 MCP 准入端口，只有 MCP 提供者装配，未满足依赖时不能进入 Compact。
+#[async_trait::async_trait]
+pub trait SystemMcp: Send + Sync {
+    async fn ensure_ready(&self, state: &mut dyn StartupState) -> AgentResult<()>;
+    fn connection_summary(&self) -> AgentResult<Option<QueuedMessage>> {
+        Ok(None)
+    }
+}
 
 /// 启动闸门（首批输入准备完成后、Compact 前）真实支持的能力：只暂存与取出本次
 /// 准入的候选工具更新，不暴露 transcript、队列或目录写权限。
@@ -402,7 +375,10 @@ impl<T: MiddlewareState + ?Sized> AfterToolsBatchState for T {
     }
 }
 
-impl<T: MiddlewareState + ?Sized> CatalogState for T {
+impl<T: MiddlewareState> CatalogState for T {
+    fn notifications(&self) -> Option<&dyn QueueState> {
+        Some(self)
+    }
     fn local_tools(&self) -> Option<&SharedToolMap> {
         MiddlewareState::local_tools(self)
     }
@@ -415,44 +391,12 @@ impl<T: MiddlewareState + ?Sized> CatalogState for T {
 }
 
 impl<T: MiddlewareState + ?Sized> InputBatchState for T {
+    fn is_first(&self) -> bool {
+        MiddlewareState::first_input_batch(self)
+    }
     fn input_message_ids(&self) -> Option<&[MessageId]> {
         MiddlewareState::input_message_ids(self)
     }
-}
-
-impl<T: MiddlewareState + ?Sized> HookOutputState for T {
-    fn enqueue_hook_model_reminder(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        MiddlewareState::enqueue_v2_message(self, hook_output_message(reminder));
-    }
-
-    fn enqueue_hook_client_notice(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        MiddlewareState::enqueue_v2_message(self, hook_output_message(reminder));
-    }
-
-    fn enqueue_session_start_message(
-        &self,
-        reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-    ) {
-        MiddlewareState::enqueue_v2_message(self, hook_output_message(reminder));
-    }
-}
-
-/// hook 输出字段的 canonical 投递形状（`Info` + passive，不唤醒新一轮）。
-///
-/// 三个字段各有确定受众（见 [`HookOutputState`]），但投递形状唯一：这里是该形状的
-/// 唯一权威，`HookOutputState` 的适配器实现与调用期窄状态共用，避免两处各写一份
-/// 队列语义。
-pub(crate) fn hook_output_message(
-    reminder: peri_acp_types::system_reminder::TrustedSystemReminder,
-) -> QueuedMessage {
-    QueuedMessage::system_reminder(MessageKind::Info, MessageSource::SystemInjected, reminder)
-        .with_policy(MessagePolicy::passive())
 }
 
 impl<T: MiddlewareState + ?Sized> InputBatchAppend for T {
@@ -465,17 +409,9 @@ impl<T: StateView + InputBatchState + MessageReplace + InputBatchAppend + ?Sized
     for T
 {
 }
-// 边界照抄 [`BeforeAgentState`] 的 supertrait 列表：`HookOutputState` 也是该
-// 阶段能力的一部分，不能只写基线原有的三项，否则 supertrait 无法被证明。
-impl<T: BeforeInputState + MessageAppend + CatalogState + HookOutputState + ?Sized> BeforeAgentState
-    for T
-{
-}
-
 impl<T: MiddlewareState + ?Sized> BeforeToolState for T {}
 impl<T: MiddlewareState + ?Sized> AfterToolState for T {}
 impl<T: MiddlewareState + ?Sized> AfterAgentState for T {}
-impl<T: MiddlewareState + ?Sized> BeforeModelState for T {}
 
 #[cfg(test)]
 #[path = "capabilities_test.rs"]

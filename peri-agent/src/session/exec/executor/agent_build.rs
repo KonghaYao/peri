@@ -28,7 +28,6 @@ use crate::session::exec::executor::TurnConfig;
 /// - `build_agent` 调用 + AgentPool 缓存回写
 /// - bg event pump + todo 转发 pump 启动
 /// - `build_and_execute_agent_v2` 调用 + 错误事件转发
-/// - cancel cascade 子 agent
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn build_and_execute_agent(
     ctx: &SessionContext,
@@ -140,15 +139,6 @@ pub(super) async fn build_and_execute_agent(
         .as_ref()
         .and_then(|sa| sa.task_manager(session_id));
 
-    let async_result_mailbox = ctx.async_result_mailbox.clone().unwrap_or_else(|| {
-        Arc::new(
-            crate::session::async_result_mailbox::AsyncResultMailbox::new(
-                ctx.session_id.clone(),
-                ctx.thread_id.clone().unwrap_or_default(),
-            ),
-        )
-    });
-
     let on_bg_complete = Some({
         match (
             &ctx.session_resources,
@@ -157,10 +147,7 @@ pub(super) async fn build_and_execute_agent(
                 .and_then(|access| access.v2_message_queue(session_id)),
         ) {
             (Some(_), Some(queue)) => crate::session::bg_complete::task_bg_complete_callback(
-                crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue_with_mailbox(
-                    queue,
-                    Arc::clone(&async_result_mailbox),
-                ),
+                crate::agent::async_tasks::delivery::SessionTerminalDelivery::for_queue(queue),
             ),
             _ => Arc::new(|_: &BackgroundTaskResult, _: BgTaskKind| {
                 Err("required terminal publication route unavailable".into())
@@ -168,7 +155,7 @@ pub(super) async fn build_and_execute_agent(
         }
     });
 
-    // ── L5 执行体注入面（stage 构建 / 事件发射 / LLM 缓存 / cancel cascade / forwarder）──
+    // ── L5 执行体注入面（stage 构建 / 事件发射 / LLM 缓存 / forwarder）──
     // 事件发射端口（Controller 适配；Phase 2/3/4/7/9 统一发射点）
     let publisher = Arc::clone(&ctx.event_publisher);
 
@@ -178,14 +165,6 @@ pub(super) async fn build_and_execute_agent(
         None => Arc::new(|_| {}),
     };
 
-    // cancel cascade 子 agent（SessionAccessPort）
-    let sa_for_cascade = ctx.session_access.clone();
-    let cancel_cascade: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |sid: &str| {
-        if let Some(ref sa) = sa_for_cascade {
-            sa.cancel_cascade_children(sid);
-        }
-    });
-
     // EventBus forwarder 启动器（ACP 宿主注入；Langfuse bridge 构造在 ACP——
     // 观测旁路；biased select 顺序不变量单点保持在 ACP spawn_eventbus_forwarder）
 
@@ -193,7 +172,6 @@ pub(super) async fn build_and_execute_agent(
     crate::session::exec::executor_helpers::build_and_execute_agent_v2(V2ExecuteRequest {
         session_id: ctx.session_id.clone(),
         user_input_mailbox: ctx.user_input_mailbox.clone(),
-        async_result_mailbox: Some(async_result_mailbox),
         cwd: ctx.cwd.clone(),
         cancel: ctx.cancel.clone(),
         session_resources: ctx.session_resources.clone(),
@@ -217,9 +195,7 @@ pub(super) async fn build_and_execute_agent(
         publisher,
         stage_build,
         store_llm,
-        cancel_cascade,
         forwarder_launcher,
-        continuation_notify: ctx.continuation_notify.clone(),
         plugin_guidance,
     })
     .await

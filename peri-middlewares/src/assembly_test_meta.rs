@@ -47,14 +47,6 @@ fn meta_harness_disables_conditional_middleware_despite_conditions() {
         .insert("GoalMiddleware".to_string());
     let names = super::assemble_names(&ctx);
     assert!(!names.iter().any(|n| n == "GoalMiddleware"), "{names:?}");
-
-    // Hook：hook group 存在 + disabled → 全部组不展开
-    let mut ctx = super::base_context();
-    ctx.hook_groups = vec![vec![super::make_hook()], vec![super::make_hook()]];
-    ctx.meta_harness_disabled
-        .insert("HookMiddleware".to_string());
-    let names = super::assemble_names(&ctx);
-    assert!(!names.iter().any(|n| n == "HookMiddleware"), "{names:?}");
 }
 
 /// `McpMiddleware=false`：整个 MCP 槽位不构造 —— 不提供 `DiscoverMCP`，也

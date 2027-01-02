@@ -2,25 +2,27 @@
 
 use crate::agent::stages::StageContext;
 use crate::error::AgentResult;
+use crate::tools::BaseTool;
+use std::sync::Arc;
 
-pub(crate) fn refresh(ctx: &StageContext) -> AgentResult<bool> {
-    // 视图只依赖 transcript 内容与 provider 能力：修订未变时复用上一次渲染结果。
-    // 受保护的后台结果会重新投影到请求末尾，估算必须与最终请求一致。
-    let messages = {
-        let transcript = ctx.session.transcript.read();
-        let capabilities = ctx.runtime.llm.provider_capabilities();
-        let protected = ctx.session.async_result_mailbox.protected_snapshot();
-        ctx.model_view
-            .view_with_protected(&transcript, &capabilities, &protected)?
-    };
-    let tools: Vec<_> = ctx
-        .runtime
+fn visible_tools(ctx: &StageContext) -> Vec<Arc<dyn BaseTool>> {
+    ctx.runtime
         .tools
         .read()
         .values()
         .filter(|tool| tool.is_direct() && tool.visible_to_model())
         .cloned()
-        .collect();
+        .collect()
+}
+
+pub(crate) fn refresh(ctx: &StageContext) -> AgentResult<bool> {
+    // 视图只依赖 transcript 内容与 provider 能力：修订未变时复用上一次渲染结果。
+    let messages = {
+        let transcript = ctx.session.transcript.read();
+        let capabilities = ctx.runtime.llm.provider_capabilities();
+        ctx.model_view.view(&transcript, &capabilities)?
+    };
+    let tools = visible_tools(ctx);
     let tool_refs: Vec<_> = tools.iter().map(|tool| tool.as_ref()).collect();
     let estimate = ctx
         .runtime
@@ -30,5 +32,17 @@ pub(crate) fn refresh(ctx: &StageContext) -> AgentResult<bool> {
         .compact
         .token_tracker
         .write()
-        .refresh_input_estimate(estimate))
+        .refresh_preflight(estimate))
+}
+
+/// 请求中不可被压缩移除的固定前缀估算：基础 system、env、外部指令与 direct 工具定义，
+/// 加上 pin 阶段绑定的动态 system 贡献补差（`prompt_suffix_tokens`）。
+/// 用于摘要与尾部预算分配，不参与比例阈值是否触发的判断。
+pub(crate) fn fixed_prefix_tokens(ctx: &StageContext) -> u64 {
+    let tools = visible_tools(ctx);
+    let tool_refs: Vec<_> = tools.iter().map(|tool| tool.as_ref()).collect();
+    ctx.runtime
+        .llm
+        .estimate_request_tokens(&[], &tool_refs)
+        .saturating_add(ctx.compact.token_tracker.read().prompt_suffix_tokens())
 }

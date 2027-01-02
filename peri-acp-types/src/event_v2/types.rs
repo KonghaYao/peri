@@ -339,24 +339,38 @@ pub enum ObserveEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
-    /// Compact 阶段开始
+    /// 后台异步摘要任务已调度成功并开始生成。
+    ///
+    /// 与发布阶段的 [`Self::CompactStarted`] 区分：一次异步压缩先在调度成功时
+    /// 发本事件，随后在真正提交发布时发 `CompactStarted`，最终以
+    /// `MessagesCompacted` 或 `CompactEnded` 收尾。复用已有在途任务、取消或
+    /// 无法选出安全区间时不发本事件。
+    CompactScheduled {
+        attempt_id: AttemptId,
+        agent_id: AgentId,
+        step: usize,
+        /// 当前策略为 Async，历史事件可携带旧策略。
+        strategy: crate::event::CompactStrategy,
+    },
+    /// Compact 阶段开始（进入提交发布阶段）
     CompactStarted {
         attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
     },
-    /// Compact 阶段结束（无变更发生的结束路径专用，与 `CompactStarted` 成对）。
+    /// Compact 阶段结束（无变更发生的结束路径专用）。
     ///
     /// S1.4：cancel 且未提交变更时不能 emit `MessagesCompacted`（那会误导遥测
     /// 以为压缩发生了），需要独立的结束观测闭合 span。仅"确有压缩变更"的路径
-    /// emit `MessagesCompacted`。
+    /// emit `MessagesCompacted`。也可作为后台摘要调度后未提交的终态（失败/取消），
+    /// 与 `CompactScheduled` 配对关闭客户端的压缩中状态。
     CompactEnded {
         attempt_id: AttemptId,
         agent_id: AgentId,
         step: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
         /// 结束语义（Interrupted = 被取消且未提交变更；Deferred = 收益不足延后）
         outcome: crate::compact::CompactOutcome,
@@ -384,15 +398,15 @@ pub enum ObserveEvent {
         /// Re-inject 还原的消息（Human/文件/Skills）——已包含在 messages 中，
         /// 此字段仅供调试/遥测，TUI 不直接使用
         re_inject_count: usize,
-        /// 压缩策略（Micro / Full / Smart）
+        /// 当前策略为 Async，历史事件可携带旧策略。
         strategy: crate::event::CompactStrategy,
         /// 受影响的消息数量（v2 compact 操作计数）
         affected_count: usize,
-        /// 估算节省的 token 数量（v2 compact projection 估算）
+        /// 压缩前估算与刷新后估算之差（estimated_tokens_before.saturating_sub(estimated_tokens_after)）
         estimated_tokens_saved: u64,
-        /// 压缩前估算 token 数（ContextPressure.estimated_tokens）
+        /// 压缩前 tracker 估算 token 数（ContextPressure.estimated_tokens）
         estimated_tokens_before: u64,
-        /// 压缩后估算 token 数（estimated_tokens_before - estimated_tokens_saved）
+        /// 刷新后真实压缩后估算 token 数（含摘要生成期新增内容）
         estimated_tokens_after: u64,
         /// 被修改的消息数量（v2 projection 变更计数）
         changed_messages: usize,
@@ -400,7 +414,7 @@ pub enum ObserveEvent {
         changed_fields: usize,
         /// 无操作候选数量（projection 判定无需变更的消息数）
         no_op_candidates: usize,
-        /// 升级到 Full Compact 的原因（Micro/Smart 时为 None）
+        /// 历史事件中的升级原因。异步压缩始终为 None。
         full_escalation_reason: Option<crate::compact::FullEscalationReason>,
         /// 压缩前缓存命中率（0.0-1.0）
         cache_hit_rate_before: f64,
@@ -498,6 +512,7 @@ impl ObserveEvent {
         match self {
             Self::LlmCallStart { attempt_id, .. }
             | Self::LlmCallEnd { attempt_id, .. }
+            | Self::CompactScheduled { attempt_id, .. }
             | Self::CompactStarted { attempt_id, .. }
             | Self::CompactEnded { attempt_id, .. }
             | Self::MessagesCompacted { attempt_id, .. }
@@ -517,6 +532,7 @@ impl ObserveEvent {
         match self {
             Self::LlmCallStart { agent_id, .. }
             | Self::LlmCallEnd { agent_id, .. }
+            | Self::CompactScheduled { agent_id, .. }
             | Self::CompactStarted { agent_id, .. }
             | Self::CompactEnded { agent_id, .. }
             | Self::MessagesCompacted { agent_id, .. }

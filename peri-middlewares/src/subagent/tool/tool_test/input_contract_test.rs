@@ -16,17 +16,31 @@ fn test_agent_schema_only_promises_supported_inputs() {
         .as_str()
         .unwrap()
         .contains("仅在省略 prompt"));
-    assert!(props["cwd"]["description"]
-        .as_str()
-        .unwrap()
-        .contains("canonicalization"));
+    assert!(
+        !props.contains_key("cwd"),
+        "cwd 参数已移除：子 Agent 恒继承父 Workspace"
+    );
     let model_desc = props["model"]["description"].as_str().unwrap();
     assert!(model_desc.contains("resume uses the current definition's model"));
     assert!(model_desc.contains("Ignored when fork=true"));
+    assert!(model_desc.contains("Omit it by default"));
+    assert!(model_desc.contains("explorer"));
+    assert!(model_desc.contains("small-window profile like sonnet"));
     assert!(!model_desc.contains("original execution context"));
+    let prompt_desc = props["prompt"]["description"].as_str().unwrap();
+    assert!(prompt_desc.contains(
+        "immediately return confirmed findings plus explicit unknowns without calling more tools"
+    ));
+    let send_only_desc = props["send_only"]["description"].as_str().unwrap();
+    assert!(send_only_desc.contains("no further tool calls"));
     let tool_desc = tool.description();
     assert!(tool_desc.contains("不保留先前的 model override"));
     assert!(tool_desc.contains("参数也被忽略"));
+    assert!(tool_desc.contains("**Default: omit `model`**"));
+    assert!(tool_desc.contains("explorer and other read-only review roles"));
+    assert!(tool_desc.contains("small-window profile like `sonnet`"));
+    assert!(tool_desc.contains("Do not ask for additional evidence or line-number proof"));
+    assert!(tool_desc.contains("do not modify those files concurrently"));
     assert!(!tool_desc.contains("original execution context"));
 }
 
@@ -84,77 +98,29 @@ async fn test_isolation_rejected_before_any_dispatch() {
     );
 }
 
-/// [回归测试] 显式不同目录不能只改变元数据而沿用父 Workspace。
-#[tokio::test]
-async fn test_cwd_rejected_before_spawn_fork_and_resume() {
+/// [回归测试] 子 Agent 恒绑定父 Workspace：cwd 输入被忽略（不校验、不拒绝），
+/// schema 也不再声明该参数。
+#[test]
+fn test_cwd_is_ignored_and_not_part_of_the_schema() {
+    let tool = super::make_subagent_tool(vec![]);
+    assert!(tool.parameters()["properties"].get("cwd").is_none());
     let dir = tempfile::tempdir().unwrap();
-    let other = tempfile::tempdir().unwrap();
-    let mut tool = super::make_subagent_tool(vec![]);
-    tool.parent_cwd = dir.path().to_string_lossy().into_owned();
+    let foreign = tempfile::tempdir().unwrap();
     for mode in [
         serde_json::json!({"subagent_type": "test-agent"}),
         serde_json::json!({"fork": true}),
         serde_json::json!({"resume_thread_id": uuid::Uuid::now_v7().to_string()}),
     ] {
-        for (cwd, message) in [
-            (other.path().to_path_buf(), "must resolve to the parent cwd"),
-            (
-                dir.path().join("missing"),
-                "cannot resolve explicit Agent.cwd",
-            ),
+        for cwd in [
+            serde_json::json!(foreign.path().to_str().unwrap()),
+            serde_json::json!(dir.path().join("missing").to_str().unwrap()),
+            serde_json::json!(""),
         ] {
             let mut input = mode.clone();
-            input["prompt"] = serde_json::json!("不得执行");
-            input["cwd"] = serde_json::json!(cwd);
-            let error = tool
-                .invoke(input, peri_agent::tools::ToolContext::new(&[], "."))
-                .await
-                .unwrap_err();
-            let typed = error.downcast_ref::<EffectiveToolError>().unwrap();
-            assert_eq!(typed.code, EffectiveToolErrorCode::InvalidInput);
-            assert!(typed.message.contains(message), "{error}");
+            input["prompt"] = serde_json::json!("continue");
+            input["cwd"] = cwd;
+            super::super::invocation::InvocationArgs::parse(&input)
+                .expect("cwd 输入不再参与解析校验");
         }
     }
-}
-
-#[tokio::test]
-async fn test_equivalent_explicit_cwd_and_non_string_tolerance() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("nested")).unwrap();
-    let mut tool = super::make_subagent_tool(vec![]);
-    tool.parent_cwd = dir.path().to_string_lossy().into_owned();
-    for cwd in [
-        format!("{}/", tool.parent_cwd),
-        format!("{}/nested/..", tool.parent_cwd),
-    ] {
-        assert_eq!(
-            tool.validate_cwd(Some(&cwd)).await.unwrap(),
-            tool.parent_cwd
-        );
-    }
-    #[cfg(unix)]
-    {
-        let link = dir.path().join("alias");
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        assert_eq!(
-            tool.validate_cwd(link.to_str()).await.unwrap(),
-            tool.parent_cwd
-        );
-    }
-    for input in [
-        serde_json::json!({}),
-        serde_json::json!({"cwd": false}),
-        serde_json::json!({"cwd": null}),
-    ] {
-        let parsed = super::super::invocation::InvocationArgs::parse(&input).unwrap();
-        assert!(parsed.cwd.is_none());
-        assert_eq!(
-            tool.validate_cwd(parsed.cwd.as_deref()).await.unwrap(),
-            tool.parent_cwd
-        );
-    }
-    let parsed =
-        super::super::invocation::InvocationArgs::parse(&serde_json::json!({"cwd": ""})).unwrap();
-    assert_eq!(parsed.cwd.as_deref(), Some(""));
-    assert!(tool.validate_cwd(parsed.cwd.as_deref()).await.is_err());
 }

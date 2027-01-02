@@ -82,7 +82,6 @@ async fn test_integration_fork_plus_background_priority() {
             }),
             "/tmp".to_string(),
         )
-        .with_parent_messages(parent_messages)
         .with_task_manager(Arc::clone(&registry))
         .with_bg_event_sender(bg_tx),
     );

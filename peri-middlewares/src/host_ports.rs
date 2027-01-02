@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use peri_acp_types::event_data::PluginSnapshotEntry;
-use peri_acp_types::hooks::SettingsHooksPort;
 use peri_acp_types::plugin::{InstallScope, InstalledPlugin, PluginManagerPort};
 
 use crate::plugin;
@@ -31,33 +30,40 @@ impl PluginManagerPort for PluginManager {
         marketplace: &str,
         scope: InstallScope,
         cache_dir: &Path,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String> {
-        plugin::install_plugin(name, marketplace, scope, cache_dir, claude_dir, project_dir)
-            .await
-            .map_err(|e| e.to_string())
+        plugin::install_plugin(
+            name,
+            marketplace,
+            scope,
+            cache_dir,
+            plugin_dir_root,
+            project_dir,
+        )
+        .await
+        .map_err(|e| e.to_string())
     }
 
     async fn uninstall(
         &self,
         plugin_id: &str,
         scope: InstallScope,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<(), String> {
-        plugin::uninstall_plugin(plugin_id, scope, claude_dir, project_dir)
+        plugin::uninstall_plugin(plugin_id, scope, plugin_dir_root, project_dir)
             .await
             .map_err(|e| e.to_string())
     }
 
     fn installation_scope(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         plugin: &peri_acp_types::plugin::LoadedPlugin,
     ) -> Result<Option<InstallScope>, String> {
         let installed = plugin::load_installed_plugins(Some(
-            &claude_dir.join("plugins/installed_plugins.json"),
+            &plugin_dir_root.join("plugins/installed_plugins.json"),
         ))
         .map_err(|error| error.to_string())?;
         let mut records = installed.plugins.iter().filter(|record| {
@@ -86,12 +92,12 @@ impl PluginManagerPort for PluginManager {
         &self,
         plugin_id: &str,
         scope: InstallScope,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
         enable: bool,
     ) -> Result<(), String> {
         let installed = plugin::load_installed_plugins(Some(
-            &claude_dir.join("plugins/installed_plugins.json"),
+            &plugin_dir_root.join("plugins/installed_plugins.json"),
         ))
         .map_err(|error| error.to_string())?;
         let writable = installed
@@ -115,9 +121,9 @@ impl PluginManagerPort for PluginManager {
             return Err("plugin has no writable installation record in the requested scope".into());
         }
         if enable {
-            plugin::update_enabled_plugins(plugin_id, scope, claude_dir, project_dir)
+            plugin::update_enabled_plugins(plugin_id, scope, plugin_dir_root, project_dir)
         } else {
-            plugin::remove_from_enabled_plugins(plugin_id, &scope, claude_dir, project_dir)
+            plugin::remove_from_enabled_plugins(plugin_id, &scope, plugin_dir_root, project_dir)
         }
         .map_err(|e| e.to_string())
     }
@@ -131,10 +137,10 @@ impl PluginManagerPort for PluginManager {
         plugin_id: &str,
         scope: InstallScope,
         cache_dir: &Path,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String> {
-        plugin::update_plugin(plugin_id, scope, cache_dir, claude_dir, project_dir)
+        plugin::update_plugin(plugin_id, scope, cache_dir, plugin_dir_root, project_dir)
             .await
             .map_err(|e| e.to_string())
     }
@@ -153,10 +159,16 @@ impl PluginManagerPort for PluginManager {
         Ok(manifest.plugins.len())
     }
 
-    fn snapshot(&self, claude_dir: &Path, project_dir: Option<&Path>) -> Vec<PluginSnapshotEntry> {
-        let loaded = crate::plugin::load_enabled_plugins_aggregated(claude_dir, project_dir);
+    fn snapshot(
+        &self,
+        plugin_dir_root: &Path,
+        project_dir: Option<&Path>,
+    ) -> Vec<PluginSnapshotEntry> {
+        let loaded = crate::plugin::load_enabled_plugins_aggregated(plugin_dir_root, project_dir);
 
-        let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
+        let plugins_path = plugin_dir_root
+            .join("plugins")
+            .join("installed_plugins.json");
         let installed = crate::plugin::load_installed_plugins(Some(&plugins_path));
         if let Err(error) = &installed {
             tracing::error!(%error, "Plugin snapshot installation records failed");
@@ -195,8 +207,8 @@ impl PluginManagerPort for PluginManager {
             .collect()
     }
 
-    async fn cleanup(&self, claude_dir: &Path) -> Result<usize, String> {
-        plugin::cleanup_orphaned_plugins(claude_dir)
+    async fn cleanup(&self, plugin_dir_root: &Path) -> Result<usize, String> {
+        plugin::cleanup_orphaned_plugins(plugin_dir_root)
             .await
             .map_err(|e| e.to_string())
     }
@@ -370,26 +382,6 @@ impl PluginManagerPort for PluginManager {
             .collect();
 
         // ── discover 列表（与面板 load_discover_plugins_from_disk 一致）──
-        let mut known = known;
-        // 确保 official marketplace 已注册（参考项目行为：自动注入，不落盘）
-        let has_official = known.iter().any(|km| match &km.source {
-            MarketplaceSource::GitHub { repo } => repo == "anthropics/claude-plugins-official",
-            _ => false,
-        });
-        if !has_official {
-            known.push(KnownMarketplace {
-                source: MarketplaceSource::GitHub {
-                    repo: "anthropics/claude-plugins-official".into(),
-                },
-                install_location: cache_dir
-                    .join("claude-plugins-official")
-                    .to_string_lossy()
-                    .to_string(),
-                auto_update: true,
-                last_updated: String::new(),
-            });
-        }
-
         let installed_ids: std::collections::HashSet<String> =
             installed.plugins.iter().map(|p| p.id.clone()).collect();
         let mut discover: Vec<serde_json::Value> = Vec::new();
@@ -449,16 +441,16 @@ impl PluginManagerPort for PluginManager {
         })
     }
 
-    fn claude_home(&self) -> PathBuf {
-        crate::plugin::claude_home()
+    fn plugin_home(&self) -> PathBuf {
+        crate::plugin::plugin_home()
     }
 
     fn enabled_plugin_commands(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Vec<peri_acp_types::plugin::CommandEntry>, String> {
-        plugin::load_enabled_plugins(claude_dir, cwd)
+        plugin::load_enabled_plugins(plugin_dir_root, cwd)
             .map(|plugins| plugins.into_iter().flat_map(|p| p.commands).collect())
             .map_err(|error| error.to_string())
     }
@@ -472,24 +464,6 @@ impl PluginManagerPort for PluginManager {
 
     fn find_marketplace_json(&self, dir: &Path) -> Option<PathBuf> {
         crate::plugin::marketplace::find_marketplace_json(dir)
-    }
-}
-
-/// Settings hooks 加载端口实现：包装 `hooks::loader::load_*_settings_hooks`。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SettingsHooksLoader;
-
-impl SettingsHooksPort for SettingsHooksLoader {
-    fn global(&self) -> Vec<peri_acp_types::hooks::RegisteredHook> {
-        crate::hooks::loader::load_global_settings_hooks()
-    }
-
-    fn project(&self, cwd: &str) -> Vec<peri_acp_types::hooks::RegisteredHook> {
-        crate::hooks::loader::load_settings_project_hooks(cwd)
-    }
-
-    fn local(&self, cwd: &str) -> Vec<peri_acp_types::hooks::RegisteredHook> {
-        crate::hooks::loader::load_settings_local_hooks(cwd)
     }
 }
 

@@ -42,10 +42,17 @@ pub struct TokenTracker {
     /// 最近一次已消费的自动 Compact 压力样本。
     #[serde(skip)]
     consumed_pressure_sample: Option<PressureSampleKey>,
+    /// 最近一次成功发布压缩时的压力样本代次；同一样本仍超窗时不再自动重调度。
+    #[serde(skip)]
+    settled_compaction_sample: Option<PressureSampleKey>,
     /// 当前请求视图的近似大小；不伪装成 provider usage，也不跨恢复复用。
     #[serde(skip)]
     current_input_estimate: Option<u64>,
-    /// 自最近有效 usage 后累计的正增长。Micro 缩减不抵扣后续新增工作。
+    /// Preflight omits the per-request suffix. Keep its last size solely to
+    /// compare successive views without counting the same prompt twice.
+    #[serde(skip)]
+    prompt_suffix_tokens: u64,
+    /// 最近有效 usage 后累计的正增长。估算下降不抵扣后续新增工作。
     #[serde(skip)]
     unconfirmed_input_growth: u64,
     #[serde(skip)]
@@ -108,7 +115,7 @@ impl TokenTracker {
             return self.current_input_estimate;
         };
         // 权威 usage 只与产生它的请求视图比较：新增 assistant/user/reminder/
-        // tool 内容都是增长；Micro 的估算减少不能证明真实预算已经恢复。
+        // tool 内容都是增长，投影估算减少不能证明真实预算已经恢复。
         // 工具提交后的即时预警和完整视图包含同一批工具，取 max 避免双计。
         Some(
             u64::from(usage.input_tokens).saturating_add(
@@ -139,6 +146,19 @@ impl TokenTracker {
         grew
     }
 
+    pub(crate) fn refresh_preflight(&mut self, estimate: u64) -> bool {
+        self.refresh_input_estimate(estimate.saturating_add(self.prompt_suffix_tokens))
+    }
+
+    pub(crate) fn bind_prompt_suffix(&mut self, tokens: u64) {
+        self.prompt_suffix_tokens = tokens;
+    }
+
+    /// pin 阶段绑定的动态 system 贡献补差；preflight 与固定前缀估算共用同一口径。
+    pub(crate) fn prompt_suffix_tokens(&self) -> u64 {
+        self.prompt_suffix_tokens
+    }
+
     /// 在最终请求发出前绑定估算；零/缺失 usage 不会替换上一个有效基线。
     pub(crate) fn begin_request(&mut self, estimate: u64) {
         self.refresh_input_estimate(estimate);
@@ -167,15 +187,25 @@ impl TokenTracker {
             .unwrap_or(0.0)
     }
 
+    /// Local request size without the provider's previous usage floor. For
+    /// impossible-to-fit checks only, never used as authoritative usage.
+    pub(crate) fn local_request_estimate(&self) -> Option<u64> {
+        self.current_input_estimate
+    }
+
+    fn pressure_generations(&self) -> PressureSampleKey {
+        PressureSampleKey {
+            usage_generation: self.usage_generation,
+            tool_growth_generation: self.tool_growth_generation,
+            view_growth_generation: self.view_growth_generation,
+        }
+    }
+
     pub(crate) fn pressure_sample_key(&self) -> Option<PressureSampleKey> {
         if self.last_usage.is_none() && self.current_input_estimate.is_none() {
             return None;
         }
-        Some(PressureSampleKey {
-            usage_generation: self.usage_generation,
-            tool_growth_generation: self.tool_growth_generation,
-            view_growth_generation: self.view_growth_generation,
-        })
+        Some(self.pressure_generations())
     }
 
     pub(crate) fn consume_pressure_sample(&mut self, key: PressureSampleKey) {
@@ -186,17 +216,36 @@ impl TokenTracker {
         self.consumed_pressure_sample == Some(key)
     }
 
-    /// 重置 usage 计数，但保留单调 generation 与已消费样本身份。
+    /// 记录一次成功发布的压缩；同代次压力证据下，后续触发不得再自动调度。
+    pub(crate) fn mark_compaction_settled(&mut self) {
+        self.settled_compaction_sample = Some(self.pressure_generations());
+    }
+
+    pub(crate) fn compaction_settled_for_current_sample(&self) -> bool {
+        self.settled_compaction_sample == Some(self.pressure_generations())
+    }
+
+    /// 重置 usage 计数，但保留单调 generation、已消费样本身份、视图基线与提示词后缀口径。
+    ///
+    /// 保留 `current_input_estimate` 与 `prompt_suffix_tokens` 使压缩发布后的
+    /// 同值/缩小刷新不会被当成正增长而重新激活已消费的压力样本，并让
+    /// `previous` 与压缩后 `tokens` 使用同一估算口径。
     pub fn reset(&mut self) {
         let usage_generation = self.usage_generation;
         let tool_growth_generation = self.tool_growth_generation;
         let consumed_pressure_sample = self.consumed_pressure_sample;
+        let settled_compaction_sample = self.settled_compaction_sample;
         let view_growth_generation = self.view_growth_generation;
+        let current_input_estimate = self.current_input_estimate;
+        let prompt_suffix_tokens = self.prompt_suffix_tokens;
         *self = Self {
             usage_generation,
             tool_growth_generation,
             consumed_pressure_sample,
+            settled_compaction_sample,
             view_growth_generation,
+            current_input_estimate,
+            prompt_suffix_tokens,
             ..Self::default()
         };
     }
@@ -351,8 +400,8 @@ impl RequestRecord {
 pub struct ContextBudget {
     /// 模型的上下文窗口大小（token 数）
     pub context_window: u32,
-    /// auto-compact 触发阈值（百分比，0.0-1.0）
-    pub auto_compact_threshold: f64,
+    /// Async Compact 触发阈值（窗口比例，0.0-1.0）
+    pub async_compact_threshold: f64,
     /// 警告阈值（百分比，0.0-1.0）
     pub warning_threshold: f64,
     /// 为模型输出预留的 token 数（默认 8192）
@@ -361,23 +410,23 @@ pub struct ContextBudget {
 
 impl ContextBudget {
     pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
-    pub const DEFAULT_AUTO_COMPACT_THRESHOLD: f64 = 0.85;
+    pub const DEFAULT_ASYNC_COMPACT_THRESHOLD: f64 = 0.65;
     pub const DEFAULT_WARNING_THRESHOLD: f64 = 0.70;
 
     #[must_use]
     pub fn new(context_window: u32) -> Self {
         Self {
             context_window,
-            auto_compact_threshold: Self::DEFAULT_AUTO_COMPACT_THRESHOLD,
+            async_compact_threshold: Self::DEFAULT_ASYNC_COMPACT_THRESHOLD,
             warning_threshold: Self::DEFAULT_WARNING_THRESHOLD,
             output_reserve: context_window / 25, // ~4% 预留
         }
     }
 
     #[must_use]
-    pub fn should_auto_compact(&self, tracker: &TokenTracker) -> bool {
+    pub fn should_async_compact(&self, tracker: &TokenTracker) -> bool {
         match tracker.context_usage_percent(self.context_window) {
-            Some(pct) => pct / 100.0 >= self.auto_compact_threshold,
+            Some(pct) => pct / 100.0 >= self.async_compact_threshold,
             None => false,
         }
     }
@@ -391,8 +440,8 @@ impl ContextBudget {
     }
 
     #[must_use]
-    pub fn with_auto_compact_threshold(mut self, threshold: f64) -> Self {
-        self.auto_compact_threshold = threshold;
+    pub fn with_async_compact_threshold(mut self, threshold: f64) -> Self {
+        self.async_compact_threshold = threshold;
         self
     }
 

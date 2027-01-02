@@ -71,6 +71,7 @@ peri-mcp-workspace.workspace = true
 peri-mcp-workflow.workspace = true
 
 [dev-dependencies]
+peri-agent = { path = "../peri-agent", features = ["test-support"] }
 futures.workspace = true
 tempfile.workspace = true
 serial_test.workspace = true

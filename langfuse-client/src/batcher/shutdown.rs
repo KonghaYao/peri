@@ -4,7 +4,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use super::admission::CommandReceiver;
 use super::admission::PrepareRequest;
@@ -26,6 +26,7 @@ use crate::error::LangfuseError;
 use crate::memory::MemoryBudget;
 use crate::snapshot::SnapshotState;
 use crate::spool::cleanup::CleanupRegistry;
+use crate::spool::SpoolError;
 use crate::spool::SpoolStore;
 
 pub(super) enum WorkerOwner {
@@ -406,12 +407,21 @@ pub(super) async fn drain_cleanup(
             break;
         }
         if let Err(error) = registry.drain().await {
-            warn!(error = %error, "telemetry spool cleanup deferred to the next round");
+            log_cleanup_deferred(&error);
             break;
         }
     }
     ledger.set_cleanup_pending(registry.pending().0 as u64);
     super::stats::refresh_spool_usage(store, counters).await;
+}
+
+/// `Busy` 是其他 owner 持有对象的正常竞争，清理按协议延期重试；只有真实删除失败才告警。
+pub(super) fn log_cleanup_deferred(error: &SpoolError) {
+    if matches!(error, SpoolError::Busy) {
+        debug!(error = %error, "telemetry spool cleanup deferred; resource busy");
+    } else {
+        warn!(error = %error, "telemetry spool cleanup deferred to the next round");
+    }
 }
 
 /// 冻结落盘上下文：`None` 表示该部署只走有界内存路径（未开启暂存或端口不可用）。

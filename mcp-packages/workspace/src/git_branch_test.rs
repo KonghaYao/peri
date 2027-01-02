@@ -248,7 +248,7 @@ fn current_branch_hanging_process_fixture() {
 /// [回归测试] Git 分支探测超时后必须终止直接子进程，不能让它脱离等待继续运行。
 ///
 /// 历史背景：Windows ACP 的 `git rev-parse` 曾永久不退出，attribution 在同步
-/// `before_agent` 路径无限等待；仅给 future 加 timeout 会留下仍在运行的子进程。
+/// `before_reason_catalog` 路径无限等待；仅给 future 加 timeout 会留下仍在运行的子进程。
 #[tokio::test]
 async fn test_current_branch_with_command_timeout_kills_process() {
     tokio::time::timeout(Duration::from_secs(15), async {

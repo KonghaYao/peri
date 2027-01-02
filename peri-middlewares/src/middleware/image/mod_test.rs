@@ -19,9 +19,9 @@ use super::ImageMiddleware;
 use crate::at_mention::tests::work_fixture;
 
 /// [回归测试] 后续 SDK 执行接收追加图片后触发 Micro，模型仍须收到图片载荷。
-/// 历史缺口：图片准备仅挂在一次性的 before_agent，第二批输入只留下 @image 文本。
+/// 历史缺口：图片准备仅挂在一次性的 before_reason_catalog，第二批输入只留下 @image 文本。
 #[tokio::test]
-async fn test_image_later_input_reaches_model_after_micro_compact() {
+async fn test_image_later_input_reaches_model_under_context_pressure() {
     use peri_agent::agent::compact_v2::CompactConfig;
     use peri_agent::agent::react::ReactLLM;
     use peri_agent::agent::react::Reasoning;
@@ -138,10 +138,7 @@ async fn test_image_later_input_reaches_model_after_micro_compact() {
         next_input: later.clone(),
     }))
     .with_context_budget(ContextBudget::new(200_000))
-    .with_compact_config(CompactConfig {
-        micro_compact_stale_steps: 1,
-        ..Default::default()
-    })
+    .with_compact_config(CompactConfig::default())
     .build();
     let _work_fixture = work_fixture::bind(&mut ctx).await;
     {
@@ -159,8 +156,6 @@ async fn test_image_later_input_reaches_model_after_micro_compact() {
             ));
             transcript.append(BaseMessage::tool_result(
                 format!("call-{i}"),
-                // 净收益必须跨过完整窗口 10%（200k → 20k）；4 个可回收步骤各需
-                // 约 24k 字符，才能在 Bash PreviewOnly 下实际提交 Micro。
                 "x".repeat(24_000),
             ));
         }
@@ -214,13 +209,10 @@ async fn test_image_later_input_reaches_model_after_micro_compact() {
             transcript
                 .entries()
                 .iter()
-                .any(|entry| transcript.flags(entry.id()).truncated),
-            "必须实际执行 Micro Compact"
+                .all(|entry| !transcript.flags(entry.id()).truncated),
+            "压力不能授权原地截断历史"
         );
-        assert!(
-            !transcript.flags(later.id()).truncated,
-            "用户图片不参与 Micro 投影"
-        );
+        assert!(!transcript.flags(later.id()).truncated, "用户图片不被截断");
     }
     fixture.shutdown().await;
 }
@@ -248,7 +240,7 @@ async fn image_replacement_reaches_transcript_with_the_original_message_id() {
     chain.add(Box::new(fixture.middleware()));
     ctx.runtime.middleware_chain = Arc::new(chain);
 
-    middleware_runner::run_before_agent(&ctx, &[original.id()])
+    middleware_runner::run_before_input(&ctx, &[original.id()], true)
         .await
         .unwrap();
 
@@ -316,7 +308,7 @@ async fn test_image_batch_prepares_first_input_and_never_reloads_history() {
     })
     .await
     .unwrap();
-    middleware_runner::run_before_agent(&ctx, &received.input_message_ids)
+    middleware_runner::run_before_input(&ctx, &received.input_message_ids, true)
         .await
         .unwrap();
     {
@@ -387,7 +379,7 @@ async fn test_image_explicit_empty_batch_does_not_fall_back_to_history() {
     let mut chain = MiddlewareChain::new();
     chain.add(Box::new(ImageMiddleware::new()));
     ctx.runtime.middleware_chain = Arc::new(chain);
-    middleware_runner::run_before_agent(&ctx, &[])
+    middleware_runner::run_before_input(&ctx, &[], true)
         .await
         .unwrap();
     assert_eq!(

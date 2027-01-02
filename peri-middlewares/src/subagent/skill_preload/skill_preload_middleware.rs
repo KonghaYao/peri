@@ -43,13 +43,8 @@ pub(super) const MAX_PRELOAD_BATCH_BYTES: usize = 128 * 1024;
 
 /// SkillPreloadMiddleware - 将指定 skill 全文以 fake SkillTool 调用注入到 agent state
 ///
-/// 输入生命周期（H7）：
-/// - **宿主显式名单**（子代理 / workflow agent 定义里的 `skill_names`）：只在
-///   `before_agent` 初始化执行一次，不搬到每个输入 hook 重复加载；
-/// - **主 Agent 启发式路径**（用户消息里的 `/token`）：在 `before_input` 上按
-///   **本批输入身份**（`input_message_ids`）提取，首批由 `run_before_agent` 的
-///   交错调用覆盖，同 loop 的中途批次（steering / SDK 追加）由后续
-///   `run_before_input` 覆盖；不扫描历史最后一条 Human。
+/// 显式名单只在 Loop 首次准备时执行，即使用户消息为空。
+/// 用户请求中的技能名只从本批输入提取。
 ///
 /// 注入的消息序列把 skill 正文以 `Ai[ToolUse{SkillTool}] → Tool[ToolResult]`
 /// 形式追加到用户消息之后（executor 在输入准备前已将用户消息 `add_message` 到
@@ -297,8 +292,6 @@ pub(super) fn heuristic_skill_names(state: &dyn hook_state::BeforeInputState) ->
 impl SkillPreloadMiddleware {
     /// 预载一批技能名；`explicit_list_path` 决定缺口注入语义（见 struct 文档）。
     ///
-    /// 通用参数化在 `BeforeInputState` 上：`before_agent` 的显式名单路径与
-    /// `before_input` 的启发式路径共用同一实现（trait 对象不做向上转型）。
     pub(super) async fn preload<S: hook_state::BeforeInputState + ?Sized>(
         &self,
         state: &mut S,
@@ -568,20 +561,12 @@ impl Middleware for SkillPreloadMiddleware {
         peri_acp_types::meta_harness::ChainSlot::SkillPreload.name()
     }
 
-    /// 宿主显式名单路径（子代理 / workflow 定义）——**只在初始化执行一次**，
-    /// 不随每个输入批次重复加载（H7）。主 Agent 的 `/token` 启发式路径在
-    /// `before_input` 上处理，这里直接返回。
-    async fn before_agent(&self, state: &mut dyn hook_state::BeforeAgentState) -> AgentResult<()> {
-        if self.skill_names.is_empty() {
-            return Ok(());
-        }
-        self.preload(state, self.skill_names.clone(), true).await
-    }
-
-    /// 主 Agent 启发式路径：消费**本批输入身份**，不扫描历史最后一条 Human；
-    /// 空批次不注入。显式名单由 `before_agent` 负责，这里不重复加载。
+    /// 显式名单按 Loop 准备一次；启发式识别仅消费本批用户输入。
     async fn before_input(&self, state: &mut dyn hook_state::BeforeInputState) -> AgentResult<()> {
         if !self.skill_names.is_empty() {
+            if state.is_first() {
+                self.preload(state, self.skill_names.clone(), true).await?;
+            }
             return Ok(());
         }
         let names = heuristic_skill_names(state);

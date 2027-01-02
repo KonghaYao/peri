@@ -28,7 +28,7 @@ impl CommandHandler for FakeHandler {
     }
 }
 
-/// 内置注册表（register_builtins：core:compact / core:clear / core:rewind / core:loop，全部 kind=Command、core 域）。
+/// 内置注册表（register_builtins：core:clear / core:rewind / core:loop，全部 kind=Command、core 域）。
 fn builtin_registry() -> CommandRegistry {
     let reg = CommandRegistry::new();
     command::register_builtins(&reg);
@@ -89,7 +89,7 @@ fn plugin_entry(fullname: &str, plugin: &str) -> Arc<RouteEntry> {
 
 // ─── 投影纯函数（Phase 3 步骤 3/7）──────────────────────────────────────────
 
-/// 无 cap（外部客户端）：availableCommands = 仅注册表投影条目（基座 4 条
+/// 无 cap（外部客户端）：availableCommands = 仅注册表投影条目（基座 3 条
 /// 内置），无 ui / skill / mcp 条目；每条 name = Level1 裸名、_meta.periKind /
 /// periLevel 恒有（任务书 Step 7 断言面）。
 #[test]
@@ -100,12 +100,12 @@ fn test_update_no_caps_projects_registry_entries_only() {
     let value = serde_json::to_value(&update).unwrap();
     let commands = value["availableCommands"].as_array().unwrap();
 
-    assert_eq!(commands.len(), 4, "无 cap 时仅注册表投影（基座 4 条内置）");
+    assert_eq!(commands.len(), 3, "无 cap 时仅注册表投影（基座 3 条内置）");
     let names: Vec<&str> = commands
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    for base in ["compact", "clear", "rewind", "loop"] {
+    for base in ["clear", "rewind", "loop"] {
         assert!(names.contains(&base), "基座条目 {base} 应存在: {names:?}");
     }
     for c in commands {
@@ -134,11 +134,9 @@ fn test_update_no_caps_projects_registry_entries_only() {
             .find(|c| c["name"] == n)
             .unwrap_or_else(|| panic!("条目 {n} 应存在"))
     };
-    assert_eq!(
-        by_name("compact")["_meta"]["periAliases"],
-        serde_json::json!(["compress"]),
-        "内置命令 aliases 应注入 periAliases"
-    );
+    assert!(commands
+        .iter()
+        .all(|c| c["name"] != "compact" && c["name"] != "compress"));
     assert_eq!(
         by_name("clear")["_meta"]["periAliases"],
         serde_json::json!(["cls", "reset"])
@@ -189,7 +187,7 @@ fn test_update_all_enabled_includes_default_ui_details() {
         .map(|c| c["name"].as_str().unwrap())
         .collect();
 
-    for base in ["compact", "clear", "rewind", "loop"] {
+    for base in ["clear", "rewind", "loop"] {
         assert!(names.contains(&base), "基座条目 {base} 应存在: {names:?}");
     }
     for ui in [
@@ -205,7 +203,7 @@ fn test_update_all_enabled_includes_default_ui_details() {
             .any(|c| c["name"] == "clear" && c["_meta"]["periKind"] == "panel"),
         "ui:clear 与 core:clear 第一等级裸名冲突，注册应被纯拒绝（warn）"
     );
-    assert_eq!(commands.len(), 14, "基座 4 + ui 注册成功 10 = 14 条");
+    assert_eq!(commands.len(), 13, "基座 3 + ui 注册成功 10 = 13 条");
 
     // 断言每条条目 _meta.periKind / periLevel 存在、name = 投影名（Level1
     // 裸名——core/ui 域均无域前缀，域归属只经 periKind 区分）
@@ -398,8 +396,8 @@ fn test_update_skill_names_gated_by_caps() {
 #[test]
 fn test_update_local_skill_same_name_as_builtin_only_builtin_exists() {
     let reg = builtin_registry();
-    // 本地 skill core:compact（与内置 core:compact 同名）注册 → 冲突纯拒绝
-    let err = reg.register((*core_entry("core:compact", CommandEntryKind::Skill)).clone());
+    // 本地 skill core:clear（与内置 core:clear 同名）注册 → 冲突纯拒绝
+    let err = reg.register((*core_entry("core:clear", CommandEntryKind::Skill)).clone());
     assert!(err.is_err(), "同名注册应被注册表冲突拒绝（键唯一性）");
 
     let caps = PeriCaps::all_enabled();
@@ -408,17 +406,17 @@ fn test_update_local_skill_same_name_as_builtin_only_builtin_exists() {
     let commands = value["availableCommands"].as_array().unwrap();
     assert_eq!(
         commands.len(),
-        4,
-        "投影 = snapshot 全量：同名 skill 未入表，仅内置 4 条"
+        3,
+        "投影 = snapshot 全量：同名 skill 未入表，仅内置 3 条"
     );
     let names: Vec<&str> = commands
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"compact"));
-    let compact = commands.iter().find(|c| c["name"] == "compact").unwrap();
+    assert!(names.contains(&"clear"));
+    let clear = commands.iter().find(|c| c["name"] == "clear").unwrap();
     assert_eq!(
-        compact["_meta"]["periKind"], "command",
+        clear["_meta"]["periKind"], "command",
         "同名冲突后仅内置条目存在（kind = command，无 Skill 条目）"
     );
 }

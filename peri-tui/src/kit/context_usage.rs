@@ -37,6 +37,80 @@ pub(crate) fn apply_state_snapshot(tokens: u64, has_usage: bool, window: Option<
     touch();
 }
 
+/// 当前展示的上下文占用快照（`None`/`Unknown` 都表示未知）。
+pub(crate) fn current_usage() -> Option<ContextUsage> {
+    *CONTEXT_USAGE.state().read()
+}
+
+/// 压缩前后的占用百分比，四舍五入口径与 composer 状态栏一致。
+/// 任一侧未知或窗口无效时返回 `None`，不猜测百分比。
+pub(crate) fn usage_transition(
+    before: Option<ContextUsage>,
+    after: Option<ContextUsage>,
+) -> Option<(u64, u64)> {
+    let before = before?.percent()?;
+    let after = after?.percent()?;
+    Some((before.round() as u64, after.round() as u64))
+}
+
+/// 用压缩事件自带的前后估算与当前有效 window 计算百分比变化。
+///
+/// ACP 事件只透传 `estimated_tokens_after` 与 `estimated_tokens_saved`，生产侧
+/// `estimated_tokens_saved = estimated_tokens_before.saturating_sub(after)` 且
+/// `after` 为刷新后的真实压缩后估算，故 `after > 0` 时用 `after + saved` 还原
+/// 压缩前估算（生成期增长到高于 before 时 saved 为 0，不虚报回落）。
+/// `after == 0`（旧事件缺字段或未测量）或窗口未知时返回 `None`，由调用方回退到状态栏快照。
+pub(crate) fn compact_event_usage_transition(
+    stored: Option<ContextUsage>,
+    estimated_tokens_after: u64,
+    estimated_tokens_saved: u64,
+) -> Option<(u64, u64)> {
+    let Some(ContextUsage::Known { window, .. }) = stored else {
+        return None;
+    };
+    if estimated_tokens_after == 0 {
+        return None;
+    }
+    let before = ContextUsage::Known {
+        tokens: estimated_tokens_after.saturating_add(estimated_tokens_saved),
+        window,
+    };
+    let after = ContextUsage::Known {
+        tokens: estimated_tokens_after,
+        window,
+    };
+    usage_transition(Some(before), Some(after))
+}
+
+/// 压缩完成后用事件携带的压缩后估算立即刷新展示值，避免等待下一次 Act 的
+/// `StateSnapshotMeta`。旧事件缺省 `estimated_tokens_after` 为 0 时退化为按节省量扣减。
+/// 返回是否实际更新了已知占用。
+pub(crate) fn apply_compact_estimate(
+    estimated_tokens_after: u64,
+    estimated_tokens_saved: u64,
+) -> bool {
+    let current = *CONTEXT_USAGE.state().read();
+    let Some(ContextUsage::Known { tokens, window }) = current else {
+        return false;
+    };
+    if window == 0 {
+        return false;
+    }
+    let next_tokens = if estimated_tokens_after > 0 {
+        estimated_tokens_after
+    } else if estimated_tokens_saved > 0 && estimated_tokens_saved <= tokens {
+        tokens - estimated_tokens_saved
+    } else {
+        return false;
+    };
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: next_tokens,
+        window,
+    });
+    touch();
+    true
+}
+
 fn touch() {
     RENDER_HEARTBEAT.set(RENDER_HEARTBEAT.get().wrapping_add(1));
 }

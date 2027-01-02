@@ -199,8 +199,6 @@ async fn model_failure_recovers_automatically(during_failure: bool) {
             .count(),
         1
     );
-    assert!(!state.continuation_armed);
-    assert!(!state.continuation_mq_steering_pending);
     assert!(state.cancel_token.is_none());
     assert!(!state.continuation_in_flight);
     drop(sessions);
@@ -226,7 +224,7 @@ async fn task_error_after_model_failure_is_automatically_processed() {
 
 #[tokio::test]
 #[serial]
-async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_error() {
+async fn assembly_failure_blocks_only_admitted_inputs_and_processes_a_new_error() {
     let mut harness = ActivationHarness::new().await;
     harness.start_scheduler();
     harness
@@ -253,18 +251,13 @@ async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_e
         .session_manager
         .v2_queue_for(&harness.session_id)
         .unwrap();
-    let old_watermark = queue
-        .admission_watermark()
-        .await
-        .expect("test MQ watermark");
+    let blocked = queue.activation_ids().await.expect("old MQ identities");
+    assert_eq!(blocked.len(), 1);
     for _ in 0..8 {
         harness
             .sender
             .send(crate::session::executor::ContinuationRequest {
                 session_id: harness.session_id.clone(),
-                kind: BgTaskKind::Agent,
-                mq_steering: true,
-                pending_result: false,
                 recovery: false,
             })
             .unwrap();
@@ -291,13 +284,6 @@ async fn assembly_failure_blocks_old_watermark_and_automatically_processes_new_e
     harness
         .complete_task("failed-workflow", BgTaskKind::Workflow, false)
         .await;
-    assert!(
-        queue
-            .admission_watermark()
-            .await
-            .expect("test MQ watermark")
-            > old_watermark
-    );
     harness.wait_for_terminals(2).await;
     let history = harness
         .cfg

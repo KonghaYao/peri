@@ -22,7 +22,10 @@ fn roots_forward_missing_plugin_path_and_preserve_priority_and_bundled_switch() 
             roots.iter().map(|root| root.source).collect::<Vec<_>>(),
             expected
         );
-        assert_eq!(roots[0].path, crate::plugin::claude_home().join("skills"));
+        assert_eq!(
+            roots[0].path,
+            crate::plugin::user_home().join(".claude/skills")
+        );
         assert_eq!(roots[1].path, temporary.path().join(".claude/skills"));
         assert_eq!(roots[2].path, plugin_root.path);
         assert_eq!(roots[2].plugin_name, plugin_root.plugin_name);

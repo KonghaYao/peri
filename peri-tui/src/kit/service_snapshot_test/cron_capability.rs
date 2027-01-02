@@ -40,7 +40,6 @@ async fn cron_capability_off_is_unavailable_and_not_retried_periodically() {
         0,
         "不可用不是零项，但也不写旧值"
     );
-    assert_eq!(HOOK_LIST.state().read().len(), 1, "其它来源不受影响");
     assert_eq!(MCP_SERVERS.state().read().len(), 1);
 
     // 同实例的下一轮采样：不再重发 cron/list。
@@ -201,7 +200,7 @@ async fn late_reread_capability_error_cannot_poison_the_periodic_view() {
                 "session/metadata" => {
                     json!({"title":"Session title","permissionMode":"accept_edit","modelAlias":"workspace-model"})
                 }
-                "plugin/list" => json!({"plugins":[],"hooks":[]}),
+                "plugin/list" => json!({"plugins":[]}),
                 "mcp/list" => json!({"servers":[]}),
                 "cron/list" => {
                     counter.fetch_add(1, Ordering::SeqCst);

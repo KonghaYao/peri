@@ -434,6 +434,39 @@ async fn non_canonical_inherited_envelope_falls_back_to_sql() {
     assert_eq!(chunk.bytes, expected.into_bytes());
 }
 
+#[tokio::test]
+async fn checkpoint_uses_latest_summary_when_ranges_commit_in_reverse_order() {
+    let (store, data, directory) = database().await;
+    let workspace = workspace(&store, directory.path()).await;
+    let id = "reverse-compactions".to_owned();
+    data.save_new_session(&session(
+        &id,
+        workspace.cwd.to_str().unwrap(),
+        &workspace,
+        frozen(&id),
+    ))
+    .await
+    .unwrap();
+    let history = [
+        PersistedPayload::Message(BaseMessage::ai("earlier")),
+        PersistedPayload::Message(BaseMessage::human("keep this constraint")),
+        PersistedPayload::Message(BaseMessage::ai("later")),
+    ];
+    data.append_history(&id, &history).await.unwrap();
+    // 窗口检查点只依赖被归档行指向的摘要，逻辑位置不影响持久追加顺序。
+    for index in [2, 0] {
+        let summary = BaseMessage::human(format!("summary of {index}"));
+        let expected = summary.id();
+        apply_full_compaction(&data, &id, &[history[index].id()], summary).await;
+        assert_fast_checkpoint_matches_full(&store.database.pool, &id).await;
+        let bounds = data.history_window_bounds(&id).await.unwrap();
+        assert_eq!(
+            bounds.checkpoint.as_ref().and_then(|c| c.summary_entry_id),
+            Some(expected)
+        );
+    }
+}
+
 /// checkpoint 快路径与全归档推导在 legacy/悬挂引用下必须给出同一答案。
 #[tokio::test]
 async fn checkpoint_fast_path_falls_back_without_changing_the_answer() {

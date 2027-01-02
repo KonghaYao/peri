@@ -15,10 +15,11 @@ use std::time::Duration;
 
 /// 父发布广播接收者；`child_task_events` 只读取 child 自己的 Started/Completed。
 /// 父会话的 `session/bg-tasks` 投影。
-fn parent_bg_tasks(harness: &RecoveryHarness, parent: &str) -> Vec<serde_json::Value> {
+async fn parent_bg_tasks(harness: &RecoveryHarness, parent: &str) -> Vec<serde_json::Value> {
     let value = crate::host::requests::session_lifecycle::handle_bg_tasks(
         &serde_json::json!({ "sessionId": parent }),
         &harness.cfg,
+        &*harness.sessions.lock().await,
     )
     .expect("parent bg-tasks must be queryable");
     value["tasks"].as_array().cloned().unwrap_or_default()
@@ -63,13 +64,12 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
 
     let report = recovery.enter(&root).await.unwrap();
     assert_eq!(report.recovered, vec!["child-b".to_owned()]);
-    recovery.launch(&report).await;
-    crate::host::requests::tests::recovery_tests::wait_for("父 MQ 收到恢复结果", || async {
-        !recovery_child::parent_notices(&harness, &root)
-            .await
-            .is_empty()
-    })
-    .await;
+    // 父级被结果唤醒后即可消费，在 Receive 前核对投递和父任务投影。
+    let gate = recovery_child::launch_until_root_admission(&recovery, &report).await;
+    assert_eq!(
+        recovery_child::parent_notices(&harness, &root).await.len(),
+        1
+    );
     harness._mock.assert_async().await;
 
     // 结果通知先于父任务结算提交；以任务投影离开 running 作为收尾完成的可观察点，
@@ -92,7 +92,7 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
         0,
         "结算后不得留下 pending/active 父任务"
     );
-    let tasks = parent_bg_tasks(&harness, &root);
+    let tasks = parent_bg_tasks(&harness, &root).await;
     let task = tasks
         .iter()
         .find(|task| task["task_id"] == "child-b")
@@ -102,6 +102,7 @@ async fn recovered_child_registers_in_live_parent_and_finishes_after_settlement(
         task["output_preview"], "recovered",
         "父任务预览取本轮子回复"
     );
+    recovery_child::finish_root_turn(&harness, &gate).await;
 }
 
 /// 同一恢复投递重复登记是 no-op：父任务与 Started 事件都只有一个。
@@ -326,9 +327,8 @@ async fn parent_entry_adopts_an_already_running_recovered_child() {
         .contains_key(&ThreadId::from("child-c")));
 }
 
-/// 父 Stop：cascade 恢复 child 被取消并落 `stopped`；父任务仍可收尾。
 #[tokio::test]
-async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
+async fn parent_stop_preserves_recovered_cascade_task_and_its_work_intent() {
     let mut harness = RecoveryHarness::new().await;
     let root = harness.thread_id.clone();
     harness.add_child(&root, "child-b", &root).await;
@@ -337,6 +337,8 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
     let token = tokio_util::sync::CancellationToken::new();
     {
         let mut states = harness.sessions.lock().await;
+        states.get_mut(&root).unwrap().cancel_token =
+            Some(tokio_util::sync::CancellationToken::new());
         states
             .get_mut("child-b")
             .expect("child session is published")
@@ -366,8 +368,9 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
         )
         .await
     };
-    assert!(outcome.stop_targets.contains(&ThreadId::from("child-b")));
-    assert!(token.is_cancelled(), "父 Stop 必须取消 cascade 恢复 child");
+    assert_eq!(outcome.stop_targets.len(), 1);
+    assert_eq!(outcome.stop_targets[0].thread, root);
+    assert!(!token.is_cancelled(), "Stop 仅中断当前执行");
     crate::host::notify::persist_notification_effects(
         "session/cancel",
         &harness.cfg,
@@ -379,8 +382,8 @@ async fn parent_stop_cancels_cascade_recovered_child_and_persists_stopped() {
         recovery_child::settled_meta(&harness, "child-b")
             .await
             .work_state,
-        WorkState::Stopped,
-        "Stop 必须把 cascade 恢复 child 落为 stopped"
+        WorkState::Working,
+        "已交接的子任务仍可继续执行"
     );
 
     let delivery = harness
@@ -664,7 +667,10 @@ async fn independent_recovered_child_keeps_inbox_and_survives_parent_stop() {
         .await
     };
     assert!(!token.is_cancelled());
-    assert!(!outcome.stop_targets.contains(&"child-b".to_owned()));
+    assert!(!outcome
+        .stop_targets
+        .iter()
+        .any(|target| target.thread == "child-b"));
     assert_eq!(
         recovery_child::settled_meta(&harness, "child-b")
             .await

@@ -4,7 +4,8 @@ use std::sync::Arc;
 use peri_acp_types::system_reminder::MAX_REMINDER_BODY_BYTES;
 use peri_acp_types::tasks::{
     BgRegistryEvent, BgShellHandle, BgTaskKind, BgTaskRegistration, ExternalTaskRegistration,
-    TaskCancelChannel, TaskChange, TaskRegistrationTicket, TaskSnapshot,
+    TaskCancelChannel, TaskChange, TaskManager as _, TaskRegistrationTicket, TaskRegistrations,
+    TaskSnapshot,
 };
 use sha2::{Digest, Sha256};
 
@@ -18,38 +19,25 @@ use crate::agent::async_tasks::registry::{
 };
 
 use crate::agent::async_tasks::shell_executor::ShellExecutor;
+use crate::session::subagent::ParkedChildOwner;
 
-/// Peer-controlled abandonment reasons are bounded so the terminal reminder
-/// body (fixed notice plus the delivery layer's monitor prefix) stays within
-/// [`MAX_REMINDER_BODY_BYTES`]. An oversized body would fail reminder
-/// construction before `registry.complete`, leaving the task unsettled.
+/// Reserve space for the notice and monitor prefix before accepting a remote reason.
 const ABANDON_REASON_LEAD: &str = "The task owner became unreachable: ";
 const ABANDON_REASON_TAIL: &str = ". The task was abandoned as unresolved. Its remote side \
      effects are unknown; check the owner directly before assuming it stopped.";
-/// Monitor ids are host-generated (`monitor-{uuid}`); this reserve keeps the
-/// `Monitor task {remote_task_id}.` prefix inside the body budget.
+/// Monitor IDs are host-generated (`monitor-{uuid}`).
 const MONITOR_TASK_PREFIX_RESERVE_BYTES: usize = 4 * 1024;
 const ABANDON_REASON_MAX_BYTES: usize = MAX_REMINDER_BODY_BYTES
     - MONITOR_TASK_PREFIX_RESERVE_BYTES
     - ABANDON_REASON_LEAD.len()
     - ABANDON_REASON_TAIL.len();
 
-// ── TaskManager（per-session 聚合）────────────────────────────────────────────
-
-/// per-session 后台任务管理器（L1 迁移点：Agent 层 async tasks manager）。
-///
-/// 聚合 `BackgroundTaskRegistry` 与注入的 shell 执行环境端口。随 session 创建/销毁；`cancel_all` 供 session 销毁时
-/// 取消所有 owned 任务（§9 销毁顺序：取消 owned tasks）。
-///
-/// Session consumers use `snapshot` plus `subscribe_events`; the legacy
-/// single-sender hook remains only for older test adapters.
+/// 每个会话管理自己的结果投递，宿主退役还要复核后代的资源。
 pub struct TaskManager {
     registry: Arc<BackgroundTaskRegistry>,
     shell_executor: Option<Arc<dyn ShellExecutor>>,
     external_registration: parking_lot::Mutex<()>,
-    child_owners: parking_lot::RwLock<
-        std::collections::HashMap<String, Arc<crate::session::subagent::ParkedChildOwner>>,
-    >,
+    child_owners: parking_lot::RwLock<std::collections::HashMap<String, Arc<ParkedChildOwner>>>,
 }
 
 fn external_source_identity(request: &ExternalTaskRegistration) -> String {
@@ -145,8 +133,7 @@ impl peri_acp_types::tasks::TaskManager for TaskManager {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async move {
-            let owners = self.child_owners();
-            for owner in owners {
+            for owner in self.child_owners() {
                 owner.close().await?;
                 self.release_child_owner(&owner.child_thread_id);
             }
@@ -242,6 +229,28 @@ impl peri_acp_types::tasks::TaskManager for TaskManager {
     }
     fn is_execution_idle(&self) -> bool {
         self.registry.scope.is_idle() && self.registry.external_settled()
+    }
+    fn requires_live_host(&self) -> bool {
+        !self.is_execution_idle()
+            || self
+                .child_owners()
+                .iter()
+                .any(|child| child.requires_live_host())
+    }
+    fn retain_task_host(&self, lease: &Arc<dyn Send + Sync>) {
+        self.registry.retain_task_host(lease);
+        for child in self.child_owners() {
+            child.manager.retain_task_host(lease);
+        }
+    }
+    fn registrations(&self) -> TaskRegistrations {
+        self.registry.registrations()
+    }
+    fn expects_delivery_except(&self, earlier: &TaskRegistrations) -> bool {
+        self.registry.expects_delivery_except(earlier)
+    }
+    fn expects_delivery(&self) -> bool {
+        self.registry.expects_delivery()
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -455,12 +464,8 @@ impl peri_acp_types::tasks::TaskManager for TaskManager {
 }
 
 impl TaskManager {
-    pub fn child_owner(
-        &self,
-        child_id: &str,
-    ) -> Option<Arc<crate::session::subagent::ParkedChildOwner>> {
-        let children: Vec<_> = self.child_owners.read().values().cloned().collect();
-        for child in children {
+    pub fn child_owner(&self, child_id: &str) -> Option<Arc<ParkedChildOwner>> {
+        for child in self.child_owners() {
             if child.child_thread_id == child_id {
                 return Some(child);
             }
@@ -472,7 +477,7 @@ impl TaskManager {
     }
 
     #[must_use]
-    pub fn child_owners(&self) -> Vec<Arc<crate::session::subagent::ParkedChildOwner>> {
+    pub fn child_owners(&self) -> Vec<Arc<ParkedChildOwner>> {
         self.child_owners.read().values().cloned().collect()
     }
 
@@ -499,13 +504,16 @@ impl TaskManager {
 
     pub(crate) fn register_child_owner(
         self: &Arc<Self>,
-        owner: Arc<crate::session::subagent::ParkedChildOwner>,
+        owner: Arc<ParkedChildOwner>,
     ) -> Result<(), String> {
         let _admission = self.registry.scope.admit()?;
         owner.attach_parent(self);
         let mut children = self.child_owners.write();
         if children.contains_key(&owner.child_thread_id) {
             return Err("child resource owner is already registered".into());
+        }
+        if let Some(lease) = self.registry.current_host_lease() {
+            owner.manager.retain_task_host(&lease);
         }
         children.insert(owner.child_thread_id.clone(), owner);
         Ok(())
@@ -784,13 +792,7 @@ impl TaskManager {
         }
     }
 
-    /// 作用域**已关闭**的实例：任何后台接管（`spawn_owned` /
-    /// `begin_external_execution`）都被准入拒绝，调用方按「未执行 + 告警」处理。
-    ///
-    /// 装配面用于「拿到的任务管理器不是本部署的具体类型」这一失败分支：它**不**
-    /// 冒充会话级管理器——既不建游离作用域，也不静默接收任务；与真正拿不到
-    /// 会话级管理器的后果（后台 hook 不进入会话作用域）相比，显式不执行是
-    /// fail-closed 的诚实结果。
+    /// 未绑定部署的会话管理器时关闭准入，拒绝接管后台工作。
     #[must_use]
     pub fn without_session_scope() -> Self {
         let manager = Self::new();
@@ -825,10 +827,7 @@ impl TaskManager {
         self.registry.active_count()
     }
 
-    /// 当前活跃任务数，含 child-owned 子会话的递归汇总。
-    ///
-    /// 子会话任务由各自的 owner 管理器持有；父会话不汇总会把「子 shell 仍在跑」
-    /// 投影成已完成。树形登记（每个 owner 只挂在直接父会话）保证不重复计数。
+    /// 每个 owner 只挂在直接父会话，递归统计未结清的后代任务。
     #[must_use]
     pub fn active_count_including_children(&self) -> usize {
         self.active_count()

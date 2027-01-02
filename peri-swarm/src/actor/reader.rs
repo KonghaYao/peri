@@ -222,7 +222,7 @@ struct MessageStream {
     live_broadcast: bool,
 }
 
-/// Whether an append also moves the session's durable cursor/state.
+/// Durable append policy for the different item producers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProgressWrite {
     /// Mark the session `running` unconditionally: accepting input is progress
@@ -232,6 +232,8 @@ enum ProgressWrite {
     /// terminal must not rewrite `idle` back to `running`, which would strand
     /// the session in `in_progress` with no turn to close.
     WhileTurnOpen,
+    /// Same progress rule, with bounded redelivery of the frozen text batch.
+    Completion,
 }
 
 /// One item prepared for a batched append: payload already fitted to the item
@@ -370,6 +372,8 @@ struct LogState {
     /// Internal turn identity derived from the persisted user item that opened
     /// the turn; stable in replay.
     turn_id: Option<String>,
+    /// Cluster keeps the actor awake while a continuation owns this Turn.
+    turn_lease: Option<Arc<dyn Send + Sync>>,
     /// Unix seconds when this turn was opened, reused by `turn.created` and
     /// `turn.completed`/`turn.failed` so one turn reports one creation time.
     turn_created_at: Option<i64>,
@@ -698,6 +702,13 @@ impl ItemLog {
 
     pub fn logical_id(&self) -> &str {
         &self.logical_id
+    }
+
+    pub(in crate::actor) fn retain_open_turn(&self, turn_id: &str, lease: Arc<dyn Send + Sync>) {
+        let mut state = self.state.lock();
+        if state.turn_id.as_deref() == Some(turn_id) {
+            state.turn_lease = Some(lease);
+        }
     }
 
     /// 等待/无 slot 活跃 Turn 上已派发 steer 的 Vault 保活。

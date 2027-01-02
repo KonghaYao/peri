@@ -444,6 +444,17 @@ impl WorkflowResultPreview {
     }
 }
 
+/// Limit only the display name. The run ID and artifact path must stay exact.
+/// Leave room in the summary and for JSON escaping in reminder metadata.
+pub fn workflow_notification_name(name: &str) -> std::borrow::Cow<'_, str> {
+    const LIMIT: usize = 1024;
+    if name.len() <= LIMIT {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let end = name.floor_char_boundary(LIMIT - '…'.len_utf8());
+    std::borrow::Cow::Owned(format!("{}…", &name[..end]))
+}
+
 fn escape_reminder_text(input: &str) -> String {
     input
         .replace('&', "&amp;")
@@ -698,7 +709,7 @@ impl WorkflowTaskResult {
         format!(
             "Workflow '{}' {}. ({}ms, {} agents, {} tool calls)\n\
             {}{}{}{}{}{}{}",
-            escape_reminder_text(&self.workflow_name),
+            escape_reminder_text(&workflow_notification_name(&self.workflow_name)),
             success_msg,
             self.duration_ms,
             self.agent_count,

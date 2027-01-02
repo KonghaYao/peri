@@ -407,10 +407,8 @@ pub(crate) async fn new_session_from_prepared(
                 environment.as_deref(),
             ),
             host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            continuation_armed: false,
             continuation_epoch: 0,
             continuation_in_flight: false,
-            continuation_mq_steering_pending: false,
             recovery_settlement_pending: false,
             view_only: false,
             frozen: Some(frozen_data),
@@ -834,10 +832,8 @@ pub(crate) async fn handle_fork(
                 environment.as_deref(),
             ),
             host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            continuation_armed: false,
             continuation_epoch: 0,
             continuation_in_flight: false,
-            continuation_mq_steering_pending: false,
             recovery_settlement_pending: false,
             view_only: false,
             frozen: Some(frozen_data),
@@ -852,7 +848,7 @@ pub(crate) async fn handle_fork(
     info!(source = %source_id, new = %new_session_id, "Session forked");
     // Push AvailableCommandsUpdate notification + 预热 MCP skill 发现
     // （决策 B 扩展，与 session/new 同构；stdio 装配面同款行为——fork 产生
-    // 新 session 后无需等首 turn before_agent 装配即有 mcp 命令）。
+    // 新 session 后无需等首 turn before_reason_catalog 装配即有 mcp 命令）。
     notify::send_available_commands_update(
         transport,
         &new_session_id,

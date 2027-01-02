@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use peri_acp_types::recovery::RecoveryReport;
-use peri_acp_types::tasks::BgTaskKind;
 use peri_acp_types::thread::ThreadId;
 
 use super::{AdmissionPhase, AdmittedRecovery, HostSessionRecovery};
@@ -16,6 +15,20 @@ impl HostSessionRecovery {
     /// 根与冷 child 各自启动自己的 turn；child 的续跑请求携带父 thread，turn 结束后
     /// 由 continuation scheduler 把结果通知投递回父级持久队列。
     pub(crate) async fn launch(&self, report: &RecoveryReport) {
+        if report.entered_thread_id == report.root_thread_id
+            && report.skipped.iter().any(|skip| {
+                skip.thread_id == report.root_thread_id
+                    && skip.reason == peri_acp_types::recovery::RecoverySkipReason::Idle
+            })
+        {
+            if let Some(id) = self.manager.session_id_for_thread(&report.root_thread_id) {
+                if let Err(error) =
+                    activation::observe_resumed(&id, &self.sessions, &self.cfg, &self.cont_tx)
+                {
+                    tracing::warn!(session_id = %id, error = %error.message, "could not retain session inbox after resume");
+                }
+            }
+        }
         for thread_id in &report.recovered {
             // Prepared → Launched 原子推进：二次 launch 看到 Launched 就不再发 continuation。
             let prepared = {
@@ -79,8 +92,9 @@ impl HostSessionRecovery {
         };
         let activation = Arc::clone(&runtime.activation);
         drop(runtime);
-        // Stop 之后不再启动：提醒留在 MQ，由后续显式继续消费。
-        if activation.user_stopped() || !activation.is_allowed() {
+        // 仅显式启动门可以放行准备完成后曾被其他尝试抑制的提醒。
+        // 之后到达的重复调度提示必须与普通监听器共用准入判定。
+        if !activation.is_allowed() || !activation.try_allow() {
             tracing::debug!(
                 session_id = %prepared.session_id,
                 "recovery launch skipped: activation is not allowed"
@@ -105,9 +119,6 @@ impl HostSessionRecovery {
             .cont_tx
             .send(ContinuationRequest {
                 session_id: prepared.session_id.clone(),
-                kind: BgTaskKind::Agent,
-                mq_steering: true,
-                pending_result: false,
                 recovery: true,
             })
             .is_err()

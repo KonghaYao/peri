@@ -179,6 +179,50 @@ async fn test_user_input_queue_capability_includes_paired_done() {
 }
 
 #[tokio::test]
+async fn push_event_forwards_compact_scheduled_and_ended() {
+    let (transport, sink) = compact_test_sink();
+    let _ = sink
+        .push_event(
+            "s1",
+            &ExecutorEvent::CompactScheduled {
+                attempt_id: "turn-1".into(),
+                agent_id: "agent-1".into(),
+                step: 3,
+                strategy: peri_acp_types::event::CompactStrategy::Async,
+                trigger: peri_acp_types::event::CompactTrigger::Auto,
+            },
+            0,
+        )
+        .await;
+    let _ = sink
+        .push_event(
+            "s1",
+            &ExecutorEvent::CompactEnded {
+                strategy: peri_acp_types::event::CompactStrategy::Async,
+                outcome: peri_acp_types::compact::CompactOutcome::Interrupted,
+            },
+            0,
+        )
+        .await;
+
+    let notifications = transport.notifications.lock().unwrap();
+    assert_eq!(notifications.len(), 2);
+    let scheduled: AcpEvent = serde_json::from_value(notifications[0].1["event"].clone()).unwrap();
+    assert!(matches!(
+        scheduled,
+        AcpEvent::CompactScheduled { ref strategy } if strategy == "async"
+    ));
+    let ended: AcpEvent = serde_json::from_value(notifications[1].1["event"].clone()).unwrap();
+    assert!(matches!(
+        ended,
+        AcpEvent::CompactEnded {
+            ref strategy,
+            ref outcome,
+        } if strategy == "async" && outcome == "interrupted"
+    ));
+}
+
+#[tokio::test]
 async fn push_event_forwards_compact_started() {
     let (transport, sink) = compact_test_sink();
     let _ = sink
@@ -213,6 +257,7 @@ async fn push_event_forwards_compact_completed_details() {
                 strategy: peri_acp_types::event::CompactStrategy::Micro,
                 affected_count: 7,
                 estimated_tokens_saved: 2048,
+                estimated_tokens_after: 4096,
                 files: vec![],
                 skills: vec!["tdd".into()],
             },
@@ -228,6 +273,7 @@ async fn push_event_forwards_compact_completed_details() {
             strategy,
             affected_count: 7,
             estimated_tokens_saved: 2048,
+            estimated_tokens_after: 4096,
             skills,
             ..
         } if strategy == "micro" && skills == ["tdd"]

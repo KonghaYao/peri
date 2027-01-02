@@ -16,7 +16,7 @@ mod queued_message;
 mod test_support;
 
 pub use message_queue::{DetachedEnqueue, MessageQueue, QueueClosed, ReceivePermit};
-pub use producer_queue::{ProducerQueue, QueueOwner};
+pub use producer_queue::{PreparedSend, ProducerQueue, QueueOwner};
 pub use queued_message::{MessageKind, MessageSource, QueuedMessage, QueuedPayload};
 
 #[cfg(test)]

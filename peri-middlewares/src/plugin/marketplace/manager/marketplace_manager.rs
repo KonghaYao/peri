@@ -35,11 +35,11 @@ impl MarketplaceManager {
         }
     }
 
-    pub(super) fn claude_settings_path(&self) -> PathBuf {
+    pub(super) fn plugin_settings_path(&self) -> PathBuf {
         if let Some(ref dir) = self.override_dir {
-            dir.join("settings.json")
+            dir.join("plugin-settings.json")
         } else {
-            config::claude_settings_path()
+            config::plugin_settings_path()
         }
     }
 
@@ -129,11 +129,11 @@ impl MarketplaceManager {
     ) -> Vec<tokio::task::JoinHandle<()>> {
         config::ensure_plugin_dirs();
         let km_path = self.known_marketplaces_path();
-        let settings_path = self.claude_settings_path();
+        let settings_path = self.plugin_settings_path();
         let mut known = config::load_known_marketplaces(Some(&km_path)).unwrap_or_default();
-        let settings = config::load_claude_settings(Some(&settings_path)).unwrap_or_default();
+        let settings = config::load_plugin_settings(Some(&settings_path)).unwrap_or_default();
 
-        // Merge extra known marketplaces from settings.json
+        // Merge extra known marketplaces from plugin-settings.json
         for extra in &settings.extra_known_marketplaces {
             let extra_json = serde_json::to_string(&extra.source).unwrap_or_default();
             let already_exists = known
@@ -142,24 +142,6 @@ impl MarketplaceManager {
             if !already_exists {
                 known.push(KnownMarketplace::from(extra.clone()));
             }
-        }
-
-        // Auto-register official marketplace
-        let has_official = known.iter().any(|km| match &km.source {
-            MarketplaceSource::GitHub { repo } => repo == "anthropics/claude-plugins-official",
-            _ => false,
-        });
-        if !has_official {
-            let official = KnownMarketplace {
-                source: MarketplaceSource::GitHub {
-                    repo: "anthropics/claude-plugins-official".into(),
-                },
-                install_location: String::new(),
-                auto_update: true,
-                last_updated: String::new(),
-            };
-            known.push(official);
-            let _ = config::save_known_marketplaces(&known, Some(&km_path));
         }
 
         // Build entries

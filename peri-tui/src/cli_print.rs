@@ -231,29 +231,80 @@ pub async fn run_print(
             let prompt_fut = acp_client.prompt_with_response(&content, None);
             tokio::pin!(prompt_fut);
 
+            // The reply ends one attempt. Only the print client owns this
+            // ephemeral session, so keep servicing it across independent
+            // task activations until the host publishes a settled root idle.
+            // The pump and the RPC response can arrive in either order.
+            let mut idle: Option<(String, bool)> = None;
+            let mut deadline = None;
+            let handoff_window = print_handoff_window();
+            let mut followed = false;
             loop {
+                if let Some(reason) = &stop_reason {
+                    if *reason != StopReason::EndTurn {
+                        break;
+                    }
+                    if let Some((wire_reason, pending)) = idle.take() {
+                        if wire_reason != "end_turn" {
+                            pending_tasks =
+                                refresh_pending_tasks(&acp_client, &session_id, pending_tasks)
+                                    .await;
+                            stop_reason =
+                                Some(serde_json::from_value(json!({"stopReason":wire_reason}))?);
+                            break;
+                        }
+                        if !pending {
+                            if followed || pending_tasks != 0 {
+                                pending_tasks =
+                                    refresh_pending_tasks(&acp_client, &session_id, pending_tasks)
+                                        .await;
+                            }
+                            break;
+                        }
+                        followed = true;
+                    }
+                    if let Some(window) = handoff_window {
+                        deadline.get_or_insert_with(|| tokio::time::Instant::now() + window);
+                    }
+                }
                 tokio::select! {
                     biased;
-                    res = &mut prompt_fut => {
+                    res = &mut prompt_fut, if stop_reason.is_none() => {
                         let response = res.map_err(|e| anyhow::anyhow!("_peri/attempt 失败: {e}"))?;
-                        // test-support 诊断：把 ACP 终态（含 `_meta`）留给端到端测试断言。
-                        // 生产构建不含本分支。
-                        #[cfg(feature = "test-support")]
-                        if std::env::var_os("PERI_TEST_PRINT_DIAG").is_some()
-                            && let Ok(value) = serde_json::to_value(&response)
-                        {
-                            eprintln!("PERI_TEST_PRINT_RESPONSE {value}");
-                        }
                         pending_tasks = pending_tasks_from_meta(response.meta.as_ref());
                         stop_reason = Some(response.stop_reason);
+                    }
+                    _ = async { if let Some(at) = deadline { tokio::time::sleep_until(at).await; } }, if deadline.is_some() => {
+                        pending_tasks =
+                            refresh_pending_tasks(&acp_client, &session_id, pending_tasks).await;
+                        // 到窗口上限即交付超时；不按瞬时 unsettled 计数区分分支，
+                        // 保留 pendingTasks 供调用方识别未结算任务。
+                        stop_reason = Some(serde_json::from_value(json!({
+                            "stopReason":"error",
+                            "error":{"code":-32000,"message":"print delivery deadline expired"}
+                        }))?);
                         break;
                     }
                     notif = notification_rx.recv() => {
+                        if let Some(AcpNotification::AgentDone { session_id: owner, stop_reason, pending_continuation, .. }) = &notif
+                            && owner == &session_id
+                        {
+                            idle = Some((stop_reason.clone(), *pending_continuation));
+                        }
                         if !consume_print_notification(&acp_client, &mut output, notif).await {
                             anyhow::bail!("_peri/attempt notification channel closed before terminal response");
                         }
                     }
                 }
+            }
+            #[cfg(feature = "test-support")]
+            if std::env::var_os("PERI_TEST_PRINT_DIAG").is_some() {
+                // Project the session outcome, including subsequent deliveries.
+                let mut value = json!(stop_reason);
+                if pending_tasks != 0 {
+                    value["_meta"]["peri"]["pendingTasks"] = json!(pending_tasks);
+                }
+                eprintln!("PERI_TEST_PRINT_RESPONSE {value}");
             }
         }
 
@@ -305,6 +356,89 @@ fn unimplemented_print_flags(
     .into_iter()
     .filter_map(|(provided, flag)| provided.then_some(flag))
     .collect()
+}
+
+// This bound belongs to the one-shot CLI. A task never extends the
+// lifetime of an RCRA loop, and additional deliveries do not reset it.
+// `PERI_PRINT_HANDOFF_WINDOW_MS` overrides the 120s default; `0` disables
+// the wait so print follows the host until it settles.
+const PRINT_HANDOFF_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `Some(None)` = valid `0` (window disabled); `None` = invalid value.
+fn parse_handoff_window_ms(raw: &str) -> Option<Option<std::time::Duration>> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .map(|ms| (ms > 0).then(|| std::time::Duration::from_millis(ms)))
+}
+
+fn resolve_handoff_window(
+    test_override: Option<&str>,
+    env_override: Option<&str>,
+) -> Option<std::time::Duration> {
+    #[cfg(feature = "test-support")]
+    if let Some(raw) = test_override {
+        if let Some(window) = parse_handoff_window_ms(raw) {
+            return window;
+        }
+        tracing::warn!(
+            value = %raw,
+            "print mode: invalid PERI_TEST_HANDOFF_MAX_WAIT_MS; ignoring"
+        );
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = test_override;
+    match env_override {
+        Some(raw) => match parse_handoff_window_ms(raw) {
+            Some(window) => window,
+            None => {
+                tracing::warn!(
+                    value = %raw,
+                    "print mode: invalid PERI_PRINT_HANDOFF_WINDOW_MS; using 120s default"
+                );
+                Some(PRINT_HANDOFF_WINDOW)
+            }
+        },
+        None => Some(PRINT_HANDOFF_WINDOW),
+    }
+}
+
+fn print_handoff_window() -> Option<std::time::Duration> {
+    let test_override: Option<String> = {
+        #[cfg(feature = "test-support")]
+        {
+            std::env::var("PERI_TEST_HANDOFF_MAX_WAIT_MS").ok()
+        }
+        #[cfg(not(feature = "test-support"))]
+        {
+            None
+        }
+    };
+    let env_override = std::env::var("PERI_PRINT_HANDOFF_WINDOW_MS").ok();
+    resolve_handoff_window(test_override.as_deref(), env_override.as_deref())
+}
+
+async fn print_unsettled(client: &AcpTuiClient, session: &str) -> Result<u32> {
+    let snapshot = client
+        .send_raw_request("session/bg-tasks", json!({"sessionId":session}))
+        .await?;
+    snapshot["unsettled"]
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| anyhow::anyhow!("invalid session/bg-tasks response"))
+}
+
+async fn refresh_pending_tasks(client: &AcpTuiClient, session: &str, fallback: u32) -> u32 {
+    match print_unsettled(client, session).await {
+        Ok(count) => count,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "print mode: session/bg-tasks query failed; keeping last pendingTasks count"
+            );
+            fallback
+        }
+    }
 }
 
 /// 从 ACP 终态 `_meta.peri.pendingTasks` 读取未结算任务数（对象嵌套，
@@ -656,6 +790,39 @@ mod tests {
     use agent_client_protocol_schema::v2::{RequestPermissionOutcome, RequestPermissionResponse};
 
     use super::*;
+
+    /// [回归测试] handoff 窗口支持环境变量覆盖与 0 禁用；非法值回落默认 120s。
+    #[test]
+    fn test_print_handoff_window_resolution_supports_override_and_disable() {
+        let default = std::time::Duration::from_secs(120);
+        assert_eq!(
+            parse_handoff_window_ms("250"),
+            Some(Some(std::time::Duration::from_millis(250)))
+        );
+        assert_eq!(parse_handoff_window_ms("0"), Some(None));
+        assert_eq!(parse_handoff_window_ms("bad"), None);
+        assert_eq!(parse_handoff_window_ms("-5"), None);
+
+        assert_eq!(resolve_handoff_window(None, None), Some(default));
+        assert_eq!(
+            resolve_handoff_window(None, Some("250")),
+            Some(std::time::Duration::from_millis(250))
+        );
+        assert_eq!(resolve_handoff_window(None, Some("0")), None);
+        assert_eq!(resolve_handoff_window(None, Some("bad")), Some(default));
+        #[cfg(feature = "test-support")]
+        {
+            assert_eq!(
+                resolve_handoff_window(Some("40"), Some("250")),
+                Some(std::time::Duration::from_millis(40))
+            );
+            assert_eq!(resolve_handoff_window(Some("0"), Some("250")), None);
+            assert_eq!(
+                resolve_handoff_window(Some("bad"), Some("250")),
+                Some(std::time::Duration::from_millis(250))
+            );
+        }
+    }
 
     /// [回归测试] print 路径不得静默忽略未实现的开关：有值即列名，缺省为空；
     /// `--max-turns` 不在其中——评测 harness 固定传入，必须被接受（未实现限制，

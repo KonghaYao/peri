@@ -98,6 +98,7 @@ pub(super) async fn commit_compaction_lifecycle_on(
         .await?;
     }
 
+    let summary = lifecycle.compact_summary_id();
     for (message_id, flags) in &lifecycle.flag_updates {
         let projection_json = flags
             .projection
@@ -107,13 +108,15 @@ pub(super) async fn commit_compaction_lifecycle_on(
         let result = sqlx::query(
             "UPDATE messages
                  SET truncated = ?1, excluded = ?2, projection = ?3
-                 WHERE message_id = ?4 AND thread_id = ?5",
+                 WHERE message_id = ?4 AND thread_id = ?5
+                   AND (?6 = 0 OR (excluded = 0 AND truncated = 0 AND projection IS NULL))",
         )
         .bind(flags.truncated)
         .bind(flags.excluded)
         .bind(&projection_json)
         .bind(message_id.as_uuid().to_string())
         .bind(thread_id.as_str())
+        .bind(summary.is_some() && flags.superseded_by() == summary)
         .execute(&mut *tx)
         .await?;
         anyhow::ensure!(

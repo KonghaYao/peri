@@ -72,7 +72,6 @@ async fn first_cron_read_failure_is_failed_and_other_sources_keep_their_values()
     assert!(PLUGIN_PROJECTION_ERROR.state().read().is_none());
     assert!(MCP_PROJECTION_ERROR.state().read().is_none());
     assert!(SERVICE_PROJECTION_ERROR.state().read().is_none());
-    assert_eq!(HOOK_LIST.state().read().len(), 1);
     assert_eq!(MCP_SERVERS.state().read().len(), 1);
     src.client.expect("fixture client is present").close();
 }

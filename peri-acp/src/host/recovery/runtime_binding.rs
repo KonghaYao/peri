@@ -15,14 +15,19 @@ use super::super::{AcpServerConfig, SharedSessions};
 use crate::session::RecoveryDelivery;
 
 /// 恢复 child 的父级任务终态；`None`（早失败/结算未提交）按取消收尾。
-pub(super) enum RecoveryTaskTerminal {
+pub(in crate::host) enum RecoveryTaskTerminal {
     Completed { success: bool, output: String },
     Cancelled,
 }
 
 /// 冷恢复的中间线程只结算一次。先保留原提醒，最后一个直属子任务提交终态和
 /// 结果消息后，现有 MQ 监听器会再次检查；此时即使任务运行登记尚未移除也能放行。
-pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id: &str) -> bool {
+///
+/// `Err` 表示查询失败，无法确认是否仍有下级回报；它与「仍有待回报」不同。
+pub(crate) async fn waiting_for_child_results(
+    cfg: &AcpServerConfig,
+    session_id: &str,
+) -> Result<bool, String> {
     has_pending_child_results(
         &cfg.session_manager,
         cfg.session_resources.as_ref(),
@@ -31,46 +36,46 @@ pub(crate) async fn waiting_for_child_results(cfg: &AcpServerConfig, session_id:
     .await
 }
 
+/// 是否仍有应向本线程回报的已恢复下级；查询失败返回 `Err`，不折叠成有待回报。
 pub(crate) async fn has_pending_child_results(
     manager: &crate::session::SessionManager,
     resources: &dyn peri_acp_types::session_resources::SessionResources,
     session_id: &str,
-) -> bool {
+) -> Result<bool, String> {
     let Some((thread, children)) = manager.get_session(session_id).and_then(|runtime| {
         let slot = runtime.recovery_parent.lock();
         slot.as_ref()
             .filter(|delivery| !delivery.children.is_empty())
             .map(|delivery| (runtime.thread_id.clone(), delivery.children.clone()))
     }) else {
-        return false;
+        return Ok(false);
     };
     for child in children.iter() {
         let meta = match resources.load_session_meta(child).await {
             Ok(meta) => meta,
             Err(error) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
-                    "recovery: cannot confirm child settlement; retry with session/resume");
-                return true;
+                    "recovery: cannot confirm child settlement");
+                return Err(error.to_string());
             }
         };
-        // 历史父链防止同根改投造成互等；已改投其他线程的结果不归本次恢复。
-        if meta.parent_thread_id.as_ref() != Some(&thread)
-            || meta.agent_status.is_terminal()
+        // 准入已排除回报环。显式 resume 的收件人可能不是历史父级。
+        if meta.agent_status.is_terminal()
             || (meta.work_state != WorkState::Working && !manager.thread_has_runtime(child))
         {
             continue;
         }
         match completion_target(meta.config.as_deref()) {
             Ok(target) if target != thread => continue,
-            Ok(_) => return true,
+            Ok(_) => return Ok(true),
             Err(error) => {
                 tracing::warn!(thread_id = %thread, child_thread_id = %child, %error,
-                    "recovery: invalid child route; retry with session/resume");
-                return true;
+                    "recovery: invalid child route");
+                return Err(error.to_string());
             }
         }
     }
-    false
+    Ok(false)
 }
 
 /// 恢复 turn 准入后的登记入口：读取该 child 的实际收件人与本轮取消令牌。
@@ -174,13 +179,18 @@ async fn register(
     let Some(parent_session_id) = cfg.session_manager.session_id_for_thread(parent) else {
         return Ok(false);
     };
-    let parent_open = {
-        let states = sessions.lock().await;
-        states
-            .get(&parent_session_id)
-            .is_some_and(|state| !state.closing)
-    };
-    if !parent_open {
+    // 读取策略期间，原 Attempt 可能已经结束。登记须与收尾清除令牌互斥，
+    // 避免最后一次收件检查后又为旧执行开放一个父级入口。
+    let states = sessions.lock().await;
+    if states
+        .get(&parent_session_id)
+        .is_none_or(|state| state.closing)
+        || states.get(child_session_id).is_none_or(|state| {
+            state.closing
+                || state.thread_id != *child
+                || state.cancel_token.as_ref() != Some(cancel_token)
+        })
+    {
         return Ok(false);
     }
     let Some(parent_session) = cfg.session_manager.get_session(&parent_session_id) else {
@@ -208,7 +218,7 @@ async fn register(
         return Ok(false);
     }
 
-    // Stop follows the saved policy; closing the session still cancels all children.
+    // Keep the child reachable for explicit cancellation and session shutdown.
     let Some(mut parent_session) = cfg.session_manager.get_session_mut(&parent_session_id) else {
         abort_recovery_launch(cfg, child_session_id);
         return Ok(false);
@@ -225,14 +235,15 @@ async fn register(
     Ok(true)
 }
 
-/// child 终态结算后收尾父级任务投影与运行时登记。
+/// 返回 true 表示父级已接手补投；缺少登记时由恢复方继续持有原始结果。
 pub(crate) fn finish_recovered_child(
     cfg: &AcpServerConfig,
     delivery: &RecoveryDelivery,
     terminal: Option<RecoveryTaskTerminal>,
-) {
+    retry: Option<peri_acp_types::tasks::OnBgCompleteFn>,
+) -> bool {
     let Some(binding) = delivery.task.as_ref() else {
-        return;
+        return false;
     };
     let Some(mut parent_session) = cfg
         .session_manager
@@ -242,7 +253,7 @@ pub(crate) fn finish_recovered_child(
             parent_thread_id = %binding.parent,
             "recovery task binding dropped with its parent session"
         );
-        return;
+        return false;
     };
     let owned = parent_session
         .active_agents
@@ -262,39 +273,57 @@ pub(crate) fn finish_recovered_child(
     // 否则父级 `shutdown()` 会因 unsettled external 永远报 Incomplete。
     task_manager.confirm_external_execution_stopped(&binding.ticket);
 
-    match terminal {
-        Some(RecoveryTaskTerminal::Completed { success, output }) => {
-            let result = BackgroundTaskResult {
-                task_id: binding.task_id.clone(),
-                agent_name: "subagent".to_owned(),
-                prompt_summary: "recovered subagent".to_owned(),
-                success,
-                output,
-                tool_calls_count: 0,
-                duration_ms: 0,
-                timed_out: false,
-                child_thread_id: Some(binding.child.to_string()),
-                subagent_failure: None,
-                shell_output: None,
-            };
-            if !task_manager.complete(&binding.ticket, result) {
-                // 父级 Stop/close 已取消同一条登记：终态已成立，不重复写。
-                tracing::debug!(
-                    task_id = %binding.task_id,
-                    "recovery task was already settled by its parent"
-                );
-            }
-        }
+    if binding.ticket.is_settled() {
+        return false;
+    }
+    let (success, output) = match terminal {
+        Some(RecoveryTaskTerminal::Completed { success, output }) => (success, output),
         Some(RecoveryTaskTerminal::Cancelled) | None => {
+            // Cancel settles the projection, not delivery. An earlier parent
+            // cancellation may already have moved this ticket to cleanup.
             if let Err(error) = task_manager.cancel(&binding.task_id) {
-                // 已由父级 Stop/close 结算：取消是幂等收尾。
                 tracing::debug!(
                     task_id = %binding.task_id,
                     %error,
-                    "recovery task cancellation was already settled"
+                    "recovery task cancellation was already requested"
                 );
             }
+            (false, "cancelled".to_owned())
         }
+    };
+    let result = BackgroundTaskResult {
+        task_id: binding.task_id.clone(),
+        agent_name: "subagent".to_owned(),
+        prompt_summary: "recovered subagent".to_owned(),
+        success,
+        output,
+        tool_calls_count: 0,
+        duration_ms: 0,
+        timed_out: false,
+        child_thread_id: Some(binding.child.to_string()),
+        subagent_failure: None,
+        shell_output: None,
+    };
+    if let Some(retry) = retry {
+        // 登记过期和首次投递失败都会返回 Err，只有后者已经交给父级补投器。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let accepted = Arc::new(AtomicBool::new(false));
+        let observed = accepted.clone();
+        let deliver: peri_acp_types::tasks::OnBgCompleteFn = Arc::new(move |result, kind| {
+            observed.store(true, Ordering::Release);
+            retry(result, kind)
+        });
+        if let Err(error) = task_manager.settle_completed(&binding.ticket, result, deliver) {
+            tracing::warn!(task_id = %binding.task_id, %error, "recovered child delivery pending");
+        }
+        accepted.load(Ordering::Acquire)
+    } else {
+        // Already committed, or no result on early failure. For cancelled
+        // tasks complete only releases cleanup, without a second UI event.
+        task_manager.complete(&binding.ticket, result);
+        false
     }
 }
 
@@ -303,7 +332,7 @@ pub(crate) fn finish_recovered_child_without_result(
     cfg: &AcpServerConfig,
     delivery: &RecoveryDelivery,
 ) {
-    finish_recovered_child(cfg, delivery, None);
+    finish_recovered_child(cfg, delivery, None, None);
 }
 
 /// 取走并收尾本会话的恢复投递；用于启动准入后、模型调用前的失败回退。

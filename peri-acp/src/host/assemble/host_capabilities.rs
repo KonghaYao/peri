@@ -17,13 +17,11 @@ use super::McpSubscriptionPort;
 use super::PeriConfig;
 use super::PluginLoadResult;
 use super::PluginManagerPort;
-use super::RegisteredHook;
 use super::RouteEntry;
 use super::RwLock;
 use super::SessionManager;
 use super::SessionResources;
 use super::SessionStoreShutdownPort;
-use super::SettingsHooksPort;
 use super::SharedPermissionMode;
 use super::SkillRoot;
 use super::ToolSearchPort;
@@ -33,7 +31,7 @@ use super::VaultWorkspaceBinding;
 ///
 /// 宿主统一装配具体依赖：
 /// middlewares 具体实现（CronScheduler / McpClientPool / ToolSearchIndex /
-/// AgentCatalogProvider / PluginManager / SettingsHooksLoader /
+/// AgentCatalogProvider / PluginManager /
 /// WorkflowAgentMiddlewareFactory / 插件聚合数据）全部由本装配面内部构造
 /// ——「ACP Host = 部署单元」，TUI/print/stdio 只提供协议面输入
 /// （provider / config / permission / session_resources / cwd），不再直接触碰
@@ -55,7 +53,6 @@ pub struct HostCapabilities {
     pub stdio_mcp: bool,
     pub cron: bool,
     pub plugins: bool,
-    pub settings_hooks: bool,
     /// Additional v5 capability names unavailable in this deployment.
     pub closed_builtin: &'static [&'static str],
 }
@@ -67,7 +64,6 @@ impl Default for HostCapabilities {
             stdio_mcp: true,
             cron: true,
             plugins: true,
-            settings_hooks: true,
             closed_builtin: &[],
         }
     }
@@ -75,7 +71,6 @@ impl Default for HostCapabilities {
 
 // Source restrictions have no corresponding MetaHarness middleware slot.
 const STDIO_MCP_UNAVAILABLE: &str = "deployment:stdio-mcp";
-const SETTINGS_HOOKS_UNAVAILABLE: &str = "deployment:settings-hooks";
 
 impl HostCapabilities {
     fn frozen_closures(self) -> HashSet<String> {
@@ -97,9 +92,6 @@ impl HostCapabilities {
         if !self.stdio_mcp {
             closed.insert(STDIO_MCP_UNAVAILABLE.to_owned());
         }
-        if !self.settings_hooks {
-            closed.insert(SETTINGS_HOOKS_UNAVAILABLE.to_owned());
-        }
         closed
     }
 
@@ -110,7 +102,6 @@ impl HostCapabilities {
             cron: self.cron && !closed.contains("cron"),
             plugins: self.plugins && !peri_middlewares::assembly::plugin_face_closed(disabled),
             stdio_mcp: self.stdio_mcp && !disabled.contains(STDIO_MCP_UNAVAILABLE),
-            settings_hooks: self.settings_hooks && !disabled.contains(SETTINGS_HOOKS_UNAVAILABLE),
             ..self
         }
     }
@@ -124,7 +115,7 @@ mod capability_policy;
 /// 会话准备面（`host/prepared.rs`）经本函数调用：具体实现与插件装配同属宿主
 /// 装配面，准备面不新建越层引用（§0 依赖门边 2）。
 ///
-/// 用户级 `.claude` 在本装配面解析：`peri_middlewares::plugin::claude_home()`
+/// 用户级 `.peri` 在本装配面解析：`peri_middlewares::plugin::plugin_home()`
 /// 是 HOME 优先的唯一权威（Windows 的 `dirs::home_dir()` 读 Profile
 /// known-folder、忽略 HOME/USERPROFILE，自带一份解析会与其余插件入口取到
 /// 不同目录）。准备面因此只提供执行目录。
@@ -147,7 +138,7 @@ pub(crate) fn discover_prepared_plugins(
         ),
     };
     admission.load_aggregated_readonly(
-        &peri_middlewares::plugin::claude_home(),
+        &peri_middlewares::plugin::plugin_home(),
         Some(std::path::Path::new(cwd)),
     )
 }
@@ -219,9 +210,9 @@ pub struct HostAssemblyInput {
     /// 宿主在**自己的任务排空之后**消费它关闭会话存储。会话级装配与测试注入 `None`
     /// ——它们不是部署 owner，没有全局销毁权。
     pub session_store_shutdown: Option<Box<dyn SessionStoreShutdownPort>>,
-    /// 工作目录（用于加载 project/local settings hooks）
+    /// 工作目录（用于加载 project/local 插件设置）
     pub cwd: String,
-    /// 跳过 settings hooks / 插件（print --bare 语义）
+    /// 跳过插件（print --bare 语义）
     pub bare: bool,
     /// Host-selected location of the effective workspace, including Vault.
     pub workspace_remote: bool,
@@ -287,7 +278,7 @@ pub struct HostAssemblyInput {
     /// （与 [`Self::builtin_closed`] / [`Self::skills_face_closed`] **同一份**
     /// disabled 集合的投影，装配期一次派生）。
     ///
-    /// `true` ⇒ 插件来源注入面整体关闭：插件 skill/agent roots、commands、hooks、
+    /// `true` ⇒ 插件来源注入面整体关闭：插件 skill/agent roots、commands、
     /// MCP 配置贡献与子 Agent 继承面一律不参与本会话装配，且**在读取插件目录之前**
     /// 生效（`PluginSourceAdmission::Closed`）。关闭的是执行注入面——插件管理
     /// （安装/卸载/marketplace）不受影响。
@@ -302,30 +293,6 @@ pub struct HostAssemblyInput {
     /// [`AcpServerConfig::reserved_root_session_id`] 由此装配）。TUI / print / stdio
     /// 装配路径一律保持 `false`：默认仍由宿主生成 UUIDv7。
     pub reserved_root_session_id: bool,
-}
-
-/// Construct terminal hook execution; the session environment owns admission and joining.
-pub(in super::super) fn build_session_end_task(
-    hooks: Vec<RegisteredHook>,
-    cwd: String,
-    session_id: String,
-    model: String,
-    tasks: Arc<dyn peri_acp_types::tasks::TaskManager>,
-) -> peri_acp_types::tasks::OwnedTaskFuture {
-    Box::pin(async move {
-        peri_middlewares::hooks::fire_standalone_lifecycle_hooks_owned(
-            &hooks,
-            peri_acp_types::hooks::HookEvent::SessionEnd,
-            &cwd,
-            &session_id,
-            "",
-            &model,
-            None,
-            Some("session_close"),
-            Some(tasks),
-        )
-        .await;
-    })
 }
 
 /// 构造共享 SessionManager（支撑 cascade cancel 子 agent 与 goal_state）。
@@ -365,11 +332,11 @@ pub fn build_session_manager(
 
 /// 组装完整的 ACP host 配置（TUI / print 路径入口）。
 ///
-/// 自迁移前 `launch.rs` 的内嵌 server 装配原样搬移：hook 组加载、tool search
+/// 自迁移前 `launch.rs` 的内嵌 server 装配原样搬移：tool search
 /// index、shared tools、Langfuse（环境启用时创建）、SessionManager。
 ///
 /// M-TUI 收口：middlewares 具体实现（cron / MCP 池 / 工具检索索引 / skills /
-/// plugin / settings hooks / workflow 装配端口）与插件聚合数据在本装配面
+/// plugin / workflow 装配端口）与插件聚合数据在本装配面
 /// 内部构造（`peri-middlewares` 引用豁免见 `scripts/import-exemptions.conf`
 /// 边 2 assemble 路径）；行为与迁移前三路径（launch / cli_print / stdio）
 /// 各自装配一致（cron tick 驱动、MCP 初始化、孤儿插件清理时机均复刻）。
@@ -468,16 +435,16 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         capabilities.limit_session_sources(&capabilities.session_closures(bare))
     };
     let drive_cron_tick = drive_cron_tick && capabilities.cron;
-    // 用户级 `.claude` 与准备面、插件 RPC 共用同一权威（HOME 优先）：
-    // 见 `peri_middlewares::plugin::claude_home`。
-    let claude_dir = capabilities
+    // 用户级 `.peri` 与准备面、插件 RPC 共用同一权威（HOME 优先）：
+    // 见 `peri_middlewares::plugin::plugin_home`。
+    let plugin_dir_root = capabilities
         .plugins
-        .then(peri_middlewares::plugin::claude_home);
+        .then(peri_middlewares::plugin::plugin_home);
 
     // ── 插件来源准入（M6 唯一闭合位）：必须在取任何插件来源**之前**决定 ──
     //
     // `Closed` ⇒ 不再消费准备面已加载的聚合，也不自行加载：插件 roots / 命令 /
-    // hooks / MCP 贡献与继承面同批缺席（关闭语义要求能力不存在，而不是先读进来
+    // MCP 贡献与继承面同批缺席（关闭语义要求能力不存在，而不是先读进来
     // 再藏目录）。准备面已在本会话准备期应用同一策略（`prepared.rs`），这里是
     // 装配面的第二次防线：策略从 frozen/session-local 派生，不从当轮配置回退。
     let plugin_admission = if bare || !session_scoped || !capabilities.plugins || plugin_face_closed
@@ -500,7 +467,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         prepared_data.flatten()
     } else {
         Some(peri_middlewares::plugin::load_enabled_plugins_aggregated(
-            claude_dir.as_ref().expect("plugins enabled"),
+            plugin_dir_root.as_ref().expect("plugins enabled"),
             Some(std::path::Path::new(&cwd)),
         ))
     };
@@ -634,7 +601,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         }
         let pool_clone = pool.clone();
         let cwd_clone = cwd.clone();
-        let claude_home_clone = claude_dir.clone();
+        let plugin_home_clone = plugin_dir_root.clone();
         let (init_tx, _init_rx) =
             tokio::sync::watch::channel(peri_middlewares::mcp::McpInitStatus::Pending);
         // OAuth 事件回调：AuthorizationNeeded 时注册回传通道（TUI 经
@@ -730,7 +697,7 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
                 peri_middlewares::mcp::McpClientPool::run_initialize(
                     pool_clone,
                     std::path::Path::new(&cwd_clone),
-                    claude_home_clone
+                    plugin_home_clone
                         .as_deref()
                         .unwrap_or_else(|| std::path::Path::new("")),
                     init_tx,
@@ -771,8 +738,6 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new());
     let plugin_manager: Arc<dyn PluginManagerPort> =
         Arc::new(peri_middlewares::host_ports::PluginManager);
-    let settings_hooks: Arc<dyn SettingsHooksPort> =
-        Arc::new(peri_middlewares::host_ports::SettingsHooksLoader);
     // A6 面③：workflow agent 的工具面必须同样保留 Web / Artifact 能力（迁移后为
     // builtin 实例的 direct bridge `mcp__web__*` 等），因此装配点把 deployment pool
     // 交给工厂；bare 池同样保留 workspace，无 pool 时为 None。
@@ -783,13 +748,13 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
 
     // E2：启动时清理孤儿插件文件（迁移前 TUI launch 行为；bare 时跳过）
     if !bare && !session_scoped && capabilities.plugins {
-        let claude_dir_clone = claude_dir.clone().expect("plugins enabled");
+        let plugin_dir_root_clone = plugin_dir_root.clone().expect("plugins enabled");
         let _ = host_task_spawner.spawn(
             HostTaskOwnerKind::Startup,
             HostTaskKind::PluginCleanup,
             async move {
                 if let Err(e) =
-                    peri_middlewares::plugin::cleanup_orphaned_plugins(&claude_dir_clone).await
+                    peri_middlewares::plugin::cleanup_orphaned_plugins(&plugin_dir_root_clone).await
                 {
                     tracing::warn!(target: "peri", error = %e, "启动时清理孤儿插件文件失败");
                 } else {
@@ -822,10 +787,6 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         .as_ref()
         .map(|pd| peri_middlewares::plugin::plugin_route_entries(&pd.all_commands))
         .unwrap_or_default();
-    let plugin_hooks = plugin_data
-        .as_ref()
-        .map(|pd| pd.all_hooks.clone())
-        .unwrap_or_default();
     let plugin_loaded = plugin_data
         .as_ref()
         .map(|pd| pd.plugins.clone())
@@ -836,22 +797,8 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         plugin_face_closed = plugin_admission.is_closed(),
         plugin_skill_roots = plugin_skill_roots.len(),
         plugin_commands = plugin_command_entries.len(),
-        plugin_hooks = plugin_hooks.len(),
         plugin_loaded = plugin_loaded.len(),
         "插件来源注入面装配（M6 闭合位投影）"
-    );
-
-    let hook_groups = super::assemble_hook_groups(
-        &plugin_hooks,
-        settings_hooks.as_ref(),
-        &cwd,
-        bare || !session_scoped || !capabilities.settings_hooks,
-    );
-    let flat_hooks: Vec<RegisteredHook> = hook_groups.iter().flatten().cloned().collect();
-    tracing::info!(
-        groups = hook_groups.len(),
-        total_hooks = flat_hooks.len(),
-        "Hook groups assembled for ACP host"
     );
 
     let shared_tools = Arc::new(parking_lot::RwLock::new(std::collections::BTreeMap::new()));
@@ -923,16 +870,10 @@ pub(crate) async fn assemble_server_config_with_mcp_profile(
         plugin_skill_roots,
         plugin_command_entries,
         plugin_face_closed: plugin_face_closed_bit,
-        plugin_hooks: flat_hooks,
-        // 仅插件 hooks（hooks 面板数据源；plugin/list 命令面返回，TUI 不再
-        // 直读 plugin_data）
-        plugin_hooks_only: plugin_hooks,
         plugin_loaded,
-        hook_groups,
         tool_search_index,
         agent_catalog,
         plugin_manager,
-        settings_hooks,
         shared_tools,
         workflow_middleware_factory,
         session_resources: session_resources.clone(),

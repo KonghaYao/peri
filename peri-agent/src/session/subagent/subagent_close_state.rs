@@ -6,6 +6,7 @@ use peri_acp_types::tasks::{BgTaskKind, TaskManager as _};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::async_tasks::TaskManager;
 use crate::session::Session;
 
 type CloseResult = Result<(), String>;
@@ -138,6 +139,63 @@ pub(super) async fn settle_explicit_close(
         close_subagent_session_scope(session.clone()).await
     } else {
         Ok(())
+    }
+}
+
+/// 取消的宽限期只约束执行体。执行结束后，若直属 worker 正在补投，
+/// 把同一个收尾 future 移给原任务作用域，避免被旧执行的 abort 句柄撤销。
+pub(super) fn spawn_with_close_handoff(
+    manager: &Arc<TaskManager>,
+    mut execution: peri_acp_types::tasks::OwnedTaskFuture,
+    handoff: tokio::sync::oneshot::Receiver<()>,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let owner = manager.clone();
+    manager.spawn_owned(Box::pin(async move {
+        tokio::select! {
+            () = &mut execution => {}
+            transfer = handoff => {
+                if transfer.is_err() {
+                    execution.await;
+                } else if let Err(error) = owner.spawn_owned(execution) {
+                    tracing::error!(%error, "child cancellation cleanup handoff failed");
+                }
+            }
+        }
+    }))
+}
+
+/// 等待者先取得本次补投的保留信号。即使收到信号，也要由 close 复核真实清理结果。
+pub(super) async fn wait_for_child_retries(
+    owner: &super::ParkedChildOwner,
+    parent: &TaskManager,
+    handoff: tokio::sync::oneshot::Sender<()>,
+) -> CloseResult {
+    let waiting: Vec<_> = owner
+        .manager
+        .child_owners()
+        .into_iter()
+        .filter_map(|child| child.terminal_retry_done())
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    let shutdown = parent
+        .execution_cancel_token()
+        .ok_or("Incomplete: cancellation cleanup owner unavailable")?;
+    handoff
+        .send(())
+        .map_err(|_| "Incomplete: cancellation cleanup receiver unavailable")?;
+    let wait = async {
+        for done in waiting {
+            done.cancelled().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = wait => Ok(()),
+        _ = shutdown.cancelled() => Err("Incomplete: parent closed during child terminal retry".into()),
+        _ = tokio::time::sleep(crate::agent::async_tasks::handoff::handoff_max_wait()) =>
+            Err("Incomplete: child terminal retry deadline exceeded".into()),
     }
 }
 

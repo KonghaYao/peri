@@ -1,4 +1,4 @@
-//! 输入批次准备与 before_agent hook 的调用生命周期。
+//! 输入批次准备与 before_input hook 的调用生命周期。
 use crate::agent::react::ReactLLM;
 
 use crate::agent::stages::context::StageContext;
@@ -61,9 +61,9 @@ impl crate::middleware::Middleware for InputBatchProbe {
         "InputBatchProbe"
     }
 
-    async fn before_agent(
+    async fn before_input(
         &self,
-        state: &mut dyn hook_state::BeforeAgentState,
+        state: &mut dyn hook_state::BeforeInputState,
     ) -> crate::error::AgentResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let ids = state
@@ -86,7 +86,7 @@ impl crate::middleware::Middleware for InputBatchProbe {
 }
 
 #[tokio::test]
-async fn test_input_batch_reaches_single_before_agent_without_history_or_background() {
+async fn test_input_batch_reaches_single_before_input_without_history_or_background() {
     let mut ctx = make_stage_context();
     ctx.runtime.llm = Arc::new(FinalAnswerLLM { answer: "done" });
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -116,7 +116,7 @@ async fn test_input_batch_reaches_single_before_agent_without_history_or_backgro
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "整条 before_agent 链只能执行一次"
+        "整条 before_input 链只能执行一次"
     );
     assert_eq!(
         *batches.lock(),
@@ -193,7 +193,7 @@ async fn test_input_batch_empty_background_attempt_does_not_reprocess_history() 
     );
 }
 #[tokio::test]
-async fn test_p0_2_before_agent_runs_once_after_tool_round_trip() {
+async fn test_p0_2_before_input_runs_once_after_tool_round_trip() {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
@@ -259,20 +259,20 @@ async fn test_p0_2_before_agent_runs_once_after_tool_round_trip() {
         }
     }
 
-    struct BeforeAgentProbe {
+    struct BeforeInputProbe {
         calls: Arc<AtomicUsize>,
         prompt_visible: Arc<Mutex<Vec<bool>>>,
     }
 
     #[async_trait::async_trait]
-    impl crate::middleware::Middleware for BeforeAgentProbe {
+    impl crate::middleware::Middleware for BeforeInputProbe {
         fn name(&self) -> &str {
-            "BeforeAgentProbe"
+            "BeforeInputProbe"
         }
 
-        async fn before_agent(
+        async fn before_input(
             &self,
-            state: &mut dyn hook_state::BeforeAgentState,
+            state: &mut dyn hook_state::BeforeInputState,
         ) -> crate::error::AgentResult<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.prompt_visible
@@ -284,18 +284,19 @@ async fn test_p0_2_before_agent_runs_once_after_tool_round_trip() {
                         .iter()
                         .any(|message| message.content().contains("p0-2 prompt marker")),
                 );
-            state.push_recall("p0-2 recall marker".to_string());
+            assert!(state.is_first());
+            assert_eq!(state.input_message_ids().unwrap().len(), 1);
             Ok(())
         }
     }
 
-    let before_agent_calls = Arc::new(AtomicUsize::new(0));
+    let before_input_calls = Arc::new(AtomicUsize::new(0));
     let prompt_visible = Arc::new(Mutex::new(Vec::new()));
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let tool_calls = Arc::new(AtomicUsize::new(0));
     let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(BeforeAgentProbe {
-        calls: Arc::clone(&before_agent_calls),
+    chain.add(Box::new(BeforeInputProbe {
+        calls: Arc::clone(&before_input_calls),
         prompt_visible: Arc::clone(&prompt_visible),
     }));
     let tools: SharedToolMap = Arc::new(parking_lot::RwLock::new(BTreeMap::from([(
@@ -325,21 +326,18 @@ async fn test_p0_2_before_agent_runs_once_after_tool_round_trip() {
     ));
     assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
     assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(before_agent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(before_input_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         *prompt_visible
             .lock()
             .expect("prompt visible lock mutex must remain unpoisoned throughout the test"),
         vec![true]
     );
-    assert_eq!(
-        context.recall_buffer.read().as_slice(),
-        ["p0-2 recall marker"]
-    );
+    assert!(context.recall_buffer.read().is_empty());
 }
 
 #[tokio::test]
-async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cancelled_turns() {
+async fn test_p0_2_before_input_runs_once_after_receive_and_skips_empty_or_cancelled_turns() {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -360,20 +358,20 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
         }
     }
 
-    struct BeforeAgentProbe {
+    struct BeforeInputProbe {
         calls: Arc<AtomicUsize>,
         prompt_visible: Arc<Mutex<Vec<bool>>>,
     }
 
     #[async_trait::async_trait]
-    impl crate::middleware::Middleware for BeforeAgentProbe {
+    impl crate::middleware::Middleware for BeforeInputProbe {
         fn name(&self) -> &str {
-            "BeforeAgentProbe"
+            "BeforeInputProbe"
         }
 
-        async fn before_agent(
+        async fn before_input(
             &self,
-            state: &mut dyn hook_state::BeforeAgentState,
+            state: &mut dyn hook_state::BeforeInputState,
         ) -> crate::error::AgentResult<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.prompt_visible
@@ -385,7 +383,8 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
                         .iter()
                         .any(|message| message.content().contains("p0-2 prompt marker")),
                 );
-            state.push_recall("p0-2 recall marker".to_string());
+            assert!(state.is_first());
+            assert_eq!(state.input_message_ids().unwrap().len(), 1);
             Ok(())
         }
     }
@@ -394,7 +393,7 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
     let prompt_visible = Arc::new(Mutex::new(Vec::new()));
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let mut chain = crate::middleware::MiddlewareChain::new();
-    chain.add(Box::new(BeforeAgentProbe {
+    chain.add(Box::new(BeforeInputProbe {
         calls: Arc::clone(&calls),
         prompt_visible: Arc::clone(&prompt_visible),
     }));
@@ -423,10 +422,7 @@ async fn test_p0_2_before_agent_runs_once_after_receive_and_skips_empty_or_cance
         vec![true]
     );
     assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        context.recall_buffer.read().as_slice(),
-        ["p0-2 recall marker"]
-    );
+    assert!(context.recall_buffer.read().is_empty());
 
     let empty_session = Session::new(
         Arc::from("/tmp/p0-2-before-agent-empty"),

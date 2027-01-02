@@ -65,18 +65,18 @@ fn test_save_and_load_known_marketplaces() {
 }
 
 #[test]
-fn test_load_claude_settings_nonexistent() {
+fn test_load_plugin_settings_nonexistent() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nonexistent.json");
-    let result = super::load_claude_settings(Some(&path)).unwrap();
+    let result = super::load_plugin_settings(Some(&path)).unwrap();
     assert!(result.enabled_plugins.is_empty());
     assert!(result.extra_known_marketplaces.is_empty());
 }
 
 #[test]
-fn test_load_claude_settings_with_plugins() {
+fn test_load_plugin_settings_with_plugins() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{
             "enabledPlugins": ["plugin-a", "plugin-b"],
             "extraKnownMarketplaces": [
@@ -84,15 +84,15 @@ fn test_load_claude_settings_with_plugins() {
             ]
         }"#;
     std::fs::write(&path, json).unwrap();
-    let settings = super::load_claude_settings(Some(&path)).unwrap();
+    let settings = super::load_plugin_settings(Some(&path)).unwrap();
     assert_eq!(settings.enabled_plugins, vec!["plugin-a", "plugin-b"]);
     assert_eq!(settings.extra_known_marketplaces.len(), 1);
 }
 
 #[test]
-fn test_load_claude_settings_extra_marketplaces_object_format() {
+fn test_load_plugin_settings_extra_marketplaces_object_format() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{
             "enabledPlugins": [],
             "extraKnownMarketplaces": {
@@ -102,14 +102,14 @@ fn test_load_claude_settings_extra_marketplaces_object_format() {
             }
         }"#;
     std::fs::write(&path, json).unwrap();
-    let settings = super::load_claude_settings(Some(&path)).unwrap();
+    let settings = super::load_plugin_settings(Some(&path)).unwrap();
     assert_eq!(settings.extra_known_marketplaces.len(), 1);
 }
 
 #[test]
-fn test_load_claude_settings_enabled_plugins_object_format() {
+fn test_load_plugin_settings_enabled_plugins_object_format() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{
             "enabledPlugins": {
                 "plugin-a@marketplace": true,
@@ -118,7 +118,7 @@ fn test_load_claude_settings_enabled_plugins_object_format() {
             }
         }"#;
     std::fs::write(&path, json).unwrap();
-    let settings = super::load_claude_settings(Some(&path)).unwrap();
+    let settings = super::load_plugin_settings(Some(&path)).unwrap();
     assert_eq!(
         settings.enabled_plugins,
         vec!["plugin-a@marketplace", "plugin-b@marketplace"]
@@ -126,9 +126,9 @@ fn test_load_claude_settings_enabled_plugins_object_format() {
 }
 
 #[test]
-fn test_load_claude_settings_enabled_plugins_mixed_with_other_fields() {
+fn test_load_plugin_settings_enabled_plugins_mixed_with_other_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{
             "env": {"KEY": "value"},
             "enabledPlugins": {
@@ -138,7 +138,7 @@ fn test_load_claude_settings_enabled_plugins_mixed_with_other_fields() {
             "model": "opus"
         }"#;
     std::fs::write(&path, json).unwrap();
-    let settings = super::load_claude_settings(Some(&path)).unwrap();
+    let settings = super::load_plugin_settings(Some(&path)).unwrap();
     assert_eq!(settings.enabled_plugins.len(), 2);
     assert!(settings
         .enabled_plugins
@@ -146,23 +146,23 @@ fn test_load_claude_settings_enabled_plugins_mixed_with_other_fields() {
 }
 
 #[test]
-fn test_load_claude_settings_ignores_unknown_fields() {
+fn test_load_plugin_settings_ignores_unknown_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{
             "otherKey": 42,
             "enabledPlugins": ["plugin-a"],
             "unknownNested": {"a": 1}
         }"#;
     std::fs::write(&path, json).unwrap();
-    let settings = super::load_claude_settings(Some(&path)).unwrap();
+    let settings = super::load_plugin_settings(Some(&path)).unwrap();
     assert_eq!(settings.enabled_plugins, vec!["plugin-a"]);
 }
 
 #[test]
 fn test_load_plugin_manifest_success() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin_dir = dir.path().join(".claude-plugin");
+    let plugin_dir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let json = r#"{"name":"test-plugin","version":"1.0.0","description":"A test plugin"}"#;
     std::fs::write(plugin_dir.join("plugin.json"), json).unwrap();
@@ -175,7 +175,7 @@ fn test_load_plugin_manifest_success() {
 #[test]
 fn test_load_plugin_manifest_missing_name_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin_dir = dir.path().join(".claude-plugin");
+    let plugin_dir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let json = r#"{"version":"1.0.0"}"#;
     std::fs::write(plugin_dir.join("plugin.json"), json).unwrap();
@@ -187,7 +187,7 @@ fn test_load_plugin_manifest_missing_name_ok() {
 #[test]
 fn test_load_plugin_manifest_missing_version_ok() {
     let dir = tempfile::tempdir().unwrap();
-    let plugin_dir = dir.path().join(".claude-plugin");
+    let plugin_dir = dir.path().join(".peri-plugin");
     std::fs::create_dir_all(&plugin_dir).unwrap();
     let json = r#"{"name":"test"}"#;
     std::fs::write(plugin_dir.join("plugin.json"), json).unwrap();
@@ -197,9 +197,9 @@ fn test_load_plugin_manifest_missing_version_ok() {
 }
 
 #[test]
-fn test_save_claude_settings_enabled_plugins_preserves_other_fields() {
+fn test_save_plugin_settings_enabled_plugins_preserves_other_fields() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     // 写入包含 enabledPlugins 和其他字段的 JSON
     let json = r#"{
             "env": {"KEY": "value"},
@@ -208,7 +208,7 @@ fn test_save_claude_settings_enabled_plugins_preserves_other_fields() {
         }"#;
     std::fs::write(&path, json).unwrap();
 
-    super::save_claude_settings_enabled_plugins(
+    super::save_plugin_settings_enabled_plugins(
         &[("a@m".into(), true), ("c@m".into(), false)],
         Some(&path),
     )
@@ -227,11 +227,11 @@ fn test_save_claude_settings_enabled_plugins_preserves_other_fields() {
 }
 
 #[test]
-fn test_save_claude_settings_enabled_plugins_new_file() {
+fn test_save_plugin_settings_enabled_plugins_new_file() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
 
-    super::save_claude_settings_enabled_plugins(&[("x@m".into(), false)], Some(&path)).unwrap();
+    super::save_plugin_settings_enabled_plugins(&[("x@m".into(), false)], Some(&path)).unwrap();
 
     let content = std::fs::read_to_string(&path).unwrap();
     let value: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -241,13 +241,13 @@ fn test_save_claude_settings_enabled_plugins_new_file() {
 }
 
 #[test]
-fn test_save_claude_settings_enabled_plugins_empty_list() {
+fn test_save_plugin_settings_enabled_plugins_empty_list() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("settings.json");
+    let path = dir.path().join("plugin-settings.json");
     let json = r#"{"enabledPlugins": {"a@m": true}}"#;
     std::fs::write(&path, json).unwrap();
 
-    super::save_claude_settings_enabled_plugins(&[], Some(&path)).unwrap();
+    super::save_plugin_settings_enabled_plugins(&[], Some(&path)).unwrap();
 
     let content = std::fs::read_to_string(&path).unwrap();
     let value: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -255,10 +255,10 @@ fn test_save_claude_settings_enabled_plugins_empty_list() {
 }
 
 #[test]
-fn test_plugins_dir_uses_claude_home() {
+fn test_plugins_dir_uses_plugin_home() {
     let path = super::plugins_dir();
     let path_str = path.to_string_lossy();
-    assert!(path_str.contains(".claude"));
+    assert!(path_str.contains(".peri"));
     assert!(path_str.contains("plugins"));
 }
 
@@ -297,92 +297,45 @@ impl Drop for HomeGuard {
     }
 }
 
-/// 兼容回填只在写盘成功后生效：写失败时面板不得把未登记的插件报告给用户，
-/// 否则面板（默认读取）与会话（显式读取）状态分叉；失败后下次读取仍重试回填。
 #[test]
-fn test_backfill_write_failure_is_not_reported_as_installed() {
+fn test_read_does_not_backfill_from_settings_or_cache() {
     let home = tempfile::tempdir().unwrap();
     let _env = HomeGuard::set(home.path());
 
-    let claude_dir = home.path().join(".claude");
-    let plugins_dir = claude_dir.join("plugins");
+    let plugin_dir_root = home.path().join(".peri");
+    let plugins_dir = plugin_dir_root.join("plugins");
     let installed_path = plugins_dir.join("installed_plugins.json");
-    let cache_manifest = plugins_dir.join("cache/market/demo/1.0.0/.claude-plugin/plugin.json");
+    let cache_manifest = plugins_dir.join("cache/market/demo/1.0.0/.peri-plugin/plugin.json");
     std::fs::create_dir_all(cache_manifest.parent().unwrap()).unwrap();
     std::fs::write(&cache_manifest, r#"{"name":"demo","version":"1.0.0"}"#).unwrap();
     std::fs::write(
-        claude_dir.join("settings.json"),
+        plugin_dir_root.join("plugin-settings.json"),
         r#"{"enabledPlugins":["demo@market"]}"#,
     )
     .unwrap();
-    // 故障注入：原子写的临时文件路径被目录占用，写盘必然失败且跨平台。
-    std::fs::create_dir(plugins_dir.join("installed_plugins.tmp")).unwrap();
-
-    let panel = super::load_installed_plugins(None).unwrap();
-    assert!(
-        panel.plugins.is_empty(),
-        "写盘失败时面板不得报告未登记的插件: {:?}",
-        panel.plugins
-    );
-    assert!(
-        !installed_path.exists(),
-        "写盘失败时不得留下已登记的 installed_plugins.json"
-    );
-
-    let session = super::load_installed_plugins(Some(&installed_path)).unwrap();
-    assert!(
-        session.plugins.is_empty(),
-        "会话读取必须与面板一致: {:?}",
-        session.plugins
-    );
-    // 再次读取仍会重试回填，但仍不假报。
-    let panel_retry = super::load_installed_plugins(None).unwrap();
-    assert!(panel_retry.plugins.is_empty());
-
-    // 恢复可写后回填成功，面板与会话看到同一份登记。
-    std::fs::remove_dir(plugins_dir.join("installed_plugins.tmp")).unwrap();
-    // 安装中的登记与设置可能尚未同时更新。读列表不应阻塞或写入旧快照。
-    let install_lock = super::installation_lock_file(&claude_dir).unwrap();
-    install_lock.lock().unwrap();
     assert!(super::load_installed_plugins(None)
         .unwrap()
         .plugins
         .is_empty());
     assert!(!installed_path.exists());
-    drop(install_lock);
-    let recovered = super::load_installed_plugins(None).unwrap();
-    assert_eq!(recovered.plugins.len(), 1);
-    assert_eq!(recovered.plugins[0].id, "demo@market");
-    assert_eq!(
-        recovered.plugins[0].origin,
-        PluginOrigin::ClaudeCodeInstalled
-    );
-    let persisted = super::load_installed_plugins(Some(&installed_path)).unwrap();
-    assert_eq!(persisted.plugins.len(), 1);
-
-    // 已登记后修改缓存清单不再触发回填。
-    std::fs::write(&cache_manifest, r#"{"name":"demo","version":"9.9.9"}"#).unwrap();
-    let after_manifest_change = super::load_installed_plugins(None).unwrap();
-    assert_eq!(after_manifest_change.plugins.len(), 1);
-    assert_eq!(after_manifest_change.plugins[0].version, "1.0.0");
 }
 
-/// `claude_home()` 的 HOME 优先契约：Windows 的 `dirs::home_dir()` 走 Profile
-/// known-folder，不读 HOME/USERPROFILE，只有 HOME 维度能重定向 `~/.claude`；插件目录
+/// `plugin_home()/// `plugin_home()` 的 HOME 优先契约：Windows 的 `dirs::home_dir()` 走 Profile
+/// known-folder，不读 HOME/USERPROFILE，只有 HOME 维度能重定向 `~/.peri`；插件目录
 /// 解析依赖这一点（各入口各拼一份 home 会在 Windows 上分叉），故在此钉住——
 /// 断言跨平台可复现，不必等到 Windows CI。
 #[test]
-fn test_claude_home_prefers_absolute_home_env() {
+fn test_plugin_home_prefers_absolute_home_env() {
     let _process_env = peri_mcp_common::process_env::lock().expect("process env lock");
     let home = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("HOME");
     std::env::set_var("HOME", home.path());
-    let resolved = super::claude_home();
+    let resolved = super::plugin_home();
     match previous {
         Some(value) => std::env::set_var("HOME", value),
         None => std::env::remove_var("HOME"),
     }
-    assert_eq!(resolved, home.path().join(".claude"));
+    assert_eq!(resolved, home.path().join(".peri"));
 }
 
 #[test]
@@ -390,9 +343,9 @@ fn test_ensure_plugin_dirs_creates_missing_dirs() {
     // 模拟无 CC 环境：空临时目录下验证 ensure_plugin_dirs 创建所有子目录
     use std::path::Path;
 
-    // 注意：ensure_plugin_dirs() 操作的是真实 claude_home，
+    // 注意：ensure_plugin_dirs() 操作的是真实 plugin_home，
     // 这里只验证函数不 panic 且目标目录结构合理
-    // 实际目录创建由 CI/本地 ~/.claude/ 验证
+    // 实际目录创建由 CI/本地 ~/.peri/ 验证
     let plugins = super::plugins_dir();
     let marketplaces = super::marketplaces_cache_dir();
     let cache = super::plugin_cache_dir();
@@ -400,5 +353,35 @@ fn test_ensure_plugin_dirs_creates_missing_dirs() {
     // 验证路径层级关系
     assert!(marketplaces.starts_with(&plugins));
     assert!(cache.starts_with(&plugins));
-    assert!(plugins.starts_with(Path::new(".claude").parent().unwrap_or(Path::new("/"))));
+    assert!(plugins.starts_with(Path::new(".peri").parent().unwrap_or(Path::new("/"))));
+}
+
+#[test]
+fn external_plugins_are_not_a_source_even_with_an_enabled_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = HomeGuard::set(temp.path());
+    let foreign = temp.path().join(".claude");
+    let manifest = foreign.join("plugins/sample/.claude-plugin");
+    std::fs::create_dir_all(&manifest).unwrap();
+    std::fs::write(
+        manifest.join("plugin.json"),
+        r#"{"name":"sample","version":"1"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        foreign.join("settings.json"),
+        r#"{"enabledPlugins":["sample@market"]}"#,
+    )
+    .unwrap();
+    std::fs::write(foreign.join("plugins/installed_plugins.json"), "invalid").unwrap();
+    assert!(super::load_installed_plugins(None)
+        .unwrap()
+        .plugins
+        .is_empty());
+    assert!(super::load_plugin_settings(None)
+        .unwrap()
+        .enabled_plugins
+        .is_empty());
+    assert!(super::load_plugin_manifest(&foreign.join("plugins/sample")).is_err());
+    assert!(!super::plugin_home().exists());
 }

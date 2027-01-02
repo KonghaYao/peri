@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use serde_json::Value;
 
-use crate::runtime::stream::SseDecoderFactory;
+use crate::runtime::stream::{checked_stop_reason, provider_stream_error, SseDecoderFactory};
 use crate::transport::SseEvent;
 use crate::ContentBlock;
 use crate::JsonObject;
@@ -33,6 +33,33 @@ struct ToolCallAccumulator {
     arguments: String,
 }
 
+impl ToolCallAccumulator {
+    fn update_identity(&mut self, id: Option<&str>, name: Option<&str>) -> ModelResult<()> {
+        let conflict = || {
+            ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal)
+                .with_message("OpenAI stream changed a tool call's identity at the same index")
+        };
+        if let Some(id) = id {
+            match &self.id {
+                Some(current) if current != id => return Err(conflict()),
+                None => self.id = Some(id.to_owned()),
+                _ => {}
+            }
+        }
+        if let Some(name) = name {
+            // 兼容先分片输出名称或重复已输出名称。已累积的参数不能转给另一个工具。
+            match &mut self.name {
+                None => self.name = Some(name.to_owned()),
+                Some(current) if current.as_str() == name => {}
+                Some(_) if !self.arguments.is_empty() => return Err(conflict()),
+                Some(current) if name.starts_with(current.as_str()) => name.clone_into(current),
+                Some(current) => current.push_str(name),
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct StreamState {
     text: String,
@@ -40,7 +67,53 @@ struct StreamState {
     tool_calls: BTreeMap<usize, ToolCallAccumulator>,
     usage: Option<TokenUsage>,
     request_id: Option<String>,
-    finish_reason: Option<String>,
+    choice_index: Option<u64>,
+    finish_reason: Option<crate::StopReason>,
+}
+
+impl StreamState {
+    fn admit_choice(&mut self, frame: &Value, choice: &Value) -> ModelResult<()> {
+        let terminal = |message: &str| {
+            ModelError::protocol(crate::ProtocolErrorKind::ProviderTerminal).with_message(message)
+        };
+        // Tool indices are local to one completion choice. Never combine a
+        // call from one choice with arguments or a stop signal from another.
+        if let Some(id) = frame["id"].as_str().filter(|id| !id.is_empty()) {
+            if self.request_id.as_deref().is_some_and(|prior| prior != id) {
+                return Err(terminal("OpenAI stream changed completion ID"));
+            }
+            self.request_id.get_or_insert_with(|| id.to_owned());
+        }
+        if let Some(index) = choice["index"].as_u64() {
+            if self.choice_index.is_some_and(|prior| prior != index) {
+                return Err(terminal("OpenAI stream changed choice index"));
+            }
+            self.choice_index = Some(index);
+        }
+        let reason = choice["finish_reason"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| checked_stop_reason(response::stop_reason(Some(value))))
+            .transpose()?;
+        if let Some(prior) = &self.finish_reason {
+            // Some providers repeat an empty choice alongside trailing usage.
+            // No later frame can extend or replace the already finished output.
+            let delta = &choice["delta"];
+            if reason.as_ref().is_some_and(|reason| reason != prior)
+                || ["content", "reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|key| delta[*key].as_str().is_some_and(|text| !text.is_empty()))
+                || delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+            {
+                return Err(terminal("OpenAI stream changed output after finish_reason"));
+            }
+        } else {
+            self.finish_reason = reason;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn decoders() -> SseDecoderFactory {
@@ -69,16 +142,12 @@ fn decode_event_inner(
     }
     let value: Value = serde_json::from_str(&event.data)
         .map_err(|error| response::provider_protocol_error().with_error(&error))?;
-    if value.get("error").is_some_and(|error| !error.is_null()) {
-        return Err(response::provider_protocol_error().with_message(value["error"].to_string()));
+    if let Some(error) = provider_stream_error(&value, event.event.as_deref()) {
+        return Err(error);
     }
     let mut state = state
         .lock()
         .map_err(|error| response::provider_protocol_error().with_message(error.to_string()))?;
-    if state.request_id.is_none() {
-        state.request_id = value.get("id").and_then(Value::as_str).map(str::to_owned);
-    }
-
     let mut events = Vec::new();
     if let Some(usage) = value.get("usage").and_then(decode_usage) {
         state.usage = Some(usage.clone());
@@ -100,6 +169,7 @@ fn decode_event_inner(
     if !choice.is_object() {
         return Err(malformed_frame_error("openai_stream_choice_not_object"));
     }
+    state.admit_choice(&value, choice)?;
     let delta = match choice.get("delta") {
         Some(delta) if !delta.is_object() && !delta.is_null() => {
             return Err(malformed_frame_error("openai_stream_delta_not_object"));
@@ -161,12 +231,7 @@ fn decode_event_inner(
                 }
                 _ => String::new(),
             };
-            if let Some(id) = &id {
-                accumulator.id = Some(id.clone());
-            }
-            if let Some(name) = &name {
-                accumulator.name = Some(name.clone());
-            }
+            accumulator.update_identity(id.as_deref(), name.as_deref())?;
             accumulator.arguments.push_str(&arguments_delta);
             events.push(ModelStreamEvent::ToolCallDelta {
                 index,
@@ -177,9 +242,6 @@ fn decode_event_inner(
         }
     }
 
-    if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
-        state.finish_reason = Some(finish_reason.to_owned());
-    }
     Ok(events)
 }
 
@@ -190,18 +252,17 @@ fn complete_stream(state: &Mutex<StreamState>) -> ModelResult<Vec<ModelStreamEve
     // DONE 只代表传输结束；缺失 provider 结束原因时不能把部分响应当作 EndTurn。
     let finish_reason = state
         .finish_reason
-        .as_deref()
-        .filter(|reason| !reason.trim().is_empty())
+        .clone()
         .ok_or_else(provider_protocol_error)?;
     Ok(vec![ModelStreamEvent::Completed(completed_response(
         &state,
-        Some(finish_reason),
+        finish_reason,
     )?)])
 }
 
 fn completed_response(
     state: &StreamState,
-    finish_reason: Option<&str>,
+    finish_reason: crate::StopReason,
 ) -> ModelResult<ModelResponse> {
     let tool_calls = state
         .tool_calls
@@ -234,7 +295,7 @@ fn completed_response(
     }
     ModelResponse::try_new(
         ModelMessage::assistant(content, tool_calls),
-        response::stop_reason(finish_reason),
+        finish_reason,
         state.usage.clone(),
         state.request_id.clone(),
     )

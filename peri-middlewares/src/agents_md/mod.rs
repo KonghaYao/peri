@@ -6,8 +6,8 @@
 //!   候选优先级、`@import` 深度 3 展开与环防护、越界拒绝），随冻结数据注入
 //!   （`FrozenInstructions` → `with_frozen_parts`）；
 //! - 本中间件只保留「贡献字符串的持有与注入」：`prompt_contribution()` 返回
-//!   main + 空行 + local 的合成文本，`frozen_contribution()` 在 Full 提交后的
-//!   刷新快照上按同一口径合成；`before_agent` 是无副作用空 hook；
+//!   main + 空行 + local 的合成文本，`frozen_contribution()` 在异步摘要发布后的
+//!   刷新快照上按同一口径合成。
 //! - 找不到内容（无冻结正文 / 指令面被关闭 / 未装配）⇒ 不贡献，
 //!   **不回落磁盘**（X4/J5：任何组件不得回落）；
 //! - `excludes` 语义已随候选选择整体归 provider 输入
@@ -16,8 +16,6 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use peri_agent::error::AgentResult;
-use peri_agent::middleware::capabilities as hook_state;
 use peri_agent::middleware::r#trait::Middleware;
 
 #[cfg(test)]

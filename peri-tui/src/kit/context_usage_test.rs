@@ -44,6 +44,99 @@ fn null_saved_value_is_unknown_not_zero() {
     restore(previous);
 }
 
+/// 压缩完成时立即用估算值刷新已知占用，并保留当前 window。
+#[test]
+#[serial]
+fn compact_estimate_updates_known_usage_immediately() {
+    let previous = *CONTEXT_USAGE.state().read();
+    super::establish_session_usage(ContextUsage::Known {
+        tokens: 194_713,
+        window: 204_800,
+    });
+    let heartbeat = crate::kit::atoms::RENDER_HEARTBEAT.get();
+
+    super::apply_compact_estimate(72_780, 121_933);
+
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 72_780,
+            window: 204_800,
+        })
+    );
+    assert_ne!(
+        crate::kit::atoms::RENDER_HEARTBEAT.get(),
+        heartbeat,
+        "刷新上下文占用必须触发重绘"
+    );
+
+    // 旧事件缺省 estimated_tokens_after：按节省量从当前占用扣减。
+    super::apply_compact_estimate(0, 2_780);
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 70_000,
+            window: 204_800,
+        })
+    );
+
+    // 节省量超过当前占用时不猜测 0%，保持原值等待下一次 StateSnapshot。
+    super::apply_compact_estimate(0, 999_999);
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 70_000,
+            window: 204_800,
+        })
+    );
+
+    // 未知占用不凭空生成百分比。
+    super::establish_session_usage(ContextUsage::Unknown);
+    super::apply_compact_estimate(72_780, 121_933);
+    assert_eq!(*CONTEXT_USAGE.state().read(), Some(ContextUsage::Unknown));
+    restore(previous);
+}
+
+/// 压缩事件自带前后估算与当前有效 window 计算百分比，忽略快照中的滞后 token 值。
+#[test]
+#[serial]
+fn compact_event_transition_uses_event_estimates_and_current_window() {
+    let stale = Some(ContextUsage::Known {
+        tokens: 20_480,
+        window: 32_000,
+    });
+    assert_eq!(
+        super::compact_event_usage_transition(stale, 29_679, 39),
+        Some((93, 93)),
+        "before 由 after + saved 还原，百分比按当前 window 四舍五入"
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(stale, 0, 39),
+        None,
+        "旧事件缺 estimated_tokens_after 时交由调用方回退快照"
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(None, 29_679, 39),
+        None
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(Some(ContextUsage::Unknown), 29_679, 39),
+        None
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(
+            Some(ContextUsage::Known {
+                tokens: 20_480,
+                window: 0,
+            }),
+            29_679,
+            39,
+        ),
+        None,
+        "窗口无效时不得猜测百分比"
+    );
+}
+
 /// window 变化：同一批 token 的百分比按当前有效 window 重算。
 #[test]
 #[serial]

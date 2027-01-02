@@ -16,6 +16,7 @@ use peri_acp_types::session::UserInputItemResult;
 use peri_acp_types::session::UserInputState;
 use peri_acp_types::store::PersistedPayload;
 
+use crate::session::user_input_mailbox::mailbox::{InputAdmission, InputDispatch};
 use crate::session::user_input_mailbox::CommandReceipt;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
@@ -27,6 +28,14 @@ impl MailboxState {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
+    }
+
+    pub(super) fn retain_dispatching(&mut self) {
+        self.ready.retain(|id| {
+            self.records
+                .iter()
+                .any(|record| record.live_dispatch() && record.input_id == *id)
+        });
     }
 }
 
@@ -41,7 +50,9 @@ impl InputRecord {
     ) -> Self {
         Self {
             input_id,
-            direct_prompt: false,
+            dispatch: InputDispatch::Automatic,
+            // 仅靠 MQ 行恢复不出旧进程的执行授权。新接纳另行指定资格。
+            admission: InputAdmission::Draft,
             boundary_attempt: None,
             fingerprint,
             seq,
@@ -77,14 +88,69 @@ pub(super) fn remember_command(
     results: Vec<UserInputItemResult>,
     taken_back: Option<UserInput>,
 ) {
+    let is_new = !state.commands.contains_key(command);
     state.commands.insert(
         command.to_owned(),
         CommandReceipt {
             fingerprint,
+            pending: None,
             results,
             taken_back,
         },
     );
+    if is_new {
+        state.command_order.push_back(command.to_owned());
+    }
+    prune_commands(state);
+    if state
+        .commands
+        .get(command)
+        .is_some_and(|receipt| receipt.taken_back.is_some())
+    {
+        state.taken_back_order.retain(|key| key != command);
+        state.taken_back_order.push_back(command.to_owned());
+        while state.taken_back_order.len()
+            > crate::session::user_input_mailbox::window::TAKEN_BACK_DRAFT_CAPACITY
+        {
+            let Some(oldest) = state.taken_back_order.pop_front() else {
+                break;
+            };
+            if let Some(receipt) = state.commands.get_mut(&oldest) {
+                receipt.taken_back = None;
+            }
+        }
+    }
+}
+
+/// 有界回收命令回执：优先淘汰已完成项；全部进行中时也淘汰最旧一条以保持有界。
+pub(super) fn prune_commands(state: &mut MailboxState) {
+    let mut rotated = 0usize;
+    while state.commands.len()
+        > crate::session::user_input_mailbox::window::COMMAND_RECEIPT_CAPACITY
+    {
+        let Some(oldest) = state.command_order.pop_front() else {
+            break;
+        };
+        match state.commands.get(&oldest) {
+            Some(receipt) if receipt.pending.is_some() => {
+                state.command_order.push_back(oldest);
+                rotated += 1;
+                if rotated >= state.command_order.len() {
+                    if let Some(evicted) = state.command_order.pop_front() {
+                        state.commands.remove(&evicted);
+                        state.taken_back_order.retain(|key| key != &evicted);
+                    }
+                    rotated = 0;
+                }
+            }
+            Some(_) => {
+                state.commands.remove(&oldest);
+                state.taken_back_order.retain(|key| key != &oldest);
+                rotated = 0;
+            }
+            None => rotated = 0,
+        }
+    }
 }
 
 pub(super) fn results_for(state: &MailboxState, ids: &[String]) -> Vec<UserInputItemResult> {
@@ -143,41 +209,83 @@ pub(super) fn ready_ids(state: &MailboxState) -> Vec<String> {
     state.ready.clone()
 }
 
-pub(super) fn promote_next(state: &mut MailboxState) -> bool {
+pub(super) fn promote_next(state: &mut MailboxState, resume_pending: bool) -> bool {
     if !state.ready.is_empty()
-        || state.records.iter().any(|record| {
-            matches!(
-                record.state,
-                UserInputState::Dispatching | UserInputState::Claimed
-            )
-        })
+        || state
+            .records
+            .iter()
+            .any(|record| record.live_dispatch() || record.state == UserInputState::Claimed)
     {
         return false;
     }
     let next = state
         .records
         .iter()
-        .find(|record| record.state == UserInputState::Queued)
+        .find(|record| {
+            record.state == UserInputState::Queued
+                && (record.admission == InputAdmission::Prompt
+                    || (resume_pending
+                        && matches!(
+                            record.admission,
+                            InputAdmission::Revoked {
+                                resume_prompt: true
+                            }
+                        )))
+        })
         .map(|record| record.input_id.clone());
     next.is_some_and(|id| !promote_ids(state, &[id]).is_empty())
 }
 
 pub(super) fn promote_ids(state: &mut MailboxState, ids: &[String]) -> Vec<String> {
+    select_dispatch(state, ids, InputDispatch::Automatic).0
+}
+
+pub(super) fn select_dispatch(
+    state: &mut MailboxState,
+    ids: &[String],
+    mode: InputDispatch,
+) -> (Vec<String>, u64) {
+    let seq = state.next_record_seq();
     let mut promoted = Vec::new();
-    // 单次 ALL 按服务端原顺序；后续命令追加到 ready，保持 B 后 A 的接受顺序。
+    let mut changed = false;
+    // 单次 ALL 按服务端原顺序，后续命令追加到 ready。自动调度不能重选在途项。
     for record in &mut state.records {
-        if record.state == UserInputState::Queued && ids.contains(&record.input_id) {
-            record.state = UserInputState::Dispatching;
-            record.direct_prompt = false;
-            record.handed_off = false;
-            state.ready.push(record.input_id.clone());
-            promoted.push(record.input_id.clone());
+        if !ids.contains(&record.input_id) {
+            continue;
         }
+        match record.state {
+            UserInputState::Queued => {
+                record.state = UserInputState::Dispatching;
+                record.handed_off = false;
+                changed = true;
+            }
+            UserInputState::Dispatching if mode != InputDispatch::Automatic => {}
+            _ => continue,
+        }
+        record.reselect();
+        record.seq = seq;
+        record.dispatch = mode;
+        if !state.ready.contains(&record.input_id) {
+            state.ready.push(record.input_id.clone());
+        }
+        promoted.push(record.input_id.clone());
     }
-    if !promoted.is_empty() {
+    if changed {
         state.revision += 1;
     }
-    promoted
+    if !promoted.is_empty() && mode != InputDispatch::Automatic {
+        state.paused = false;
+        if mode == InputDispatch::Explicit {
+            // 单发和全发都只选择点击时的 ID，未选中的旧 Steer 不随本次发送。
+            state.selection_epoch += 1;
+            for record in &mut state.records {
+                if record.state == UserInputState::Queued {
+                    record.boundary_attempt = None;
+                }
+            }
+        }
+    }
+    (promoted, seq)
 }
 
 pub(super) fn user_input_payload(entry: &MqEntry) -> Option<(MessageContent, String)> {

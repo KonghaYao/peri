@@ -447,6 +447,7 @@ fn test_system_note_levels() {
         text: "Context compacted \u{273b} 18k \u{2192} 7k".to_string(),
         level: TuiNoteLevel::Info,
         content_hash: 200,
+        standalone: false,
     });
     let info_lines = render::vm_to_lines(&info_vm, &grid);
     assert_eq!(info_lines.len(), 1, "Info 单行注记");
@@ -464,6 +465,7 @@ fn test_system_note_levels() {
         text: "Model switched to claude-sonnet-4-5".to_string(),
         level: TuiNoteLevel::Warning,
         content_hash: 201,
+        standalone: false,
     });
     let warn_lines = render::vm_to_lines(&warn_vm, &grid);
     let header = super::header_of(&warn_lines);
@@ -486,6 +488,7 @@ fn test_system_note_levels() {
         text: "Connection lost \u{b7} retrying in 3s".to_string(),
         level: TuiNoteLevel::Error,
         content_hash: 202,
+        standalone: false,
     });
     let err_lines = render::vm_to_lines(&err_vm, &grid);
     let header = super::header_of(&err_lines);
@@ -978,5 +981,94 @@ fn workspace_read_and_edit_cards_keep_header_suffix() {
             header.contains("\u{b7} +3 \u{b7} -1"),
             "{tool_name} 完成态头行应包含 '· +3 · -1'，实际: {header:?}"
         );
+    }
+}
+
+/// Info 注记超过可用列宽时按宽度折行并保留完整正文，不得尾部截断成省略号。
+#[test]
+fn info_system_note_wraps_instead_of_truncating() {
+    let grid = GridSpec::grid_for(220);
+    let tail = "TAIL_SENTINEL";
+    let text = format!(
+        "Async compaction completed (141 messages, ~118869 tokens saved (est.), context 92% → 34%, 0 files, 0 skills) — {tail}"
+    );
+    let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+        text,
+        level: TuiNoteLevel::Info,
+        content_hash: 203,
+        standalone: true,
+    });
+    let lines = render::vm_to_lines(&vm, &grid);
+    assert!(lines.len() > 1, "长完成提示应在内容列宽内折行: {lines:?}");
+    for line in &lines {
+        let rendered = super::line_text(line);
+        assert!(
+            !rendered.contains('…'),
+            "不得用省略号截断正文: {rendered:?}"
+        );
+        assert!(
+            rendered.width() <= grid.line_width() as usize,
+            "折行后每行不得超过网格宽度: {rendered:?}"
+        );
+    }
+    let joined = super::all_text(&lines);
+    assert!(joined.contains("Async compaction completed"));
+    assert!(joined.contains(tail), "折行不得丢失尾部正文: {joined}");
+    assert!(
+        super::line_text(&lines[1]).contains('\u{2502}'),
+        "续行保留过程区竖线前缀: {:?}",
+        super::line_text(&lines[1])
+    );
+}
+
+/// 窄宽度下同样完整折行，不丢正文。
+#[test]
+fn info_system_note_wraps_at_standard_width() {
+    let grid = GridSpec::grid_for(80);
+    let tail = "END_OF_NOTE";
+    let text = format!(
+        "上下文压缩完成 （压缩 141 条消息，估算节省 118869 tokens，上下文占用 92% → 34%） — {tail}"
+    );
+    let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+        text,
+        level: TuiNoteLevel::Info,
+        content_hash: 204,
+        standalone: true,
+    });
+    let lines = render::vm_to_lines(&vm, &grid);
+    assert!(lines.len() > 1);
+    let joined = super::all_text(&lines);
+    assert!(!joined.contains('…'));
+    assert!(joined.contains(tail));
+}
+
+/// 本地化压缩完成提示在 220 与 80 列均完整保留，尾部不被截断。
+#[test]
+fn compact_completion_note_stays_complete_at_220_and_80_cols() {
+    let text = "异步压缩完成 （压缩 2 条消息，估算节省 39 tokens，上下文占用 93% → 93%，重新注入 0 个文件、0 个技能）";
+    for cols in [220, 80] {
+        let grid = GridSpec::grid_for(cols);
+        let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+            text: text.to_string(),
+            level: TuiNoteLevel::Info,
+            content_hash: 205,
+            standalone: true,
+        });
+        let lines = render::vm_to_lines(&vm, &grid);
+        assert!(!lines.is_empty(), "cols={cols}");
+        for line in &lines {
+            let rendered = super::line_text(line);
+            assert!(!rendered.contains('…'), "不得用省略号截断: {rendered:?}");
+            assert!(
+                rendered.width() <= grid.line_width() as usize,
+                "折行后每行不得超过网格宽度: {rendered:?}"
+            );
+        }
+        // 每行最后一个 span 是折行后的正文；拼接后必须与全文一致。
+        let body: String = lines
+            .iter()
+            .filter_map(|line| line.spans.last().map(|s| s.content.as_ref()))
+            .collect();
+        assert_eq!(body, text, "cols={cols} 完成提示须完整保留");
     }
 }

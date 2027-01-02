@@ -10,7 +10,7 @@
 //!
 //! 写入前的核对（来源存在、父链根、父绑定一致）都是**不可变事实**：绑定创建时写一次、
 //! 父关系创建后不再变，而本 adapter 不提供改绑/改父/删除的行为。唯一可替换的是已保存的
-//! `frozen_context`（仅 Full Compact 后按旧字节 CAS），因此 child 创建除了批外比较还要在
+//! `frozen_context`（仅异步压缩后按旧字节 CAS），因此 child 创建除了批外比较还要在
 //! 同一事务批内重验直接父快照，避免读—写之间父线程刷新后继承旧值。
 
 use peri_acp_types::messages::MessageId;

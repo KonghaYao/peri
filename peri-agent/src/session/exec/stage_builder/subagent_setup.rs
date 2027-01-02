@@ -17,6 +17,7 @@ pub(super) struct SubagentDependencies<'dependencies> {
     pub(super) task_manager: &'dependencies Arc<TaskManager>,
     pub(super) on_bg_complete: &'dependencies Option<OnBgCompleteFn>,
     pub(super) bg_event_tx: BgEventTx,
+    pub(super) compact_llm: Option<Arc<dyn peri_model::Model>>,
 }
 
 pub(super) fn attach_subagent_host(
@@ -32,6 +33,7 @@ pub(super) fn attach_subagent_host(
         task_manager,
         on_bg_complete,
         bg_event_tx,
+        compact_llm,
     } = dependencies;
     // 注入父 agent 身份（C2）：SubAgentTool 持有同一共享 cell，
     // invoke 时（必然晚于本调用）读到已 set 的值——共享 cell 消除顺序问题。
@@ -70,6 +72,9 @@ pub(super) fn attach_subagent_host(
             )),
             session_mcp_catalog: input.session_mcp_catalog.clone(),
             frozen_decoder: input.frozen_decoder.clone(),
+            compact_config: Some(input.compact_config.clone()),
+            context_window: (input.context_window > 0).then_some(input.context_window),
+            compact_llm,
         };
         session.set_subagent_host(host);
         // 父 v2 session 注入 SubAgentMiddleware（与 set_parent_agent_id 同点；

@@ -6,28 +6,27 @@
 
 ## 定位
 
-ACP 开关的稳定 ID、描述、面板顺序与生效时机由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表包含 `async-compact-v1`。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
+ACP 开关的稳定 ID、描述、面板顺序与生效时机由 [注册表](../../peri-acp-types/src/beta_flags.rs) 声明。条目默认关闭。当前 ACP 注册表为空。[Async Compact](18-context-compaction.md) 已成为唯一压缩路径。旧 `full-async-tools` 已退出注册表，Agent 委派按常态异步运行。[异步任务](16-session-async-tasks.md)
 
 TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影](../../peri-config/src/betas.rs) 识别，只有客户端启动时消费。有效协议还取决于服务端在 initialize 中的选择。
 
 | 键 | 未配置时 | 显式设置与协商 | 生效时机 |
 | --- | --- | --- | --- |
-| `async-compact-v1` | 关闭 | `true` 开启实验性异步自动压缩（见下）。 | 新会话 |
 | `history-window-v1` | 尝试 V1 历史窗口 | `false` 关闭。需服务端回显 `peri.historyWindowV1` 才走窗口，否则保留已有分页。 | 启动客户端 |
 | `history-v2` | 沿用 V1 路径 | `true` 请求 `peri.history`。V2 激活后使用独立的历史加载协议；请求 V2 却未被选中时显式失败。 | 启动客户端 |
 
 ## 配置面接入
 
-全局与工作区逐键合并，同名键采用工作区值。因此工作区可以用 `false` 覆盖全局的 `true`。非布尔值使该来源解析失败；未知键产生诊断并从有效设置剔除。保存走配置版本检查与字节 CAS。若两层设置恰好相同，来源诊断记录 Global，有效值不受影响。
+全局与工作区逐键合并，同名键采用工作区值。因此工作区可以用 `false` 覆盖全局的 `true`。非布尔值使该来源解析失败；未知键产生诊断并从有效设置剔除，已退役的 `RETIRED_BETA_FLAGS` 残留键静默剔除、不告警。保存走配置版本检查与字节 CAS。若两层设置恰好相同，来源诊断记录 Global，有效值不受影响。
 
 `ConfigurationSnapshot::flags()` 保存已覆盖且已识别的值；已知键来自 ACP 注册表与 TUI 本地键（`history-window-v1`、`history-v2`）。对 ACP 开关，`is_enabled` 在缺省时返回 false。需要区别显式关闭和缺省的 TUI 开关读取 `value`，按上表决定启动行为。
 
 ## 正确实现规范
 
-1. **注册表是唯一权威**：用户可见或 ACP 消费的 beta flag 必须登记在 `peri-acp-types/src/beta_flags.rs` 的 `BETA_FLAGS`，声明稳定 kebab-case id、canonical 描述与 `BetaFlagLifecycle`。ConfigPanel 只按注册表顺序渲染行并呈现生命周期，不得另写 flag 清单。键常量从 `peri_acp_types::beta_flags` 引用；`peri-config` 可以 re-export，不得再定义同名字符串常量。flag 转正或退出时删除注册项，残留设置按未知键忽略。
+1. **注册表是唯一权威**：用户可见或 ACP 消费的 beta flag 必须登记在 `peri-acp-types/src/beta_flags.rs` 的 `BETA_FLAGS`，声明稳定 kebab-case id、canonical 描述与 `BetaFlagLifecycle`。ConfigPanel 只按注册表顺序渲染行并呈现生命周期，不得另写 flag 清单。键常量从 `peri_acp_types::beta_flags` 引用；`peri-config` 可以 re-export，不得再定义同名字符串常量。flag 转正或退出时删除注册项并登记到同模块的 `RETIRED_BETA_FLAGS`：残留旧配置静默剔除、不告警且不生效；真正未知的键仍产生诊断并剔除。
 2. **配置与投影**：beta flag 只通过 `config.betas` 稀疏布尔覆盖表持久化，并经合并设置/`BetaFlags` 投影消费（默认 `is_enabled`，需区分显式 `false` 时用 `value`）。未配置、未知 id 与缺失快照一律按关闭；注册表不得声明默认开启条目。global → workspace 逐 key 合并，workspace 显式 `false` 必须能关闭 global `true`。消费方不自行解析配置文本或另建旁路开关。
 3. **生效时机**：注册表用 `BetaFlagLifecycle` 声明实际生命周期，实现、UI 与文档必须一致：
-   - `NewSession`：随新会话装配冻结，保存后新建会话生效，已运行会话不受影响（如 `async-compact-v1`）。
+   - `NewSession`：随新会话装配冻结，保存后新建会话生效，已运行会话不受影响。
    - `Restart`：客户端启动时读取一次并写入运行开关，修改后需重启客户端；若指令或布局随会话创建冻结，还需新建会话。
    - 不做会话内热切换。ConfigPanel 的区块说明与行标注必须如实反映生命周期，不得把 `Restart` 项描述为「新会话生效」。
 4. **验证**：注册表约定测试覆盖唯一 id、kebab-case、非空描述、默认 false 与 lifecycle；投影测试覆盖默认关闭、显式 `true`/`false` 与 workspace `false` 覆盖 global `true`；ConfigPanel 测试覆盖注册表行渲染、切换写入 `config.betas[id]`、持久化与重读；消费入口测试验证只能由 beta 状态开启对应能力。
@@ -42,15 +41,14 @@ TUI 本地 beta 开关（`history-window-v1`、`history-v2`）由 [配置投影]
 
 ## 消费契约
 
-会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。Full Compact 提交后的冻结快照刷新沿用原冻结 beta flags，不重读当前设置。TUI 本地开关在客户端启动时读取一次并写入运行开关（`Restart`）。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
+会话开关在装配时传入，子 Agent 与派生执行消费冻结策略（`NewSession`）。摘要提交后的冻结快照刷新沿用原冻结 beta flags，不重读当前设置。TUI 本地开关在客户端启动时读取一次并写入运行开关（`Restart`）。ConfigPanel 按 ACP 注册表渲染行，空注册表不显示该区块；行内用 `BetaFlagLifecycle` 标注生效时机（`Restart` 项显示需重启）。切换写入当前生效层的 `config.betas[id]`，经配置版本检查与 CAS 保存后再提交内存句柄。除面板外仍可通过 settings 设置，例如：
 
 ```json
 {"config":{"betas":{"history-v2":true}}}
 ```
 
-新 ACP 开关随能力实现登记，转正或退出时删除注册项。残留设置按未知键处理。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
+新 ACP 开关随能力实现登记，转正或退出时删除注册项并登记到 `RETIRED_BETA_FLAGS`。残留旧设置按退役键静默忽略，未知键仍产生诊断并剔除。验证可分别检查 [合并测试](../../peri-config/src/app_betas_test.rs)、[来源投影测试](../../peri-config/src/betas_test.rs) 与 [注册表测试](../../peri-acp-types/src/beta_flags_test.rs)；`cargo test -p peri-acp-types --lib -- beta_flags` 约束注册表约定。
 
 
-`async-compact-v1` 决定新会话的自动压缩是否采用 [实验性异步压缩](18-context-compaction.md)。开启时 `build_stage_context` 将冻结值投影为 `CompactContext.async_compact`，子 Agent 沿用同一冻结值；关闭或未配置时保持同步 Micro/Smart/Full。异步软阈值固定 60%，不跟随 `micro_compact_threshold`；后台任务跨正常 turn 结束存活，由后续 Compact 在匹配活跃前缀时恢复占位并发布，显式取消、关闭或回退使其失效。自动压缩总开关、shadow、手动 Full 与驻留上限不受该开关影响。该能力没有独立环境变量或 `config.compact` 字段。修改设置后创建新会话核验。
 
 [返回 01 总体架构](01-architecture.md) · [设计目录](README.md)

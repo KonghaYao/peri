@@ -42,24 +42,27 @@ struct PluginListEntry {
     version: String,
     marketplace: String,
     enabled: bool,
+    install_path: PathBuf,
     scope: String,
 }
 
-fn load_plugins() -> Vec<PluginListEntry> {
-    let claude_dir = peri_middlewares::plugin::claude_home();
-    let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
-    let installed = peri_middlewares::plugin::config::load_installed_plugins(Some(&plugins_path))
-        .unwrap_or_default();
+fn load_plugins(plugin_dir_root: &Path, cwd: Option<&Path>) -> Result<Vec<PluginListEntry>> {
+    let plugins_path = plugin_dir_root
+        .join("plugins")
+        .join("installed_plugins.json");
+    let installed = peri_middlewares::plugin::load_installed_plugins(Some(&plugins_path))?;
+    let enabled = peri_middlewares::plugin::loader::load_enabled_plugin_ids(plugin_dir_root, cwd)?;
 
-    installed
+    Ok(installed
         .plugins
         .into_iter()
         .map(|p| PluginListEntry {
+            enabled: enabled.contains(&p.id),
             id: p.id,
             name: p.name,
             version: p.version,
             marketplace: p.marketplace,
-            enabled: true,
+            install_path: p.install_path,
             scope: match p.scope {
                 peri_acp_types::plugin::InstallScope::User => "user",
                 peri_acp_types::plugin::InstallScope::Project => "project",
@@ -67,11 +70,16 @@ fn load_plugins() -> Vec<PluginListEntry> {
             }
             .to_string(),
         })
-        .collect()
+        .collect())
+}
+
+fn current_plugins() -> Result<Vec<PluginListEntry>> {
+    let cwd = std::env::current_dir()?;
+    load_plugins(&peri_middlewares::plugin::plugin_home(), Some(&cwd))
 }
 
 pub fn run_plugin_list(json: bool) -> Result<()> {
-    let entries = load_plugins();
+    let entries = current_plugins()?;
 
     if json {
         let json_entries: Vec<serde_json::Value> = entries
@@ -106,7 +114,7 @@ pub fn run_plugin_list(json: bool) -> Result<()> {
 
 pub async fn run_plugin_install(plugin_name: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = peri_middlewares::plugin::claude_home();
+    let plugin_dir_root = peri_middlewares::plugin::plugin_home();
     let cache_dir = peri_middlewares::plugin::config::marketplaces_cache_dir();
 
     let (name, marketplace) = if let Some((name, mkt)) = plugin_name.split_once('@') {
@@ -123,7 +131,7 @@ pub async fn run_plugin_install(plugin_name: &str, scope_str: &str) -> Result<()
         &marketplace,
         context.scope,
         &cache_dir,
-        &claude_dir,
+        &plugin_dir_root,
         context.project_dir.as_deref(),
     )
     .await
@@ -138,12 +146,12 @@ pub async fn run_plugin_install(plugin_name: &str, scope_str: &str) -> Result<()
 
 pub async fn run_plugin_uninstall(plugin_id: &str, scope_str: Option<&str>) -> Result<()> {
     let context = plugin_scope_context(scope_str, std::env::current_dir)?;
-    let claude_dir = peri_middlewares::plugin::claude_home();
+    let plugin_dir_root = peri_middlewares::plugin::plugin_home();
 
     peri_middlewares::plugin::uninstall_plugin(
         plugin_id,
         context.scope,
-        &claude_dir,
+        &plugin_dir_root,
         context.project_dir.as_deref(),
     )
     .await
@@ -281,12 +289,12 @@ pub async fn run_marketplace_update(name: &str) -> Result<()> {
 
 pub fn run_plugin_enable(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = peri_middlewares::plugin::claude_home();
+    let plugin_dir_root = peri_middlewares::plugin::plugin_home();
 
     peri_middlewares::plugin::update_enabled_plugins(
         plugin_id,
         context.scope,
-        &claude_dir,
+        &plugin_dir_root,
         context.project_dir.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("启用插件失败: {e}"))?;
@@ -299,12 +307,12 @@ pub fn run_plugin_enable(plugin_id: &str, scope_str: &str) -> Result<()> {
 
 pub fn run_plugin_disable(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = peri_middlewares::plugin::claude_home();
+    let plugin_dir_root = peri_middlewares::plugin::plugin_home();
 
     peri_middlewares::plugin::remove_from_enabled_plugins(
         plugin_id,
         &context.scope,
-        &claude_dir,
+        &plugin_dir_root,
         context.project_dir.as_deref(),
     )
     .map_err(|e| anyhow::anyhow!("禁用插件失败: {e}"))?;
@@ -317,14 +325,14 @@ pub fn run_plugin_disable(plugin_id: &str, scope_str: &str) -> Result<()> {
 
 pub async fn run_plugin_update(plugin_id: &str, scope_str: &str) -> Result<()> {
     let context = plugin_scope_context(Some(scope_str), std::env::current_dir)?;
-    let claude_dir = peri_middlewares::plugin::claude_home();
+    let plugin_dir_root = peri_middlewares::plugin::plugin_home();
     let cache_dir = peri_middlewares::plugin::config::marketplaces_cache_dir();
 
     match peri_middlewares::plugin::update_plugin(
         plugin_id,
         context.scope,
         &cache_dir,
-        &claude_dir,
+        &plugin_dir_root,
         context.project_dir.as_deref(),
     )
     .await
@@ -348,13 +356,8 @@ pub async fn run_plugin_update(plugin_id: &str, scope_str: &str) -> Result<()> {
 // ── plugin info ─────────────────────────────────────────────────────────
 
 pub fn run_plugin_info(plugin_id: &str) -> Result<()> {
-    let claude_dir = peri_middlewares::plugin::claude_home();
-    let plugins_path = claude_dir.join("plugins").join("installed_plugins.json");
-    let installed = peri_middlewares::plugin::config::load_installed_plugins(Some(&plugins_path))
-        .unwrap_or_default();
-
+    let installed = current_plugins()?;
     let target = installed
-        .plugins
         .iter()
         .find(|p| p.id == plugin_id || p.name == plugin_id);
     let target = match target {
@@ -369,55 +372,16 @@ pub fn run_plugin_info(plugin_id: &str) -> Result<()> {
     println!("版本:        {}", target.version);
     println!("Marketplace: {}", target.marketplace);
     println!("安装路径:    {}", target.install_path.display());
-    println!(
-        "Scope:       {}",
-        match target.scope {
-            peri_acp_types::plugin::InstallScope::User => "user",
-            peri_acp_types::plugin::InstallScope::Project => "project",
-            peri_acp_types::plugin::InstallScope::Local => "local",
-        }
-    );
-
-    // 检查是否启用（根据 scope 选择正确的 settings.json 路径）
-    let settings_path = match target.scope {
-        peri_acp_types::plugin::InstallScope::Project => {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            cwd.join(".claude").join("settings.json")
-        }
-        _ => claude_dir.join("settings.json"),
-    };
-    let enabled = if settings_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&settings_path)
-            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&content)
-        {
-            value
-                .get("enabledPlugins")
-                .and_then(|ep| {
-                    ep.as_object()
-                        .map(|obj| obj.contains_key(&target.id))
-                        .or_else(|| {
-                            ep.as_array().map(|arr| {
-                                arr.iter()
-                                    .any(|v| v.as_str().is_some_and(|s| s == target.id))
-                            })
-                        })
-                })
-                .unwrap_or(false)
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    println!("已启用:      {}", if enabled { "是" } else { "否" });
+    println!("Scope:       {}", target.scope);
+    println!("已启用:      {}", if target.enabled { "是" } else { "否" });
 
     Ok(())
 }
 
 // ── plugin cleanup ──────────────────────────────────────────────────────
 
-pub async fn run_plugin_cleanup(claude_dir: &Path) -> Result<()> {
-    let count = peri_middlewares::plugin::cleanup_orphaned_plugins(claude_dir)
+pub async fn run_plugin_cleanup(plugin_dir_root: &Path) -> Result<()> {
+    let count = peri_middlewares::plugin::cleanup_orphaned_plugins(plugin_dir_root)
         .await
         .map_err(|e| anyhow::anyhow!("清理失败: {e}"))?;
 

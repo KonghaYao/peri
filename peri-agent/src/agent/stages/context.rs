@@ -4,7 +4,6 @@ use crate::agent::compact_v2::config::CompactConfig;
 use crate::agent::events_v2::EventBus;
 use crate::agent::react::ReactLLM;
 use crate::agent::stages::async_context::AsyncContext;
-use crate::agent::stages::compact_progress;
 use crate::agent::stages::model_view::ModelViewScope;
 use crate::agent::stages::null_llm::NullReactLLM;
 use crate::agent::stages::SharedToolMap;
@@ -35,7 +34,6 @@ pub struct SessionHandle {
     pub queue: MessageQueue,
     pub user_input_mailbox: Option<Arc<crate::session::user_input_mailbox::UserInputMailbox>>,
     /// 会话级后台结果处理责任 owner（与 SessionTerminalDelivery 共用同一实例）。
-    pub async_result_mailbox: Arc<crate::session::async_result_mailbox::AsyncResultMailbox>,
     pub agent_id: AgentId,
     /// metrics/tracing 用键值对（不作为 middleware hook 的隐式共享协议）
     pub session_context: Arc<RwLock<HashMap<String, String>>>,
@@ -64,22 +62,13 @@ pub struct RuntimeServices {
 pub struct CompactContext {
     pub context_budget: Option<ContextBudget>,
     pub compact_config: Option<CompactConfig>,
-    /// 冻结的 `async-compact-v1` beta flag 投影；仅装配期从会话冻结值读取一次。
-    pub async_compact: bool,
     pub compact_llm: Option<Arc<dyn peri_model::Model>>,
-    pub compact_pre_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub compact_post_hook: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
     /// 会话级 Token 追踪器（Compact 写 reset/estimated_tokens，Act 读用于 StateSnapshot）
     pub token_tracker: Arc<RwLock<crate::agent::token::TokenTracker>>,
     /// 连续工具失败计数（tool_dispatch 递增/重置，Act 读用于 StateSnapshot）
     pub consecutive_failures: Arc<AtomicU32>,
-    /// Compact 连续失败计数（run_compact 内部递增/重置，仅用于 Compact 降级跳过决策）
-    pub compact_consecutive_failures: Arc<AtomicU32>,
     pub(crate) model_operations: Arc<AtomicU32>,
     pub(crate) pending_compact: Arc<super::compact::pending::PendingCompact>,
-    pub(crate) exposure:
-        Arc<parking_lot::Mutex<crate::agent::compact_v2::exposure::ExposureLedger>>,
-    pub(crate) budget_recovery: Arc<parking_lot::Mutex<compact_progress::CompactBudgetRecovery>>,
 }
 
 // ─── 阶段间共享上下文 ───────────────────────────────────────────────────────
@@ -162,7 +151,6 @@ impl StageContext {
             crate::agent::token::TokenTracker::default(),
         ));
         let tool_fail = Arc::new(AtomicU32::new(0));
-        let compact_fail = Arc::new(AtomicU32::new(0));
         let sctx = Arc::new(RwLock::new(std::collections::HashMap::new()));
         let rbuf = Arc::new(RwLock::new(Vec::new()));
         Self {
@@ -171,9 +159,6 @@ impl StageContext {
                 transcript,
                 queue,
                 user_input_mailbox: None,
-                async_result_mailbox: Arc::new(
-                    crate::session::async_result_mailbox::AsyncResultMailbox::default(),
-                ),
                 agent_id: AgentId::new(),
                 session_context: sctx,
                 model_parent: None,
@@ -190,29 +175,17 @@ impl StageContext {
             compact: CompactContext {
                 context_budget: None,
                 compact_config: None,
-                async_compact: false,
                 compact_llm: None,
-                compact_pre_hook: None,
-                compact_post_hook: None,
                 token_tracker: ttracker,
                 consecutive_failures: tool_fail,
-                compact_consecutive_failures: compact_fail,
                 model_operations: Arc::new(AtomicU32::new(0)),
                 pending_compact: Arc::default(),
-                exposure: Arc::default(),
-                budget_recovery: Arc::new(parking_lot::Mutex::new(Default::default())),
             },
             async_ctx: AsyncContext {
                 child_settlement: None,
                 received_after_deadline: Arc::default(),
                 unprocessed_tool_calls: Arc::default(),
-                idle_wait_enabled: false,
-                idle_should_wait: None,
                 background_activity: None,
-                pending_handoff: None,
-                handoff_deadline: None,
-                idle_registry: None,
-                idle_suspended_flag: None,
                 hook_stop_requested: None,
             },
             goal_controller: None,
@@ -235,9 +208,6 @@ impl StageContext {
                 transcript,
                 queue,
                 user_input_mailbox: None,
-                async_result_mailbox: Arc::new(
-                    crate::session::async_result_mailbox::AsyncResultMailbox::default(),
-                ),
                 agent_id: AgentId::new(),
                 session_context: Arc::new(RwLock::new(std::collections::HashMap::new())),
                 model_parent: None,
@@ -254,31 +224,19 @@ impl StageContext {
             compact: CompactContext {
                 context_budget: None,
                 compact_config: None,
-                async_compact: false,
                 compact_llm: None,
-                compact_pre_hook: None,
-                compact_post_hook: None,
                 token_tracker: Arc::new(parking_lot::RwLock::new(
                     crate::agent::token::TokenTracker::default(),
                 )),
                 consecutive_failures: Arc::new(AtomicU32::new(0)),
-                compact_consecutive_failures: Arc::new(AtomicU32::new(0)),
                 model_operations: Arc::new(AtomicU32::new(0)),
                 pending_compact: Arc::default(),
-                exposure: Arc::default(),
-                budget_recovery: Arc::new(parking_lot::Mutex::new(Default::default())),
             },
             async_ctx: AsyncContext {
                 child_settlement: None,
                 received_after_deadline: Arc::default(),
                 unprocessed_tool_calls: Arc::default(),
-                idle_wait_enabled: false,
-                idle_should_wait: None,
                 background_activity: None,
-                pending_handoff: None,
-                handoff_deadline: None,
-                idle_registry: None,
-                idle_suspended_flag: None,
                 hook_stop_requested: None,
             },
             goal_controller: None,
@@ -354,13 +312,7 @@ impl Debug for CompactContext {
             .debug_struct("CompactContext")
             .field("context_budget_present", &self.context_budget.is_some())
             .field("compact_config_present", &self.compact_config.is_some())
-            .field("async_compact", &self.async_compact)
             .field("compact_llm_present", &self.compact_llm.is_some())
-            .field("compact_pre_hook_present", &self.compact_pre_hook.is_some())
-            .field(
-                "compact_post_hook_present",
-                &self.compact_post_hook.is_some(),
-            )
             .finish_non_exhaustive()
     }
 }

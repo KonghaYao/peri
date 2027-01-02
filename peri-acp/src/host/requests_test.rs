@@ -50,9 +50,6 @@ mod recovery_tests;
 #[path = "requests_mcp_control_test.rs"]
 mod mcp_control_tests;
 
-#[path = "compact_pending_cancel_test.rs"]
-mod compact_pending_cancel_tests;
-
 /// `bg-task-snapshot` 手工投影必须保留 child 身份：TUI 依赖它与
 /// `SubagentStarted.instance_id` 精确配对，快照恢复路径不能丢字段。
 #[test]
@@ -86,6 +83,7 @@ fn task_snapshot_value_preserves_child_thread_identity() {
 #[derive(Default)]
 struct MockTransport {
     notifications: std::sync::Mutex<Vec<(String, Value)>>,
+    elicitation_frames: std::sync::Mutex<Option<Vec<Value>>>,
 }
 
 impl MockTransport {
@@ -96,7 +94,13 @@ impl MockTransport {
 
 #[async_trait]
 impl crate::transport::AcpTransport for MockTransport {
-    async fn send_request(&self, _method: &str, _params: Value) -> Result<Value, AcpError> {
+    async fn send_request(&self, method: &str, params: Value) -> Result<Value, AcpError> {
+        if method == "elicitation/create" {
+            if let Some(frames) = self.elicitation_frames.lock().unwrap().as_mut() {
+                frames.push(params);
+                return Ok(json!({"action":"cancel"}));
+            }
+        }
         Ok(json!({}))
     }
     async fn send_notification(&self, method: &str, params: Value) -> Result<(), AcpError> {
@@ -277,14 +281,10 @@ pub(in crate::host) async fn build_server_config(
         plugin_skill_roots: Vec::new(),
         plugin_command_entries: Vec::new(),
         plugin_face_closed: false,
-        plugin_hooks: Vec::new(),
-        plugin_hooks_only: Vec::new(),
         plugin_loaded: Vec::new(),
-        hook_groups: Vec::new(),
         tool_search_index: Arc::new(peri_middlewares::tool_search::ToolSearchIndex::new()),
         agent_catalog: Arc::new(peri_middlewares::host_ports::AgentCatalogProvider::new()),
         plugin_manager: Arc::new(peri_middlewares::host_ports::PluginManager),
-        settings_hooks: Arc::new(peri_middlewares::host_ports::SettingsHooksLoader),
         shared_tools: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
         workflow_middleware_factory: Arc::new(
             peri_middlewares::assembly::WorkflowAgentMiddlewareFactory,
@@ -461,10 +461,8 @@ async fn register_session_with_history(
             cancel_token: None,
             interaction_gate: Arc::new(tokio::sync::Mutex::new(())),
             host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            continuation_armed: false,
             continuation_epoch: 0,
             continuation_in_flight: false,
-            continuation_mq_steering_pending: false,
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,
@@ -480,8 +478,8 @@ async fn register_session_with_history(
 
 // ── Phase 6 B3：plugin install/uninstall RPC 级投影断言（P2-2）──────────────
 
-/// 测试期重定向 `$HOME`（插件入口的 `claude_dir` 经
-/// `peri_middlewares::plugin::claude_home()` 计算：HOME 优先且要求绝对路径，
+/// 测试期重定向 `$HOME`（插件入口的 `plugin_dir_root` 经
+/// `peri_middlewares::plugin::plugin_home()` 计算：HOME 优先且要求绝对路径，
 /// 两个平台都被本重定向覆盖；`refresh_plugin_command_entries` 经真实
 /// `load_enabled_plugins` 重载）；Drop 时还原。进程级 env 态 →
 /// 本组用例全部 `#[serial]`（与 store_test 同组互斥）。Windows 一并设置
@@ -564,7 +562,7 @@ impl PluginManagerPort for MockPluginManager {
         _marketplace: &str,
         _scope: InstallScope,
         _cache_dir: &Path,
-        _claude_dir: &Path,
+        _plugin_dir_root: &Path,
         _project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String> {
         self.install_result.lock().unwrap().clone()
@@ -574,7 +572,7 @@ impl PluginManagerPort for MockPluginManager {
         &self,
         _plugin_id: &str,
         _scope: InstallScope,
-        _claude_dir: &Path,
+        _plugin_dir_root: &Path,
         _project_dir: Option<&Path>,
     ) -> Result<(), String> {
         self.uninstall_result.lock().unwrap().clone()
@@ -582,17 +580,17 @@ impl PluginManagerPort for MockPluginManager {
 
     fn installation_scope(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         plugin: &peri_acp_types::plugin::LoadedPlugin,
     ) -> Result<Option<InstallScope>, String> {
-        peri_middlewares::host_ports::PluginManager.installation_scope(claude_dir, plugin)
+        peri_middlewares::host_ports::PluginManager.installation_scope(plugin_dir_root, plugin)
     }
 
     fn set_enabled(
         &self,
         _plugin_id: &str,
         _scope: InstallScope,
-        _claude_dir: &Path,
+        _plugin_dir_root: &Path,
         _project_dir: Option<&Path>,
         _enable: bool,
     ) -> Result<(), String> {
@@ -608,7 +606,7 @@ impl PluginManagerPort for MockPluginManager {
         _plugin_id: &str,
         _scope: InstallScope,
         _cache_dir: &Path,
-        _claude_dir: &Path,
+        _plugin_dir_root: &Path,
         _project_dir: Option<&Path>,
     ) -> Result<InstalledPlugin, String> {
         Err("mock: unused".into())
@@ -618,7 +616,7 @@ impl PluginManagerPort for MockPluginManager {
         Err("mock: unused".into())
     }
 
-    async fn cleanup(&self, _claude_dir: &Path) -> Result<usize, String> {
+    async fn cleanup(&self, _plugin_dir_root: &Path) -> Result<usize, String> {
         Err("mock: unused".into())
     }
 
@@ -640,7 +638,7 @@ impl PluginManagerPort for MockPluginManager {
 
     fn snapshot(
         &self,
-        _claude_dir: &Path,
+        _plugin_dir_root: &Path,
         _project_dir: Option<&Path>,
     ) -> Vec<PluginSnapshotEntry> {
         self.snapshot_entries.clone()
@@ -648,16 +646,16 @@ impl PluginManagerPort for MockPluginManager {
 
     // W3 端口补全：命令重载 / 路由投影 / 目录定位按真实加载器委托——与替换前
     // ACP 直调 middlewares 静态函数的行为逐字节一致（磁盘夹具依赖这一路径）。
-    fn claude_home(&self) -> PathBuf {
-        peri_middlewares::plugin::claude_home()
+    fn plugin_home(&self) -> PathBuf {
+        peri_middlewares::plugin::plugin_home()
     }
 
     fn enabled_plugin_commands(
         &self,
-        claude_dir: &Path,
+        plugin_dir_root: &Path,
         cwd: Option<&Path>,
     ) -> Result<Vec<peri_acp_types::plugin::CommandEntry>, String> {
-        peri_middlewares::plugin::load_enabled_plugins(claude_dir, cwd)
+        peri_middlewares::plugin::load_enabled_plugins(plugin_dir_root, cwd)
             .map(|plugins| plugins.into_iter().flat_map(|p| p.commands).collect())
             .map_err(|error| error.to_string())
     }
@@ -674,7 +672,7 @@ impl PluginManagerPort for MockPluginManager {
     }
 }
 
-/// 在 `{home}/.claude` 布置一个启用中的插件 `ecc`（含命令
+/// 在 `{home}/.peri` 布置一个启用中的插件 `ecc`（含命令
 /// `commands/deploy.md`），供 `refresh_plugin_command_entries` 重载出
 /// `plugin:ecc:deploy`（与 peri-middlewares loader_test 的磁盘形态同构）。
 #[path = "user_input_test.rs"]
@@ -745,13 +743,13 @@ mod cron_tests;
 mod publication_cleanup_tests;
 
 fn seed_plugin_ecc(home: &Path) {
-    let claude_dir = home.join(".claude");
-    let plugin_dir = claude_dir.join("plugins").join("ecc");
+    let plugin_dir_root = home.join(".peri");
+    let plugin_dir = plugin_dir_root.join("plugins").join("ecc");
     // 命令文件相对插件根目录（extract_commands: base_dir.join(path)）
     std::fs::create_dir_all(plugin_dir.join("commands")).unwrap();
-    std::fs::create_dir_all(plugin_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(plugin_dir.join(".peri-plugin")).unwrap();
     std::fs::write(
-        plugin_dir.join(".claude-plugin").join("plugin.json"),
+        plugin_dir.join(".peri-plugin").join("plugin.json"),
         r#"{"name":"ecc","version":"1.0.0","commands":[{"path":"commands/deploy.md"}]}"#,
     )
     .unwrap();
@@ -760,7 +758,7 @@ fn seed_plugin_ecc(home: &Path) {
         "---\ndescription: Deploy to prod\n---\nBody",
     )
     .unwrap();
-    std::fs::create_dir_all(claude_dir.join("plugins")).unwrap();
+    std::fs::create_dir_all(plugin_dir_root.join("plugins")).unwrap();
     let installed_json =
         serde_json::to_string(&peri_middlewares::plugin::types::InstalledPlugins {
             version: 2,
@@ -777,12 +775,14 @@ fn seed_plugin_ecc(home: &Path) {
         })
         .unwrap();
     std::fs::write(
-        claude_dir.join("plugins").join("installed_plugins.json"),
+        plugin_dir_root
+            .join("plugins")
+            .join("installed_plugins.json"),
         installed_json,
     )
     .unwrap();
     std::fs::write(
-        claude_dir.join("settings.json"),
+        plugin_dir_root.join("plugin-settings.json"),
         r#"{"enabledPlugins":["ecc@test-mkt"]}"#,
     )
     .unwrap();
@@ -828,10 +828,8 @@ async fn register_session_with_workflow(
             cancel_token: None,
             interaction_gate: Arc::new(tokio::sync::Mutex::new(())),
             host_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            continuation_armed: false,
             continuation_epoch: 0,
             continuation_in_flight: false,
-            continuation_mq_steering_pending: false,
             recovery_settlement_pending: false,
             view_only: false,
             frozen: None,

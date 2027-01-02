@@ -56,7 +56,7 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
     state.publish_barrier();
     super::render::push_acp_state(state);
 
-    // REQ-C02 / A12: 手动 Compact 完成后**不再**触发完整 session/resume 重放。
+    // REQ-C02 / A12: 压缩完成后无需触发完整 session/resume 重放。
     // 已加载的历史窗口、翻页进度与阅读位置原样保留——模型上下文收缩不等于界面
     // 删除历史。Compact 提示由 handle_compact_completed 直接注入当前视图
     // （inject_system_note），本次 flush 把它并入 committed；因此这里只清标志，
@@ -64,7 +64,7 @@ pub(super) fn handle_turn_done(state: &mut BridgeState) {
     // 重放的路径已消失，残留的 atom 只会在后续同会话 load 时冒出一条过期提示。
     //
     // 标志本身保留：handle_command_feedback 依它去重紧随 compact 的 UiOnly
-    // 反馈（Timeline 上只出现一条完成提示）；agent 内部 auto-compact 后由
+    // 反馈（Timeline 上只出现一条完成提示）；agent 内部 Async Compact 后由
     // dispatch_for_bridge 入口的流事件判定清标志（见 acp_events/mod.rs）。
     if state.compact_just_completed {
         state.compact_just_completed = false;
@@ -112,6 +112,9 @@ fn inject_cache_coverage_warning_if_needed(
     sample: &crate::kit::acp_types::CacheUsageSample,
     show_warning: bool,
 ) {
+    if !show_warning || state.cache_coverage_warned {
+        return;
+    }
     if sample.input_tokens == 0
         || sample.cached_tokens == 0
         || sample.cached_tokens > sample.input_tokens
@@ -119,7 +122,8 @@ fn inject_cache_coverage_warning_if_needed(
         return;
     }
     let coverage = sample.cached_tokens as f64 / sample.input_tokens as f64;
-    if show_warning && coverage < 0.8 {
+    if coverage < 0.8 {
+        state.cache_coverage_warned = true;
         use fluent_bundle::FluentValue;
         let pct = (coverage * 100.0) as u64;
         let uncached = sample.input_tokens.saturating_sub(sample.cached_tokens);
@@ -220,8 +224,9 @@ pub(super) fn handle_turn_interrupted(
     // 撤销本次用户气泡 + 恢复文本到输入框。
     // 仅当有 last_submitted_text 时才执行（正常情况下 LocalUserBubble 已到达；
     // [Slice 3] loading 提交只入队不发气泡，不设置 last_submitted_text——
-    // 回滚不会误恢复排队中的输入）。
-    if state.current_turn.is_empty() && state.last_submitted_text.is_some() {
+    // 回滚不会误恢复排队中的输入）。后台压缩的瞬态提示不算 AI 产出。
+    let keep_compacting = super::compact::is_compacting_note_only(&state.current_turn);
+    if (state.current_turn.is_empty() || keep_compacting) && state.last_submitted_text.is_some() {
         let restore_text = state
             .last_submitted_text
             .take()
@@ -244,6 +249,9 @@ pub(super) fn handle_turn_interrupted(
         // 行为对齐；stale 判定靠代际/request_id，不依赖本分支）。
         super::render::drain_input_buffer();
         state.current_turn = CurrentTurn::new();
+        if keep_compacting {
+            super::compact::push_compacting_note(state);
+        }
         state.last_pushed_text_len = 0;
         state.last_pushed_reasoning_len = 0;
         state.variant = 0;
@@ -426,7 +434,7 @@ pub(super) fn handle_user_input_delivered(
 
 /// S4.2: 本地 loading 复位请求（cancel / /clear / prompt 失败兜底，由
 /// submit_consumer 注入 LOCAL_EVENT_TX）。幂等：phase 非 PromptRunning 时
-/// no-op（不 push）——命令 compact、replay、正常提交等场景不受影响；phase
+/// no-op（不 push）——旧版压缩命令、replay、正常提交等场景不受影响；phase
 /// 为 PromptRunning 时复位为 Idle，同步发布最终视图并结算 pending、重推 ACP_STATE，防止后续事件触发
 /// push_acp_state 时用 phase 重算 is_loading=true 造成取消后 loading 闪回
 /// （Issue 2026-08-05 S4.2）。

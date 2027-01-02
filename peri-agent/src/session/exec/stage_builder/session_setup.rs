@@ -17,31 +17,21 @@ pub(super) fn build_session(
     shared_queue: &MessageQueue,
     cron_scheduler: Option<&Arc<dyn CronSchedulerPort>>,
 ) -> Arc<Session> {
-    // 构造 v2 Session（复用外部 cancel token + 会话级共享 MessageQueue）
+    // ACP 注入的是本轮令牌。后台子任务从会话令牌派生，不能随本轮 Stop 取消。
     let cwd_arc: Arc<str> = Arc::from(cwd);
     let frozen_ctx = frozen_session.v2_frozen().clone();
     let session = Session::new_with_cancel_and_queue(
         cwd_arc,
         frozen_ctx,
         None,
-        cancel_arc.clone(),
+        Arc::default(),
         shared_queue.clone(),
     );
 
-    session.set_compact_exposure(Arc::clone(&input.compact_exposure));
     session.set_pending_compact(input.pending_compact.clone().unwrap_or_default());
 
     // 会话级结果处理责任 owner：宿主注入的实例跨 prompt 复用；无宿主时建立
     // 本地 owner（与本次执行的 delivery 共用同一实例）。
-    let async_result_mailbox = input.async_result_mailbox.clone().unwrap_or_else(|| {
-        Arc::new(
-            crate::session::async_result_mailbox::AsyncResultMailbox::new(
-                session_id,
-                input.thread_id.clone().unwrap_or_default(),
-            ),
-        )
-    });
-    session.set_async_result_mailbox(async_result_mailbox);
 
     // 激活 transcript persistence（compact flags 跨 prompt 持久化）
     if let (Some(store), Some(tid)) = (input.session_resources.as_ref(), input.thread_id.as_ref()) {
@@ -57,7 +47,6 @@ pub(super) fn build_session(
     // SessionManager::cron_bridge_for 在 AcpSession 上懒启动，跨 turn 存活——
     // turn 结束（含 retry Error）不会关闭 bridge。
     // 此处不再挂载 turn 级 CronOwner，也不调用 set_async_owners
-    // （AsyncOwners 容器无生产消费者；executor 的 idle_inbox 走 session 级 inbox）。
     //
     // 无 SessionManager 的路径（print 模式 -p，单次进程）：保留原 turn 级挂载，
     // 行为与现状完全一致。

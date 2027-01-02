@@ -579,3 +579,86 @@ async fn enqueue_racing_with_withdrawal_does_not_resurrect_input() {
         "the MQ row inserted by the racing enqueue must be cancelled"
     );
 }
+
+/// S10：终态身份账本有界窗口，淘汰最旧且未被记录引用的身份。
+#[test]
+fn terminal_identity_ledger_is_bounded() {
+    use super::super::window::{retain_terminal, TERMINAL_IDENTITY_CAPACITY};
+    let (mailbox, _) = crate::session::user_input_mailbox::tests::make_mailbox();
+    let mut first = None;
+    for index in 0..(TERMINAL_IDENTITY_CAPACITY + 4) {
+        let id = uuid::Uuid::now_v7().to_string();
+        if index == 0 {
+            first = Some(id.clone());
+        }
+        retain_terminal(
+            &mut mailbox.state.lock(),
+            &id,
+            Some((index as u64, UserInputState::Withdrawn)),
+        );
+    }
+    let state = mailbox.state.lock();
+    assert_eq!(
+        state.terminal_identities.len(),
+        TERMINAL_IDENTITY_CAPACITY,
+        "终态身份账本保持有界"
+    );
+    assert!(
+        !state
+            .terminal_identities
+            .contains_key(&uuid::Uuid::parse_str(first.as_deref().unwrap()).unwrap()),
+        "最旧终态身份被窗口淘汰"
+    );
+}
+
+/// S10：已完成命令回执有界；进行中命令不淘汰；taken_back 原稿只保留最近窗口。
+#[test]
+fn command_receipts_and_taken_back_drafts_are_bounded() {
+    use super::super::mailbox::PendingCommand;
+    use super::super::state::remember_command;
+    use super::super::window::{COMMAND_RECEIPT_CAPACITY, TAKEN_BACK_DRAFT_CAPACITY};
+    let (mailbox, _) = crate::session::user_input_mailbox::tests::make_mailbox();
+    let mut state = mailbox.state.lock();
+    state.begin_command("pending-command", 1, PendingCommand::Dispatch(0));
+    let draft = |index: usize| peri_acp_types::session::UserInput {
+        input_id: uuid::Uuid::now_v7().to_string(),
+        content: MessageContent::text(format!("draft {index}")),
+        original_draft: format!("draft {index}"),
+        plugin_selections: Vec::new(),
+    };
+    let total = COMMAND_RECEIPT_CAPACITY + 8;
+    for index in 0..total {
+        remember_command(
+            &mut state,
+            &format!("cmd-{index}"),
+            index as u64,
+            Vec::new(),
+            Some(draft(index)),
+        );
+    }
+    assert!(
+        state.commands.contains_key("pending-command"),
+        "进行中命令不得被回执窗口淘汰"
+    );
+    assert!(
+        state.commands.len() <= COMMAND_RECEIPT_CAPACITY,
+        "已完成命令回执保持有界"
+    );
+    assert!(!state.commands.contains_key("cmd-0"), "最旧完成回执被回收");
+    let retained_drafts = state
+        .commands
+        .values()
+        .filter(|receipt| receipt.taken_back.is_some())
+        .count();
+    assert_eq!(
+        retained_drafts, TAKEN_BACK_DRAFT_CAPACITY,
+        "完整 taken_back 原稿数量有界"
+    );
+    let cleared = format!("cmd-{}", total - 1 - TAKEN_BACK_DRAFT_CAPACITY);
+    assert!(
+        state.commands[&cleared].taken_back.is_none(),
+        "窗口外回执只保留结果，不再携带完整原稿"
+    );
+    let newest = format!("cmd-{}", total - 1);
+    assert!(state.commands[&newest].taken_back.is_some());
+}

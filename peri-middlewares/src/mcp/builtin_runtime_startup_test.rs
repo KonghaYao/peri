@@ -260,7 +260,7 @@ async fn startup_gate_stages_declared_direct_tools_and_required_set() {
     let middleware = McpMiddleware::new(Arc::clone(&fixture.pool));
 
     let mut probe = StartupProbe::default();
-    Middleware::before_react_start(&middleware, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&middleware, &mut probe)
         .await
         .expect("两个 builtin 实例 ready 后闸门必须放行");
     assert_eq!(probe.stage_calls, 1, "一次准入只提交一个候选");
@@ -378,7 +378,7 @@ async fn closure_matrix_four_faces_on_real_builtin_pool() {
         let middleware =
             McpMiddleware::new(Arc::clone(&pool)).with_builtin_closures(closed.clone());
         let mut probe = StartupProbe::default();
-        Middleware::before_react_start(&middleware, &mut probe)
+        peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&middleware, &mut probe)
             .await
             .unwrap_or_else(|error| {
                 panic!("[{disabled_list:?}] 关闭实例后闸门仍必须放行: {error}")

@@ -73,7 +73,14 @@ impl TransportEventSink {
                 instance_id: instance_id.clone(),
                 subagent_failure: subagent_failure.clone(),
             }),
+            ExecutorEvent::CompactScheduled { strategy, .. } => Some(AcpEvent::CompactScheduled {
+                strategy: to_serde_str(strategy),
+            }),
             ExecutorEvent::CompactStarted { .. } => Some(AcpEvent::CompactStarted),
+            ExecutorEvent::CompactEnded { strategy, outcome } => Some(AcpEvent::CompactEnded {
+                strategy: to_serde_str(strategy),
+                outcome: to_serde_str(outcome),
+            }),
             ExecutorEvent::CompactCompleted {
                 summary,
                 messages,
@@ -81,6 +88,7 @@ impl TransportEventSink {
                 strategy,
                 affected_count,
                 estimated_tokens_saved,
+                estimated_tokens_after,
                 files,
                 skills,
             } => Some(AcpEvent::CompactCompleted {
@@ -90,6 +98,7 @@ impl TransportEventSink {
                 strategy: to_serde_str(strategy),
                 affected_count: *affected_count,
                 estimated_tokens_saved: *estimated_tokens_saved,
+                estimated_tokens_after: *estimated_tokens_after,
                 files: files
                     .iter()
                     .map(|file| crate::event::CompactFileInfoDto {

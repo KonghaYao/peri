@@ -133,13 +133,13 @@ async fn upgrade_keeps_old_install_on_failure_and_preserves_user_data_on_retry()
     )
     .await
     .unwrap();
-    let data = old.install_path.join(".claude-plugin/data");
+    let data = old.install_path.join(".peri-plugin/data");
     fs::create_dir_all(&data).unwrap();
     fs::write(data.join("state"), "runtime").unwrap();
     let compatibility = home.path().join("plugins/data/sample-m");
     fs::create_dir_all(&compatibility).unwrap();
     fs::write(compatibility.join("state"), "legacy").unwrap();
-    let settings = home.path().join("settings.json");
+    let settings = home.path().join("plugin-settings.json");
     let original_settings =
         r#"{"enabledPlugins":{"sample@m":false},"pluginConfigs":{"sample@m":{"option":42}}}"#;
     fs::write(&settings, original_settings).unwrap();
@@ -196,7 +196,7 @@ async fn upgrade_keeps_old_install_on_failure_and_preserves_user_data_on_retry()
         "new"
     );
     assert_eq!(
-        fs::read_to_string(new.install_path.join(".claude-plugin/data/state")).unwrap(),
+        fs::read_to_string(new.install_path.join(".peri-plugin/data/state")).unwrap(),
         "runtime"
     );
     assert_eq!(

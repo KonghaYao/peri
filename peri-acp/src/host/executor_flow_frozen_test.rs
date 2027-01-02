@@ -477,7 +477,7 @@ async fn full_compact_rebuild_upgrades_v1_and_preserves_policy() {
 
 #[tokio::test]
 #[serial]
-async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_on_any_failure() {
+async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_invalid_snapshots() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mgr = make_manager(&tmp).await;
     let old = legacy_v1_snapshot("BASE<agent_instructions>legacy</agent_instructions>");
@@ -487,8 +487,8 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
     };
     let doc =
         |id: &str, body: &str| std::collections::HashMap::from([(id.to_owned(), body.to_owned())]);
-    // 任一覆盖校验拒绝（空正文）都使整份刷新失败。
-    assert!(mgr
+    // 覆盖校验拒绝（空正文）只移除该覆盖并回落内置段，不再使整份刷新失败。
+    let degraded = mgr
         .rebuild_after_full(
             &old,
             "/tmp",
@@ -497,7 +497,16 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
             doc("persona", ""),
             &[],
         )
-        .is_err());
+        .expect("rejected override must degrade to the builtin section");
+    assert!(
+        !degraded
+            .meta_harness()
+            .section_overrides
+            .contains_key("persona"),
+        "rejected override must not persist into the snapshot"
+    );
+    assert!(degraded.meta_harness().enabled_sections.contains("persona"));
+    assert!(!degraded.system_prompt().is_empty());
     // 不在启用集合内的段落也不得注入。
     assert!(mgr
         .rebuild_after_full(
@@ -547,6 +556,54 @@ async fn full_compact_rebuild_keeps_enabled_sections_and_rejects_whole_snapshot_
     assert!(next.meta_harness().enabled_sections.contains("07_runtime"));
     assert!(!next.system_prompt().contains("OLD_PERSONA"));
     assert!(!next.system_prompt().contains("OLD_ROLE"));
+}
+
+/// [回归测试] 摘要后的冻结刷新在输入不变时必须保持字节不变，避免打断 provider 前缀缓存。
+#[tokio::test]
+#[serial]
+async fn full_compact_rebuild_keeps_bytes_when_sources_are_unchanged() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mgr = make_manager(&tmp).await;
+    let base = crate::session::executor::FrozenSessionData::from_frozen_parts(
+        peri_agent::session::FrozenContext::builder()
+            .meta_harness(peri_acp_types::meta_harness::MetaHarnessState {
+                enabled_sections: ["persona".to_owned()].into(),
+                ..Default::default()
+            })
+            .build(),
+        None,
+    );
+    let instructions = peri_acp_types::workspace_resources::ProjectInstructionSnapshot {
+        main: Some("STABLE_MAIN".to_owned()),
+        local: Some("STABLE_LOCAL".to_owned()),
+    };
+    let docs: std::collections::HashMap<String, String> =
+        [("persona".to_owned(), "STABLE_PERSONA".to_owned())].into();
+    let skills = [rebuild_skill("stable-skill")];
+    let first = mgr
+        .rebuild_after_full(
+            &base,
+            "/tmp/frozen-stable",
+            Some("zh-CN".to_owned()),
+            instructions.clone(),
+            docs.clone(),
+            &skills,
+        )
+        .unwrap();
+    let second = mgr
+        .rebuild_after_full(
+            &first,
+            "/tmp/frozen-stable",
+            Some("zh-CN".to_owned()),
+            instructions,
+            docs,
+            &skills,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::session::frozen_snapshot::encode_frozen_snapshot(&first).unwrap(),
+        crate::session::frozen_snapshot::encode_frozen_snapshot(&second).unwrap()
+    );
 }
 
 /// [回归测试] legacy 派生环境重建必须保留刷新句柄，真实 stage 触发后产 V5 并清 legacy 标记。
@@ -616,7 +673,7 @@ async fn legacy_stage_refresh_preserves_handle_and_upgrades_to_v5() {
         out.context
             .runtime
             .middleware_chain
-            .run_after_applied_full_compact()
+            .refresh_frozen_snapshot()
             .await;
         assert_eq!(
             calls.load(Ordering::SeqCst),

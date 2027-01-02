@@ -38,16 +38,9 @@ pub(crate) fn session_interaction_gate(
         .unwrap_or_default()
 }
 
-/// 装配 idle 准入规则链（`Hook` + `Permission` 派生的窄链）。
+/// 由生产链的权限槽位派生 idle 准入规则。
 ///
-/// 上下文字段分三类：
-///
-/// 1. **派生蓝本真正消费的 session 级事实**（取自真实装配面）：
-///    `hook_groups` / `permission_mode` / `provider_name` / `cwd` / `session_id` /
-///    `broker`（session 交互路由）/ `meta_harness_disabled`（关闭集，与链槽跳过
-///    判据同一份）/ `llm_factory`（hook 的 prompt 型 hook 用）/ `task_manager`
-///    （**会话级**管理器：idle 期异步 hook 的 `spawn_owned` 与 command hook 的
-///    `begin_external_execution` 因此进入会话任务作用域，随会话关闭一起 drain）。
+/// 1. 准入使用真实的会话身份、权限模式、交互路由及关闭集。
 /// 2. **其余槽位**（被派生蓝本排除，见 [`invocation_rule_blueprint`] 的排除表）：
 ///    传 session 级事实或显式 `None`，不伪造 per-turn 快照。
 /// 3. **`AssemblyContext` 形状必填但派生蓝本触达不到的端口**：`event_handler` /
@@ -71,9 +64,7 @@ pub(crate) fn build_idle_invocation_rules<A>(
 where
     A: MiddlewareChainAssembler<Context = AssemblyContext, Output = ChainAssembly>,
 {
-    // hook 的独立 LLM 消费者（prompt 型 hook）：按 session provider 快照解析，
-    // 无子链身份（与 turn 路径的 `into_plain_bridge` 语义一致；此处不做池缓存，
-    // idle 入口不参与 per-turn 缓存生命周期）。
+    // 通用装配端口解析会话模型。idle 权限链只使用下方专用的自动分类模型。
     let llm_factory = {
         let provider = provider.clone();
         let peri_config = Arc::clone(peri_config);
@@ -123,7 +114,7 @@ where
                 tracing::warn!(
                     session_id,
                     "idle invocation rules: session task manager is not peri_agent::TaskManager; \
-                     idle background hooks are rejected (no detached fallback)"
+                     idle background tasks are rejected (no detached fallback)"
                 );
                 Arc::new(TaskManager::without_session_scope())
             }
@@ -149,9 +140,6 @@ where
         plugin_skill_roots: cfg.plugin_skill_roots.clone(),
         agent_catalog: Arc::clone(&cfg.agent_catalog),
         plugin_loaded: cfg.plugin_loaded.clone(),
-        hook_groups: cfg.hook_groups.clone(),
-        // idle 入口不是会话启动路径：不注入启动来源（hook 的 SessionStart 语义
-        // 由真实 turn 路径承载）。
         session_start_source: None,
         mcp_skill_registry: None,
         command_registry: None,
@@ -162,8 +150,7 @@ where
         shared_tools: Arc::clone(&cfg.shared_tools),
         // workflow 完成通知只服务 workflow 工具面（不在蓝本内）。
         event_handler: Arc::new(FnEventHandler(|_event| {})),
-        // 会话级管理器（与 `SessionEnvironment::task_manager` 同一实例）：
-        // 后台 hook 因此进入会话任务作用域，随会话关闭 drain。
+        // 使用会话管理器，后台任务随会话关闭一同回收。
         task_manager,
         bg_event_tx,
         on_bg_complete: None,

@@ -20,8 +20,6 @@ use peri_acp_types::session::AttemptTelemetryOutcome;
 use peri_acp_types::session::ExecutionFailure;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use crate::agent::state::AgentState;
-
 use crate::session::exec::executor_helpers::collect::CollectRequest;
 use crate::session::exec::executor_helpers::event_pump::PumpHandle;
 use crate::session::exec::executor_helpers::event_pump::SpawnPumpRequest;
@@ -128,7 +126,9 @@ fn exec_outcome(ok: bool) -> ExecOutcome {
         history_replaced_by_compaction: false,
         persisted_payloads: Vec::new(),
         persistence_inconsistent: false,
-        agent_state: AgentState::new("/tmp"),
+        messages: Vec::new(),
+        recall_items: Vec::new(),
+        context_usage_tokens: None,
     }
 }
 

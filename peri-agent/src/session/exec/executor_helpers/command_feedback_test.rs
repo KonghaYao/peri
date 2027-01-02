@@ -113,8 +113,7 @@ fn make_intercept_request<'a>(
         Arc::new(CompactConfig::default);
     InterceptRequest {
         mcp_pool: None,
-        frozen_refresh: None,
-        async_result_mailbox: None,
+
         goal_controller: None,
         content,
         history_payloads: std::borrow::Cow::Owned(

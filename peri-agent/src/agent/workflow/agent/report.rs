@@ -193,7 +193,7 @@ mod compact_tests {
                 let report = transcript.append(BaseMessage::ai(
                     "<workflow-result>{\"status\":\"passed\"}</workflow-result>",
                 ));
-                // Full compact excludes old entries and adds a Human summary.
+                // Compaction excludes the selected entries and adds a Human summary.
                 transcript.set_excluded(report, true);
                 transcript.append(BaseMessage::human("Compacted conversation summary"));
                 if cleanup {

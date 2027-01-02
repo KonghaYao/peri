@@ -1,5 +1,7 @@
 //! Subagent registry.
 
+use std::collections::HashSet;
+
 use super::{
     GateEvent, HashMap, IncompleteReason, Ownership, StartPending, SubagentInvocation,
     SubagentStatus, SubagentStopInfo, ToolBatch, VecDeque,
@@ -115,6 +117,69 @@ impl SubagentRegistry {
             .get(agent_id)
             .filter(|sa| !sa.observation_id.is_empty())
             .map(|sa| sa.observation_id.clone())
+    }
+
+    /// 该 agent 是否属于跨父 turn 存活的后台分支（自身或祖先为后台子 agent）。
+    ///
+    /// 只描述生命周期归属，不代表状态仍可继续接收事件；turn-end 清理判断是否
+    /// 保留观测时还需结合 [`Self::runs_past_turn`]。
+    pub(crate) fn outlives_turn(&self, agent_id: &str) -> bool {
+        let mut current = agent_id.to_string();
+        let mut visited = HashSet::new();
+        loop {
+            if self.main_agent_id.as_deref() == Some(current.as_str()) {
+                return false;
+            }
+            if !visited.insert(current.clone()) {
+                tracing::warn!(
+                    target: "langfuse::subagent",
+                    %agent_id,
+                    "subagent parent 链成环,终止跨 turn 判定"
+                );
+                return false;
+            }
+            let Some(sa) = self.by_agent_id.get(&current) else {
+                return false;
+            };
+            if sa.is_background {
+                return true;
+            }
+            let Some(parent) = self.parent_agent_id(&current).map(str::to_string) else {
+                return false;
+            };
+            if parent == current {
+                return false;
+            }
+            current = parent;
+        }
+    }
+
+    /// turn 结束时仍应保留其状态（AGENT obs、stage、generation、invocation）的
+    /// 后台分支。已收到 Stop 或进入 Incomplete 的后台条目仍应在本次收尾关闭。
+    pub(crate) fn runs_past_turn(&self, agent_id: &str) -> bool {
+        self.outlives_turn(agent_id)
+            && self.by_agent_id.get(agent_id).is_some_and(|sa| {
+                sa.stop.is_none()
+                    && matches!(
+                        sa.status,
+                        SubagentStatus::Active | SubagentStatus::PendingInvocation
+                    )
+            })
+    }
+
+    fn parent_agent_id(&self, agent_id: &str) -> Option<&str> {
+        if let Some(sa) = self.by_agent_id.get(agent_id) {
+            if let Some(key) = &sa.invocation_key {
+                if let Some(inv) = self.invocations.get(key) {
+                    return Some(inv.parent_agent_id.as_str());
+                }
+            }
+        }
+        self.pending_starts
+            .iter()
+            .rev()
+            .find(|sp| sp.child_agent_id == agent_id)
+            .map(|sp| sp.parent_agent_id.as_str())
     }
 
     /// 该 agent 自己的 ToolBatch(仅 Subagent 归属时调用)

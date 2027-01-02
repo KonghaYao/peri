@@ -167,7 +167,7 @@ async fn content_length_larger_than_limit_is_rejected() {
 
 async fn raw_server(
     response: &'static [u8],
-    hold_open: Duration,
+    hold_open: Option<tokio::sync::oneshot::Receiver<()>>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -193,7 +193,9 @@ async fn raw_server(
             }
         }
         socket.write_all(response).await.unwrap();
-        tokio::time::sleep(hold_open).await;
+        if let Some(release) = hold_open {
+            release.await.unwrap();
+        }
     });
     (url, task)
 }
@@ -202,7 +204,7 @@ async fn raw_server(
 async fn truncated_success_body_fails_without_retry() {
     let (url, task) = raw_server(
         b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{}",
-        Duration::ZERO,
+        None,
     )
     .await;
     let error = LangfuseClient::new("pk", "sk", &url, 3)
@@ -215,7 +217,7 @@ async fn truncated_success_body_fails_without_retry() {
 
 #[tokio::test]
 async fn chunked_response_enforces_limit_without_content_length() {
-    let (url, task) = raw_server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", Duration::ZERO).await;
+    let (url, task) = raw_server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n9\r\n123456789\r\n0\r\n\r\n", None).await;
     let client = LangfuseClient::new("pk", "sk", &url, 3)
         .with_export_config(ExportConfig {
             max_response_bytes: 8,
@@ -232,23 +234,30 @@ async fn chunked_response_enforces_limit_without_content_length() {
 }
 
 #[tokio::test]
-async fn cumulative_budget_covers_success_body_read() {
+async fn cumulative_budget_expiring_after_success_headers_is_terminal() {
+    let (release, hold_open) = tokio::sync::oneshot::channel();
     let (url, task) = raw_server(
         b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n",
-        Duration::from_millis(200),
+        Some(hold_open),
     )
     .await;
     let client = LangfuseClient::new("pk", "sk", &url, 3)
         .with_export_config(ExportConfig {
-            retry_budget: Duration::from_millis(100),
+            retry_budget: Duration::from_millis(500),
             ..Default::default()
         })
         .unwrap();
-    assert!(client
-        .ingest(vec![event()])
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("time budget"));
+    let payload = client
+        .encode_direct(vec![event()], client.export_config().max_request_bytes)
+        .unwrap();
+    let outcome = client
+        .send_payload(&payload, &mut super::MemoryCheckpoint::new())
+        .await;
+    let super::SendOutcome::Terminal { error, attempts } = outcome else {
+        panic!("a 200 response cannot be retried after a body timeout");
+    };
+    assert_eq!(attempts, 1);
+    assert!(error.to_string().contains("time budget"));
+    release.send(()).unwrap();
     task.await.unwrap();
 }

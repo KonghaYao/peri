@@ -120,10 +120,10 @@ fn input(id: MessageId, text: &str) -> MqInput {
     MqInput {
         id,
         kind: MessageKind::Prompt,
-        source: MessageSource::UserInput,
+        source: MessageSource::ChannelMessage,
         payload: PersistedPayload::Message(human(id, text)),
         policy: MessagePolicy::ensure_processing(),
-        original_draft: Some(text.to_owned()),
+        original_draft: None,
         plugin_selections: Vec::new(),
     }
 }
@@ -182,7 +182,8 @@ async fn history_rows(fixture: &Fixture, thread: &ThreadId) -> i64 {
         .unwrap()
 }
 
-/// 条件插入：第一次接纳，第二次复用原水位；不同内容与跨 thread 都是身份冲突。
+/// 条件插入：第一次接纳，第二次复用原水位；同 ID 身份冲突只对 prompt+user_input 严格，
+/// 其它来源按已移交/既有忽略。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
 async fn enqueue_is_conditional_and_conflicts_on_identity() {
@@ -206,9 +207,31 @@ async fn enqueue_is_conditional_and_conflicts_on_identity() {
     assert_eq!(again.entry.enqueued_at, first.entry.enqueued_at);
     assert_eq!(mq_rows(&fixture, &main).await, 1);
 
-    let conflict = fixture
+    let replay = fixture
         .data
         .mq_enqueue(&main, input(id, "different"))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.disposition,
+        MqEnqueueDisposition::Existing,
+        "非严格来源复用旧 ID 不按冲突丢失投递"
+    );
+
+    let strict_id = MessageId::new();
+    let strict = |text: &str| {
+        let mut message = input(strict_id, text);
+        message.source = MessageSource::UserInput;
+        message
+    };
+    fixture
+        .data
+        .mq_enqueue(&main, strict("same"))
+        .await
+        .unwrap();
+    let conflict = fixture
+        .data
+        .mq_enqueue(&main, strict("different"))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -226,6 +249,47 @@ async fn enqueue_is_conditional_and_conflicts_on_identity() {
         SessionResourceErrorKind::Conflict { .. }
     ));
     assert_eq!(mq_rows(&fixture, &other).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn plugin_selection_is_part_of_input_identity_before_and_after_handoff() {
+    use peri_acp_types::session::PluginSelection;
+
+    let fixture = fixture().await;
+    let thread = thread("mq-thread");
+    let store = &fixture.data;
+    let mut original = input(MessageId::new(), "same prompt");
+    original.source = MessageSource::UserInput;
+    original.plugin_selections = vec![PluginSelection::new("alpha")];
+    let mut changed = original.clone();
+    changed.plugin_selections = vec![PluginSelection::new("beta")];
+    let first = store.mq_enqueue(&thread, original.clone()).await.unwrap();
+    let pending = store.mq_enqueue(&thread, changed.clone()).await;
+    assert!(matches!(
+        pending.unwrap_err().kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    let received = store
+        .mq_receive(
+            &thread,
+            selection(&first.entry, MqReceiveDisposition::Commit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(received.items[0].status, MqReceiveStatus::Committed);
+    let retry = store.mq_enqueue(&thread, original).await.unwrap();
+    assert_eq!(retry.disposition, MqEnqueueDisposition::AlreadyHandedOff);
+    let error = store.mq_enqueue(&thread, changed).await.unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        SessionResourceErrorKind::Conflict { .. }
+    ));
+    assert!(store
+        .mq_query(&thread, MqFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// 移交的状态判定完全由批次影响行数给出：Committed / Missing / Suppressed。
@@ -350,11 +414,9 @@ async fn receive_conflict_keeps_history_and_drops_the_pending_row() {
     let fixture = fixture().await;
     let main = thread("mq-thread");
     let id = MessageId::new();
-    let entry = fixture
-        .data
-        .mq_enqueue(&main, input(id, "pending"))
-        .await
-        .unwrap();
+    let mut pending = input(id, "pending");
+    pending.source = MessageSource::UserInput;
+    let entry = fixture.data.mq_enqueue(&main, pending).await.unwrap();
     fixture
         .data
         .append_history(&main, &[PersistedPayload::Message(human(id, "history"))])
@@ -417,7 +479,14 @@ async fn cancel_deletes_by_watermark_and_reports_state() {
     let id = MessageId::new();
     fixture
         .data
-        .mq_enqueue(&main, input(id, "cancel me"))
+        .mq_enqueue(
+            &main,
+            MqInput {
+                source: MessageSource::UserInput,
+                original_draft: Some("cancel me".to_owned()),
+                ..input(id, "cancel me")
+            },
+        )
         .await
         .unwrap();
     let outcome = fixture.data.mq_cancel(&main, id).await.unwrap();
@@ -503,10 +572,10 @@ async fn query_clear_and_tree_deletion_follow_the_thread_scope() {
     assert_eq!(rows, 0);
 }
 
-/// 远端接纳 `EnsureProcessing` 消息同样维护工作意图：`idle → working`，不解除 `stopped`。
+/// 远端首次接纳合格输入，原执行已停止也不影响其资格。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_acceptance_promotes_idle_without_unlocking_stopped() {
+async fn remote_acceptance_grants_work_after_stop() {
     use peri_acp_types::thread::WorkState;
 
     let fixture = fixture().await;
@@ -539,8 +608,8 @@ async fn remote_acceptance_promotes_idle_without_unlocking_stopped() {
         .unwrap();
     assert_eq!(
         fixture.data.load_meta(&thread).await.unwrap().work_state,
-        WorkState::Stopped,
-        "EnsureProcessing 也不解除显式停止"
+        WorkState::Working,
+        "新的 EnsureProcessing 首次接纳时获得资格"
     );
 }
 
@@ -609,10 +678,12 @@ async fn remote_reaccepting_handed_off_message_keeps_idle() {
         WorkState::Idle
     );
 
-    // 稳定 ID（ACP v2 幂等键派生）下，同 ID 不同正文不是重试而是冲突。
+    // 稳定 ID（ACP v2 幂等键派生）下，prompt+user_input 同 ID 不同正文不是重试而是冲突。
+    let mut strict_replay = input(id, "edited after hand off");
+    strict_replay.source = MessageSource::UserInput;
     let changed = fixture
         .data
-        .mq_enqueue(&thread, input(id, "edited after hand off"))
+        .mq_enqueue(&thread, strict_replay)
         .await
         .unwrap_err();
     assert!(
@@ -687,16 +758,16 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
     let fixture = fixture().await;
     let thread = thread("mq-thread");
     let id = MessageId::new();
+    let mut original = input(id, "first");
+    original.source = MessageSource::UserInput;
+    let mut changed = original.clone();
+    changed.payload = PersistedPayload::Message(human(id, "different content"));
     fixture
         .data
         .set_work_state(&thread, WorkState::Idle)
         .await
         .unwrap();
-    fixture
-        .data
-        .mq_enqueue(&thread, input(id, "first"))
-        .await
-        .unwrap();
+    fixture.data.mq_enqueue(&thread, original).await.unwrap();
     fixture
         .data
         .set_work_state(&thread, WorkState::Idle)
@@ -704,11 +775,7 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
         .unwrap();
 
     assert!(
-        fixture
-            .data
-            .mq_enqueue(&thread, input(id, "different content"))
-            .await
-            .is_err(),
+        fixture.data.mq_enqueue(&thread, changed).await.is_err(),
         "同 ID 不同内容必须冲突"
     );
     assert_eq!(
@@ -718,10 +785,10 @@ async fn remote_conflicting_reacceptance_does_not_promote_work_state() {
     );
 }
 
-/// 同 ID 重试时存储侧文本可能被重新序列化；`same_payload` 判定为同一条时仍须提升。
+/// 同 ID 重试时存储侧文本可能被重新序列化；`same_payload` 判定为同一条时不重复提升。
 #[tokio::test]
 #[ignore = "requires PERI_TEST_POSTGRES_URL"]
-async fn remote_normalized_retry_promotes_work_intent() {
+async fn remote_normalized_retry_keeps_work_intent() {
     use peri_acp_types::thread::WorkState;
 
     let fixture = fixture().await;
@@ -757,8 +824,8 @@ async fn remote_normalized_retry_promotes_work_intent() {
     assert_eq!(again.disposition, MqEnqueueDisposition::Existing);
     assert_eq!(
         fixture.data.load_meta(&thread).await.unwrap().work_state,
-        WorkState::Working,
-        "same_payload 确认的同一条消息必须提升工作意图"
+        WorkState::Idle,
+        "相同消息不得重复授予执行资格"
     );
 }
 
@@ -828,3 +895,41 @@ async fn remote_promotion_failure_surfaces_and_same_id_retry_promotes() {
 
 #[path = "session_settlement_test.rs"]
 mod settlement_tests;
+
+#[tokio::test]
+#[ignore = "requires PERI_TEST_POSTGRES_URL"]
+async fn receive_filter_skips_unselected_drafts_before_limiting_the_page() {
+    let fixture = fixture().await;
+    let thread = thread("mq-thread");
+    let store = &fixture.data;
+    let selected = MessageId::new();
+    let event = MessageId::new();
+    for (id, source) in [
+        (MessageId::new(), MessageSource::UserInput),
+        (selected, MessageSource::UserInput),
+        (event, MessageSource::ChannelMessage),
+    ] {
+        let row = MqInput {
+            source,
+            ..input(id, "message")
+        };
+        store.mq_enqueue(&thread, row).await.unwrap();
+    }
+    for (selection, expected) in [(vec![], event), (vec![selected], selected)] {
+        let rows = store
+            .mq_query(
+                &thread,
+                MqFilter {
+                    selected_user_inputs: Some(selection),
+                    limit: Some(1),
+                    ..MqFilter::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, expected);
+    }
+    let rows = store.mq_query(&thread, MqFilter::default()).await.unwrap();
+    assert_eq!(rows.len(), 3);
+}

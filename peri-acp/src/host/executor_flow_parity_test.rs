@@ -74,7 +74,6 @@ fn make_parity_context(
         preload_skills: Vec::new(),
         plugin_skill_roots: Vec::new(),
         plugin_loaded: Vec::new(),
-        hook_groups: Vec::new(),
         session_start_source: None,
         mcp_skill_registry: None,
         command_registry: None,

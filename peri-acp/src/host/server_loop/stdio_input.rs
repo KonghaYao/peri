@@ -154,6 +154,8 @@ impl ServerLoop<'_> {
         }
 
         let (_, content) = crate::dispatch::extract_prompt_params(params)?;
+        // 适配器在入队后仅等待实际交付。已知不可执行时必须直接结算该 prompt。
+        crate::host::recovery::wiring::ensure_execution_allowed(cfg, sid)?;
         crate::host::workspace::reassert_expected(cfg, sid, None).await?;
         let enqueued = mailbox
             .enqueue(&EnqueueUserInputRequest {
@@ -369,8 +371,12 @@ async fn settle_failed_close(
 #[path = "stdio_input_test.rs"]
 mod tests;
 
-fn mailbox_error(error: impl std::fmt::Display) -> AcpError {
-    errors::invalid_params(error.to_string())
+fn mailbox_error(error: peri_agent::session::user_input_mailbox::UserInputQueueError) -> AcpError {
+    use peri_agent::session::user_input_mailbox::UserInputQueueError;
+    match &error {
+        UserInputQueueError::Unconfirmed(_) => errors::internal(error.to_string()),
+        _ => errors::invalid_params(error.to_string()),
+    }
 }
 
 /// A confirmed withdrawal means the dispatch failure did not insert anything.
@@ -379,6 +385,6 @@ fn dispatch_error(error: peri_agent::session::user_input_mailbox::UserInputQueue
     use peri_agent::session::user_input_mailbox::UserInputQueueError;
     match &error {
         UserInputQueueError::Store(_) => errors::internal(error.to_string()),
-        _ => errors::invalid_params(error.to_string()),
+        _ => mailbox_error(error),
     }
 }

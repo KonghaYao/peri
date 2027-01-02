@@ -24,7 +24,7 @@ use peri_acp_types::system_reminder::{
     ReminderCategory, ReminderDelivery, ReminderSeverity, TrustedSystemReminder,
 };
 use peri_acp_types::tasks::BgTaskKind;
-use peri_acp_types::workflow::{PhaseSummary, WorkflowTaskResult};
+use peri_acp_types::workflow::{workflow_notification_name, PhaseSummary, WorkflowTaskResult};
 use serde_json::json;
 use std::fmt::{self, Debug, Formatter};
 use tracing::debug;
@@ -294,6 +294,7 @@ impl AsyncRouter {
             _ => "failed",
         };
         // 不包裹 <system-reminder>：append_messages_to_transcript 统一包裹所有 Defer/Info
+        let workflow_name = workflow_notification_name(workflow_name);
         let notif_text = format!(
             "Workflow '{}' {status_word}. ({}ms, {} agents, {} tool calls)\n\
             {}Results saved to .claude/workflow-runs/{}/state.json",
@@ -301,7 +302,7 @@ impl AsyncRouter {
         );
         self.push_workflow_reminder(
             run_id,
-            workflow_name,
+            &workflow_name,
             status_word,
             status == "completed",
             notif_text,
@@ -327,13 +328,14 @@ impl AsyncRouter {
         duration_ms: u64,
         agent_count: usize,
         tool_calls_count: usize,
-    ) -> QueuedMessage {
+    ) -> Result<QueuedMessage, String> {
         let kind = match status {
             "completed" => "completed",
             "killed" => "cancelled",
             _ => "failed",
         };
-        let reminder = crate::session::producer_reminders::trusted_reminder(
+        let workflow_name = workflow_notification_name(workflow_name);
+        let reminder = crate::session::producer_reminders::try_trusted_reminder(
             ReminderCategory::Task,
             "workflow",
             kind,
@@ -353,14 +355,15 @@ impl AsyncRouter {
                 "agent_count": agent_count,
                 "tool_calls_count": tool_calls_count,
             }),
-        );
-        QueuedMessage::system_reminder_with_delivery_id(
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(QueuedMessage::system_reminder_with_delivery_id(
             MessageKind::Defer,
             MessageSource::WorkflowComplete,
             reminder,
             crate::agent::async_tasks::delivery::terminal_delivery_id(run_id, "terminal"),
         )
-        .with_policy(MessagePolicy::ensure_processing())
+        .with_policy(MessagePolicy::ensure_processing()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -387,7 +390,7 @@ impl AsyncRouter {
                 duration_ms,
                 agent_count,
                 tool_calls_count,
-            ),
+            )?,
         )
     }
 
@@ -414,7 +417,7 @@ impl AsyncRouter {
                 duration_ms,
                 agent_count,
                 tool_calls_count,
-            ))
+            )?)
             .await
             .map(|_| ())
             .map_err(|error| error.to_string())

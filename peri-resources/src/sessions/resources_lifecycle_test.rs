@@ -300,3 +300,47 @@ async fn test_recovery_after_failed_shutdown_allows_shutdown_to_finish() {
         .is_err());
     fixture.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn idempotent_mutation_rechecks_only_its_own_lost_acknowledgement() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = Fixture::new().await;
+    let id = "child-result".to_owned();
+    fixture.create(&id).await;
+    let gate = &fixture.facade.gate;
+    let calls = AtomicUsize::new(0);
+    let result = gate
+        .with_idempotent_mutation(&id, || async {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(SessionResourceError::persistence_uncertain(Some(
+                    id.clone(),
+                )))
+            } else {
+                Ok(1)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(result, 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let uncertain = gate
+        .with_idempotent_mutation(&id, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), _>(SessionResourceError::persistence_uncertain(Some(
+                id.clone(),
+            )))
+        })
+        .await
+        .unwrap_err();
+    assert!(uncertain.is_persistence_uncertain());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let blocked = gate
+        .with_idempotent_mutation(&id, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(blocked.is_persistence_uncertain());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}

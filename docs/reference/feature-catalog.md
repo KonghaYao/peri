@@ -25,7 +25,7 @@
 | F-CTRL-001 | L1 | 能力装配；MetaHarness 经 Middleware 控制 Harness | [契约](../design/04-middleware-system.md) |
 | F-CTRL-002 | L1 | 能力关闭；发现、解析、执行与注入同步收敛 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-003 | L1 | 派生控制；子链、fork、workflow 继承冻结事实 | [契约](../design/04-middleware-system.md) |
-| F-CTRL-004 | L2 | 中间件生命周期；执行 hooks 遵循链序 | [契约](../design/04-middleware-system.md) |
+| F-CTRL-004 | L2 | 中间件按链序执行六个内部 Hook | [契约](../design/04-middleware-system.md) |
 | F-CTRL-005 | L2 | 声明诊断；重复身份、未知依赖和冲突显式失败 | [契约](../design/04-middleware-system.md) |
 | F-CTRL-006 | L2 | 宿主注入；端口实现不成为第二能力权威 | [契约](../design/04-middleware-system.md) |
 | F-PROMPT-001 | L2 | 静态段落；只收集已装配能力声明 | [契约](../design/07-system-prompt.md) |
@@ -36,8 +36,8 @@
 | F-PROMPT-006 | L3 | Persona 与语言；基础文本来源独立可追踪 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-007 | L3 | 环境上下文；日期平台与 Git 信息按冻结契约注入 | [契约](../design/07-system-prompt.md) |
 | F-PROMPT-008 | L3 | TUI 会话指令；仅交互式 TUI 经 session/new 注入，CLI 不注入 | [契约](../design/07-system-prompt.md) |
-| F-COMPACT-001 | L2 | Micro compact；预算触发上下文投影压缩 | [契约](../design/18-context-compaction.md) |
-| F-COMPACT-002 | L2 | Full compact；摘要提交与原始历史分离 | [契约](../design/18-context-compaction.md) |
+| F-COMPACT-001 | L2 | 按预算触发整段前缀替换为 compact 信息并保留协议安全尾部 | [契约](../design/18-context-compaction.md) |
+| F-COMPACT-002 | L2 | 异步摘要原位发布，保留原始历史及受保护的输入 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-003 | L2 | 原文回查；压缩后可按引用读取原始内容 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-004 | L2 | 压缩失败；不提交半成品历史 | [契约](../design/18-context-compaction.md) |
 | F-COMPACT-005 | L2 | 工具配对修补；只改模型视图不重跑工具 | [契约](../design/18-context-compaction.md) |
@@ -200,7 +200,7 @@
 | F-APPS-001 | L3 | MCP Apps 附件；绑定可信记录与连接身份 | [契约](../design/25-mcp-app-relay.md) |
 | F-APPS-002 | L3 | MCP Apps relay；请求多路隔离不串应用 | [契约](../design/25-mcp-app-relay.md) |
 | F-APPS-003 | L3 | MCP Apps 清理；idle 与关闭释放连接资源 | [契约](../design/25-mcp-app-relay.md) |
-| F-EXT-011 | L3 | Hook 扩展；生命周期调用受装配控制 | [契约](../design/04-middleware-system.md) |
+| F-EXT-011 | L3 | 插件只通过原生声明提供能力，不装配外部 Hook | [契约](../design/04-middleware-system.md) |
 | F-EXT-012 | L3 | At mention；显式引用转换为请求上下文 | [契约](../design/07-system-prompt.md) |
 | F-EXT-013 | L3 | Goal 提醒；目标提示不另建执行控制面 | [契约](../design/08-system-reminder.md) |
 | F-EXT-014 | L3 | Todo 管理；任务清单不成为执行调度器 | [契约](../design/20-tool-system.md) |

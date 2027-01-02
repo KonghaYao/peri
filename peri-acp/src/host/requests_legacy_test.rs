@@ -356,7 +356,7 @@ async fn legacy_history_freezes_saved_workspace_configuration_and_plugins() {
     )
     .unwrap();
     crate::host::requests::tests::seed_plugin_ecc(tmp.path());
-    let skills = tmp.path().join(".claude/plugins/ecc/skills/legacy-skill");
+    let skills = tmp.path().join(".peri/plugins/ecc/skills/legacy-skill");
     std::fs::create_dir_all(&skills).unwrap();
     std::fs::write(
         skills.join("SKILL.md"),

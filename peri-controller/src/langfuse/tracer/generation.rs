@@ -201,34 +201,51 @@ impl GenerationTracker {
         })
     }
 
+    /// 取出不满足保留条件的活跃 generation（turn-end 兜底用）。
+    /// 保留项连同其 retry/completion 状态继续等待真实 `on_llm_end`。
+    pub(crate) fn take_active_except(
+        &mut self,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<AbandonedGeneration> {
+        let drained: Vec<(String, usize)> = self
+            .generation_data
+            .keys()
+            .filter(|(agent_id, _)| !keep(agent_id))
+            .cloned()
+            .collect();
+        let mut abandoned = Vec::with_capacity(drained.len());
+        for key in &drained {
+            let Some(cached) = self.generation_data.remove(key) else {
+                continue;
+            };
+            let retry_metadata = self
+                .retry_attempts
+                .remove(key)
+                .filter(|retries| !retries.is_empty())
+                .map(|retries| build_retry_metadata(&retries));
+            let terminal = self.pending_terminal.remove(key);
+            abandoned.push(AbandonedGeneration {
+                agent_id: key.0.clone(),
+                step: key.1,
+                gen_id: cached.gen_id,
+                start_time: cached.start_time,
+                completion_start_time: cached.completion_start_time,
+                input: cached.input,
+                retry_metadata,
+                terminal,
+            });
+        }
+        if !drained.is_empty() {
+            self.active_step = None;
+        }
+        let generation_data = &self.generation_data;
+        self.active_step_by_agent
+            .retain(|agent_id, step| generation_data.contains_key(&(agent_id.clone(), *step)));
+        abandoned
+    }
+
     pub(crate) fn take_all_active(&mut self) -> Vec<AbandonedGeneration> {
-        self.active_step = None;
-        self.active_step_by_agent.clear();
-        self.generation_data
-            .drain()
-            .map(|((agent_id, step), cached)| {
-                let retry_metadata = self
-                    .retry_attempts
-                    .remove(&(agent_id.clone(), step))
-                    .filter(|retries| !retries.is_empty())
-                    .map(|retries| build_retry_metadata(&retries));
-                let gen_id = cached.gen_id.clone();
-                let start_time = cached.start_time.clone();
-                let completion_start_time = cached.completion_start_time;
-                let input = cached.input;
-                let terminal = self.pending_terminal.remove(&(agent_id.clone(), step));
-                AbandonedGeneration {
-                    agent_id,
-                    step,
-                    gen_id,
-                    start_time,
-                    completion_start_time,
-                    input,
-                    retry_metadata,
-                    terminal,
-                }
-            })
-            .collect()
+        self.take_active_except(|_| false)
     }
 
     pub(crate) fn active_step(&self) -> Option<usize> {

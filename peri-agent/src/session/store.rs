@@ -77,10 +77,10 @@ pub struct FrozenContext {
     /// 语言偏好（None 表示自动检测）
     pub language: Option<Arc<str>>,
     /// MetaHarness 冻结状态（段落覆盖 + middleware 关闭集合；准入后按快照整体替换，
-    /// 仅 Full 提交后可刷新，SubAgent/fork 复用——见 `docs/design/03-meta-harness.md`「冻结与派生」）。
+    /// 仅异步摘要发布后可刷新，SubAgent/fork 复用——见 `docs/design/03-meta-harness.md`「冻结与派生」）。
     pub meta_harness: peri_acp_types::meta_harness::MetaHarnessState,
     /// Beta flag 冻结值（覆盖 id → 有效值 + 来源层；会话创建时从配置快照投影一次，
-    /// Full 刷新沿用原值，SubAgent/fork 复用——见 `docs/design/05-beta-flags.md`「消费契约」）。
+    /// 摘要发布后的刷新沿用原值，SubAgent/fork 复用——见 `docs/design/05-beta-flags.md`「消费契约」）。
     ///
     /// 装配面（工具池 / middleware）只消费它，不回读配置源；空投影 = 全部按 false。
     pub beta_flags: peri_acp_types::beta_flags::BetaFlags,

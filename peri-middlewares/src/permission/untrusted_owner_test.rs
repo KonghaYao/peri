@@ -9,7 +9,7 @@ use peri_agent::middleware::Middleware as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 
 use super::{
     async_trait, default_requires_approval, AgentError, AgentResult, ApprovalDecision,
@@ -48,13 +48,13 @@ impl UserInteractionBroker for PanickingBroker {
 
 /// 无归属的审批态：既不声明 session 身份，也不声明 turn 身份（子 agent 自建
 /// session 的真实形状）。
-fn state_without_owner() -> AgentState {
-    AgentState::new("/tmp")
+fn state_without_owner() -> TestAgentState {
+    TestAgentState::new("/tmp")
 }
 
 /// 有归属的审批态（正例对照）：真实 session + turn/attempt 事实。
-fn state_with_owner() -> AgentState {
-    AgentState::new("/tmp").with_turn_identity(
+fn state_with_owner() -> TestAgentState {
+    TestAgentState::new("/tmp").with_turn_identity(
         "session-test",
         peri_acp_types::session::ExecutionBinding {
             turn_id: peri_acp_types::session::TurnId::new(),
@@ -87,7 +87,10 @@ async fn single_approval_without_trusted_owner_is_rejected_without_broker_intera
     let mw = PermissionMiddleware::new(broker.clone(), default_requires_approval);
     let mut state = state_without_owner();
 
-    let result = mw.before_tool(&mut state, &call("c1", "Write")).await;
+    let result = mw
+        .before_tools_batch(&mut state, std::slice::from_ref(&call("c1", "Write")))
+        .await
+        .remove(0);
 
     assert_untrusted_rejection(&result);
     assert_eq!(broker.calls(), 0, "无归属不得产生 broker 交互");

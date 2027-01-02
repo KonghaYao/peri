@@ -22,6 +22,36 @@ fn make_context() -> StageContext {
     StageContext::new(turn, session.transcript(), session.queue().clone())
 }
 
+#[test]
+fn unavailable_reminder_flags_treat_reminder_as_active() {
+    use peri_acp_types::session_resources::{SessionResourceError, SessionResourceErrorKind};
+    use peri_acp_types::store::MessageFlags;
+    let id = crate::messages::MessageId::new();
+    let missing: Result<std::collections::HashMap<_, MessageFlags>, SessionResourceError> =
+        Ok(Default::default());
+    assert!(super::already_present_mirror(&missing, id));
+    let Ok(mut excluded) = missing else {
+        unreachable!();
+    };
+    excluded.insert(
+        id,
+        MessageFlags {
+            excluded: true,
+            ..Default::default()
+        },
+    );
+    assert!(!super::already_present_mirror(&Ok(excluded), id));
+    let error = Err(SessionResourceError::new(
+        SessionResourceErrorKind::Unavailable {
+            detail: "flags unavailable".into(),
+        },
+    ));
+    assert!(
+        super::already_present_mirror(&error, id),
+        "flags query failure must mirror instead of dropping the reminder"
+    );
+}
+
 /// 与生产同形：MQ 绑定真实资源与 thread，transcript 也绑定同一份持久化。
 fn make_bound_context(bound: &TestSession) -> StageContext {
     let cwd: Arc<str> = Arc::from("/tmp/test");
@@ -121,16 +151,16 @@ async fn mcp_info_stays_out_of_protected_view_when_restoring_a_queued_terminal()
     .expect("receive persisted notifications");
     assert_eq!(output.consumed_count, 2);
     assert_eq!(output.process_message_ids, vec![terminal_id]);
-    let protected = context.session.async_result_mailbox.protected_snapshot();
+    let protected = context.session.transcript.read().compact_protected_ids();
     let transcript = context.session.transcript.read();
     assert_eq!(transcript.active_payloads().len(), 2);
     let view = context
         .model_view
-        .view_with_protected(&transcript, &Default::default(), &protected)
+        .view(&transcript, &Default::default())
         .expect("render restored results for Reason");
     assert_eq!(view.len(), 1, "TUI diagnostic must not reach the model");
     assert_eq!(view[0].id(), terminal_id);
-    assert_eq!(protected.ids(), vec![terminal_id]);
+    assert_eq!(protected, std::collections::HashSet::from([terminal_id]));
 }
 
 #[tokio::test]
@@ -187,7 +217,7 @@ async fn stable_terminal_delivery_id_is_recorded_once_across_receive_runs() {
     let conflicting = TrustedSystemReminderFactory::for_producer()
         .construct(conflicting)
         .expect("the construct fixture result is required for this assertion");
-    let outcome = queue
+    let replay = queue
         .enqueue(QueuedMessage::system_reminder_with_delivery_id(
             MessageKind::Defer,
             MessageSource::McpNotification,
@@ -195,18 +225,29 @@ async fn stable_terminal_delivery_id_is_recorded_once_across_receive_runs() {
             delivery_id,
         ))
         .await
-        .expect("the enqueue fixture result is required for this assertion");
+        .expect("非严格来源已接纳结果的正文变化按既有忽略");
     assert_eq!(
-        outcome.disposition,
+        replay.disposition,
         MqEnqueueDisposition::AlreadyHandedOff,
-        "已移交的稳定 ID 不接纳替换正文，也不制造新的处理轮次"
+        "已移交结果不再入队"
     );
+    assert!(queue.is_empty_sync());
     crate::agent::stages::receive::run_receive(ReceiveInput {
         context: context.clone(),
     })
     .await
     .expect("the run receive fixture result is required for this assertion");
-    assert_eq!(context.session.transcript.read().active_payloads().len(), 1);
+    {
+        let transcript = context.session.transcript.read();
+        let active = transcript.active_payloads();
+        assert_eq!(active.len(), 1);
+        match &active[0] {
+            peri_acp_types::store::PersistedPayload::SystemReminder { reminder, .. } => {
+                assert_eq!(reminder.as_reminder().body, "completed", "保留首次结果");
+            }
+            other => panic!("unexpected payload {other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -426,7 +467,7 @@ async fn committed_delivery_missing_from_hot_state_is_restored_without_reemittin
     })
     .await
     .expect("the run receive fixture result is required for this assertion");
-    assert_eq!(output.wake_up_count, 1, "已提交提醒仍驱动一次模型调用");
+    assert_eq!(output.wake_up_count, 0, "补装既有提醒不授予新激活资格");
     assert!(
         context.session.transcript.read().get(delivery_id).is_some(),
         "仍有效的已提交提醒必须补装回热态"
@@ -538,7 +579,7 @@ async fn excluded_committed_delivery_is_neither_restored_nor_reemitted() {
     })
     .await
     .expect("the run receive fixture result is required for this assertion");
-    assert_eq!(output.wake_up_count, 1, "已提交交付仍被消费一次");
+    assert_eq!(output.wake_up_count, 0, "排除的历史不能获得新激活资格");
     assert!(
         context.session.transcript.read().get(delivery_id).is_none(),
         "已排除的已提交交付不得回灌热态"

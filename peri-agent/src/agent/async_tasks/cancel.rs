@@ -41,9 +41,12 @@ impl BackgroundTaskRegistry {
             ));
         }
         if let Some(task) = tasks.remove(task_id) {
+            // Recovered children have a live inbox and a cooperative Kill
+            // handle. Their final MQ delivery can still need a retry.
             let needs_cleanup = task.kind == BgTaskKind::Shell
                 || (task.kind == BgTaskKind::Agent
-                    && matches!(task.cancel_handle, BgCancelHandle::Abort(_)));
+                    && (task.agent_inbox.is_some()
+                        || matches!(task.cancel_handle, BgCancelHandle::Abort(_))));
             if needs_cleanup {
                 self.cancelled_tasks_waiting_cleanup
                     .lock()
@@ -63,6 +66,16 @@ impl BackgroundTaskRegistry {
             }
             match task.cancel_handle {
                 BgCancelHandle::Abort(mut handle) => {
+                    let receipt = self.registrations.lock().get(task_id).cloned();
+                    // A lost producer cannot wake the Turn. Keep unresolved
+                    // cleanup evidence and any separately owned retry.
+                    let producer_lost = move || {
+                        if let Some(receipt) = receipt {
+                            receipt
+                                .expects_delivery
+                                .store(false, std::sync::atomic::Ordering::Release);
+                        }
+                    };
                     // S3.2：先触发工具层取消链——任务在下一个响应 cancel 的 await 点
                     // （reason LLM 调用 / 工具执行 / idle 等待）退出，走完整收尾
                     // （SubagentStopped / deregister / thread status / stop hooks）。
@@ -97,6 +110,7 @@ impl BackgroundTaskRegistry {
                                     }
                                 };
                                 if let Err(error) = joined {
+                                    producer_lost();
                                     if !error.is_cancelled() {
                                         warn!(
                                             task_id = %task_id_owned,
@@ -111,6 +125,7 @@ impl BackgroundTaskRegistry {
                             // 无 tokio runtime 上下文（防御；生产调用点均在 async 上下文）：
                             // 无法异步等待，直接 abort 兜底。
                             handle.abort();
+                            producer_lost();
                             warn!(
                                 task_id = %task_id,
                                 "bg task cancel: no tokio runtime for graceful wait, aborted task"

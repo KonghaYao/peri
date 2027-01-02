@@ -364,7 +364,7 @@ async fn required_tool_resolves_through_server_namespace_into_direct_view() {
 
     let mw = fixture.middleware();
     let mut probe = StartupProbe::default();
-    Middleware::before_react_start(&mw, &mut probe)
+    peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect("ready 后闸门必须放行");
     assert_eq!(probe.stage_calls, 1, "一次准入只提交一个候选");
@@ -447,7 +447,7 @@ async fn required_tool_matching_uses_original_name_not_effective_name() {
 
         let mw = fixture.middleware();
         let mut probe = StartupProbe::default();
-        let error = Middleware::before_react_start(&mw, &mut probe)
+        let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
             .await
             .expect_err("非原始工具名不得解析");
         assert!(
@@ -499,7 +499,7 @@ async fn required_tool_does_not_resolve_across_server_namespaces() {
 
     let mw = fixture.middleware();
     let mut probe = StartupProbe::default();
-    let error = Middleware::before_react_start(&mw, &mut probe)
+    let error = peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&mw, &mut probe)
         .await
         .expect_err("跨 server namespace 不得命中");
     assert!(

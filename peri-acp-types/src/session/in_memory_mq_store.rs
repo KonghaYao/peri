@@ -141,10 +141,12 @@ impl ThreadMqStore for InMemoryMqStore {
             if row.thread_id != *thread_id {
                 return Err(conflict("message id already belongs to another thread"));
             }
+            let strict =
+                input.kind == MessageKind::Prompt && input.source == MessageSource::UserInput;
             let same = row.entry.kind == input.kind
                 && row.entry.source == input.source
                 && row.entry.policy == input.policy
-                && row.payload_json == payload_json
+                && (!strict || row.payload_json == payload_json)
                 && row.entry.original_draft == input.original_draft;
             if !same {
                 return Err(conflict(
@@ -188,6 +190,7 @@ impl ThreadMqStore for InMemoryMqStore {
             .rows
             .iter()
             .filter(|row| row.thread_id == *thread_id)
+            .filter(|row| filter.includes_input(&row.entry.source, row.entry.id))
             .map(|row| row.entry.clone())
             .collect::<Vec<_>>();
         entries.sort_by_key(MqEntry::watermark);
@@ -336,7 +339,9 @@ impl ThreadMqStore for InMemoryMqStore {
                 MqReceiveDisposition::Suppress => MqReceiveStatus::Suppressed,
                 MqReceiveDisposition::Commit => match state.history.get(&item.entry.id) {
                     Some(history) if history.thread_id == *thread_id => {
-                        if history.payload_json == payload_json {
+                        let strict = item.entry.kind == MessageKind::Prompt
+                            && item.entry.source == MessageSource::UserInput;
+                        if !strict || history.payload_json == payload_json {
                             MqReceiveStatus::AlreadyPresent
                         } else {
                             MqReceiveStatus::Conflict
@@ -402,9 +407,6 @@ fn filter_entries(entries: impl IntoIterator<Item = MqEntry>, filter: &MqFilter)
     let limit = filter.limit.unwrap_or(usize::MAX);
     let mut selected = Vec::new();
     for entry in entries {
-        if filter.user_input_only && entry.source != MessageSource::UserInput {
-            continue;
-        }
         if !filter.sources.is_empty() && !filter.sources.contains(&entry.source) {
             continue;
         }

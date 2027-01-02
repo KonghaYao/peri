@@ -179,7 +179,7 @@ async fn workflow_forwarder_join_error_maps_to_dead_failure() {
 
 // ─── M4：workflow 请求时贡献（生产 bridge 接线） ────────────────────────────
 
-/// 贡献在 `before_agent` 之后填充（内部可变），模拟 Skills / ToolSearch 的
+/// 贡献在 `before_input` 之后填充（内部可变），模拟 Skills / ToolSearch 的
 /// 真实时序：bridge 必须在每个 ModelRequest 读取当前值。
 #[derive(Default)]
 struct LateContributionMiddleware {
@@ -266,7 +266,7 @@ impl WorkflowCaptureModel {
 }
 
 /// M4 验收：workflow bridge 的 base system 冻结，动态贡献在**请求时**读取
-/// （`before_agent` 之后）；组合走统一权威（空行分隔、恰一次）。
+/// （`before_input` 之后）；组合走统一权威（空行分隔、恰一次）。
 #[tokio::test]
 async fn workflow_bridge_reads_contributions_at_request_time() {
     let contribution = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -288,14 +288,14 @@ async fn workflow_bridge_reads_contributions_at_request_time() {
         "workflow-session",
     );
 
-    // 1) before_agent 之前：只有 base（不提前拍贡献快照，也不产生空段）。
+    // 1) before_input 之前：只有 base（不提前拍贡献快照，也不产生空段）。
     bridge
         .generate_reasoning(&[crate::messages::BaseMessage::human("hi")], &[], None)
         .await
         .expect("the generate reasoning fixture result is required for this assertion");
     assert_eq!(model.last_system(), "BASE_SYSTEM");
 
-    // 2) before_agent 填贡献后：同一个 bridge 的下一个请求带当前贡献。
+    // 2) before_input 填贡献后：同一个 bridge 的下一个请求带当前贡献。
     *contribution
         .lock()
         .expect("contribution lock mutex must remain unpoisoned throughout the test") =

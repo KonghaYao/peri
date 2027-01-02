@@ -174,20 +174,19 @@ fn the_sandbox_opt_in_accepts_a_private_literal_or_a_dns_name() {
 }
 
 #[test]
-fn an_opted_in_sandbox_service_still_rejects_unspecified_and_public_literals() {
-    for (value, expected) in [
-        ("http://0.0.0.0:8081", "unspecified address"),
-        ("http://[::]:8081", "unspecified address"),
-        ("http://8.8.8.8:8081", "public address"),
-        ("http://192.0.2.1:8081", "public address"),
-        ("http://224.0.0.1:8081", "multicast address"),
-        ("http://[2001:db8::1]:8081", "public address"),
+fn an_opted_in_sandbox_service_accepts_unspecified_and_public_literals() {
+    for value in [
+        "http://0.0.0.0:8081",
+        "http://[::]:8081",
+        "http://8.8.8.8:8081",
+        "http://192.0.2.1:8081",
+        "http://224.0.0.1:8081",
+        "http://[2001:db8::1]:8081",
     ] {
-        let error = sandbox_url(value, true).expect_err(value);
-        let message = error.to_string();
-        assert!(message.contains(expected), "{value}: {message}");
-        assert!(message.contains(SANDBOX_BASE_URL_ENV), "{value}: {message}");
-        assert!(message.contains(value), "{value}: {message}");
+        let url = sandbox_url(value, true).unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert_eq!(url.as_str(), format!("{value}/"), "{value}");
+        let error = sandbox_url(value, false).expect_err(value);
+        assert!(error.to_string().contains("loopback"), "{value}: {error}");
     }
 }
 

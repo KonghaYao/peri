@@ -1,6 +1,6 @@
 //! 交互归属（[`TrustedInteractionOwner`]）的铸造规则——**单一权威**。
 //!
-//! 审批（`PermissionMiddleware` / HookMiddleware 的 `ask`）与提问
+//! 审批（`PermissionMiddleware`）与提问
 //! （`AskUserTool`）都要在调用 broker 前给出「谁在问」。归属只能从真实执行
 //! 事实铸造：
 //!

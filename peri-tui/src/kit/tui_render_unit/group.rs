@@ -47,6 +47,8 @@ pub struct TuiSystemNote {
     pub level: TuiNoteLevel,
     /// 内容哈希——rebuild 时用于检测是否需重新渲染
     pub content_hash: u64,
+    /// 是否作为独立行展示：不折进正文空档过程组（压缩状态/完成提示等本地状态行）。
+    pub standalone: bool,
 }
 
 tui_impl_partial_eq!(TuiSystemNote: text, level);

@@ -179,6 +179,18 @@ fn build_publication_snapshot(state: &mut BridgeState) -> (im::Vector<TuiRenderU
     }
 
     let (mut items, history_prefix) = decorated_history(&items, &state.folded_history);
+    if items
+        .iter()
+        .any(super::super::compact::is_hidden_compacting_note)
+    {
+        // Dismissed compacting rows keep their slot for ledger alignment but are
+        // not part of the rendered snapshot.
+        items = items
+            .iter()
+            .filter(|unit| !super::super::compact::is_hidden_compacting_note(unit))
+            .cloned()
+            .collect();
+    }
     let visual_active_start = items.len();
     join_into(&mut items, active);
     insert_turn_dividers(&mut items, visual_active_start, history_prefix.has_prompt);
@@ -570,7 +582,7 @@ pub(super) fn is_body_unit(
         TuiRenderUnit::TuiAssistantBubble(bubble) => {
             vm.has_assistant_text() || bubble.reasoning.is_none()
         }
-        TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error,
+        TuiRenderUnit::TuiSystemNote(note) => note.level == TuiNoteLevel::Error || note.standalone,
         TuiRenderUnit::TuiSystemReminder(reminder) => {
             reminder.required
                 || reminder.severity >= peri_acp_types::system_reminder::ReminderSeverity::Warning

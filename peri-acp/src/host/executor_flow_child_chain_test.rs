@@ -4,7 +4,7 @@
 //! （`child_chain_assembler` → `SubagentChainAssemblerImpl` +
 //! `build_subagent_middlewares`：AgentsMd→Skills→[SkillPreload]→Todo→[ToolSearch]）
 //! 与真实 durable 子会话，捕获子 Agent 的最终 `ModelRequest`，覆盖 H1
-//! （`before_agent` 之后的真实贡献到达请求）与 H2（按子链真实装配的能力声明）。
+//! （`before_reason_catalog` 之后的真实贡献到达请求）与 H2（按子链真实装配的能力声明）。
 //! **不使用**空链或合成中间件替身。
 
 use crate::host::executor_flow_tests::dynamic_tests;
@@ -224,8 +224,6 @@ mod captured {
             task_manager: Some(Arc::new(peri_agent::agent::async_tasks::TaskManager::new())),
             on_bg_complete: None,
             langfuse_bridge: None,
-            on_subagent_start: None,
-            on_subagent_stop: None,
             register_runtime: None,
             deregister_runtime: None,
             parent_agent_id: None,
@@ -555,8 +553,6 @@ mod captured {
                 task_manager: Some(Arc::clone(&spawn_manager)),
                 on_bg_complete: None,
                 langfuse_bridge: None,
-                on_subagent_start: None,
-                on_subagent_stop: None,
                 register_runtime: None,
                 deregister_runtime: None,
                 parent_agent_id: None,
@@ -631,8 +627,6 @@ mod captured {
                 task_manager: Some(Arc::clone(&resume_manager)),
                 on_bg_complete: None,
                 langfuse_bridge: None,
-                on_subagent_start: None,
-                on_subagent_stop: None,
                 register_runtime: None,
                 deregister_runtime: None,
                 parent_agent_id: None,
@@ -770,8 +764,6 @@ mod captured {
                 task_manager: Some(Arc::clone(&spawn_manager)),
                 on_bg_complete: None,
                 langfuse_bridge: None,
-                on_subagent_start: None,
-                on_subagent_stop: None,
                 register_runtime: None,
                 deregister_runtime: None,
                 parent_agent_id: None,
@@ -849,8 +841,6 @@ mod captured {
                 task_manager: Some(Arc::clone(&resume_manager)),
                 on_bg_complete: None,
                 langfuse_bridge: None,
-                on_subagent_start: None,
-                on_subagent_stop: None,
                 register_runtime: None,
                 deregister_runtime: None,
                 parent_agent_id: None,

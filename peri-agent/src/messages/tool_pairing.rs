@@ -35,6 +35,32 @@ fn ensure_cached_call(
     Ok(())
 }
 
+/// Read the same inline calls in canonical history and in the model projection.
+/// The derived tool_calls cache may be empty or only partially populated.
+pub(crate) fn inline_tool_calls(
+    content: &MessageContent,
+) -> impl Iterator<Item = AgentResult<(&str, &str, &serde_json::Value)>> {
+    let (typed, raw): (&[ContentBlock], &[serde_json::Value]) = match content {
+        MessageContent::Blocks(blocks) => (blocks, &[]),
+        MessageContent::Raw(blocks) => (&[], blocks),
+        MessageContent::Text(_) => (&[], &[]),
+    };
+    let typed = typed.iter().filter_map(ContentBlock::as_tool_use).map(Ok);
+    let raw = raw
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .map(|block| {
+            let id = block["id"]
+                .as_str()
+                .ok_or_else(|| invalid("tool_use lacks ID"))?;
+            let name = block["name"]
+                .as_str()
+                .ok_or_else(|| invalid("tool_use lacks name"))?;
+            Ok((id, name, &block["input"]))
+        });
+    typed.chain(raw)
+}
+
 fn repair(mut messages: Vec<BaseMessage>) -> AgentResult<Vec<BaseMessage>> {
     let mut calls = HashMap::new();
     let mut results = HashMap::new();
@@ -49,34 +75,12 @@ fn repair(mut messages: Vec<BaseMessage>) -> AgentResult<Vec<BaseMessage>> {
         } = message
         {
             let mut content_call_ids = HashSet::new();
-            match content {
-                MessageContent::Blocks(blocks) => {
-                    for block in blocks {
-                        if let ContentBlock::ToolUse { id, name, input } = block {
-                            if !content_call_ids.insert(id.as_str()) {
-                                return Err(invalid(format!("duplicate tool_use block {id}")));
-                            }
-                            ensure_cached_call(tool_calls, id, name, input)?;
-                        }
-                    }
+            for block in inline_tool_calls(content) {
+                let (id, name, input) = block?;
+                if !content_call_ids.insert(id) {
+                    return Err(invalid(format!("duplicate tool_use block {id}")));
                 }
-                MessageContent::Raw(blocks) => {
-                    for block in blocks {
-                        if block["type"] == "tool_use" {
-                            let id = block["id"]
-                                .as_str()
-                                .ok_or_else(|| invalid("tool_use lacks ID"))?;
-                            let name = block["name"]
-                                .as_str()
-                                .ok_or_else(|| invalid("tool_use lacks name"))?;
-                            if !content_call_ids.insert(id) {
-                                return Err(invalid(format!("duplicate tool_use block {id}")));
-                            }
-                            ensure_cached_call(tool_calls, id, name, &block["input"])?;
-                        }
-                    }
-                }
-                MessageContent::Text(_) => {}
+                ensure_cached_call(tool_calls, id, name, input)?;
             }
             for call in tool_calls {
                 if call.id.is_empty() || calls.insert(call.id.clone(), index).is_some() {

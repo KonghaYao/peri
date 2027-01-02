@@ -38,9 +38,9 @@ pub fn resolve_skill_roots(
 ) -> Vec<SkillRoot> {
     let mut roots = Vec::new();
 
-    // 1. User（主目录经 plugin::claude_home 解析，HOME 优先的唯一权威）
+    // 1. 用户技能根沿用独立路径，插件安装目录不改变用户技能发现。
     roots.push(SkillRoot {
-        path: crate::plugin::claude_home().join("skills"),
+        path: crate::plugin::user_home().join(".claude/skills"),
         source: SkillSource::User,
         plugin_name: None,
     });

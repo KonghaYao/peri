@@ -194,6 +194,7 @@ pub async fn run_kit_fullscreen(
     {
         let cfg = app.services.peri_config.read();
         crate::i18n::init(cfg.config.language.as_deref());
+        crate::i18n::bind_ui_language();
         // 加载配置中的主题（默认 peri-dark）
         let theme_name = atoms::TUI_CONFIG_HANDLE
             .get()
@@ -800,23 +801,13 @@ fn build_snapshot_source(
     app: &crate::app::App,
     client: Option<crate::acp_client::AcpTuiClient>,
 ) -> SnapshotSource {
-    use crate::kit::atoms::{HookSummary, PluginSummary, ProviderSummary};
+    use crate::kit::atoms::{PluginSummary, ProviderSummary};
 
     let s = &app.services;
 
-    // H1b/c: 从 plugin_data 一次性派生 hooks/plugins 静态列表
-    let (hooks, plugins) = match &s.plugin_data {
+    // H1b/c: 从 plugin_data 一次性派生 plugins 静态列表
+    let plugins = match &s.plugin_data {
         Some(pd) => {
-            let hooks: Vec<HookSummary> = pd
-                .all_hooks
-                .iter()
-                .map(|h| HookSummary {
-                    event: format!("{:?}", h.event).to_lowercase(),
-                    plugin_name: h.plugin_name.clone(),
-                    command: format!("{:?}", h.hook).chars().take(120).collect(),
-                    matcher: h.matcher.clone(),
-                })
-                .collect();
             let plugins: Vec<PluginSummary> = pd
                 .plugins
                 .iter()
@@ -838,9 +829,9 @@ fn build_snapshot_source(
                     load_error: None,
                 })
                 .collect();
-            (hooks, plugins)
+            plugins
         }
-        None => (Vec::new(), Vec::new()),
+        None => Vec::new(),
     };
 
     // H1f: 从 peri_config 派生 providers
@@ -883,7 +874,6 @@ fn build_snapshot_source(
         peri_config: s.peri_config.clone(),
         permission_mode: s.permission_mode.clone(),
         resource_monitor: Arc::new(Mutex::new(ProcessResourceMonitor::new())),
-        hooks,
         plugins,
         providers,
     }

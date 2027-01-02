@@ -22,9 +22,9 @@
 | `MODEL_TYPE` | 与 `MODEL_PROVIDER` 同时设置；值为 `fable`、`opus`、`sonnet` 或 `haiku` 档位，从所选 provider 的 models 映射选模型（`fable` 映射缺失时沿用该 provider 的 `opus`）；该档位无模型时配置不可用。未设置这一对时沿用 active profile。 | 同上 |
 | `PERI_MODEL_TRANSPORT_PROXY` | 与 `PERI_REPLAY_RUN` 同时设置；将模型 HTTP 传输显式路由到指定 HTTP(S) origin，仅允许根路径，不允许 URL 凭据、query 或 fragment。保留原 provider endpoint、model、profile、credential identity、请求体与认证流程。显式路由存在时自动会话命名照常发起，模型调用携带 `purpose="session_title"`，由回放侧按该 purpose 提供确定性响应（不消费录制 cassette）；`session/rename` 与已有标题优先的行为不变。缺省不改传输；缺一、空值或非法配置使 TUI/print/stdio ACP 启动失败，不回落直连。 | `peri-acp/src/provider/transport_route.rs`；TUI/print/stdio 部署入口捕获后随 host 注入模型工厂 |
 | `PERI_REPLAY_RUN` | 显式录放运行的关联标识，与代理地址配对；非空白且最多 256 bytes。它不决定代理的 record/replay 模式，也不绕过认证。回放测试须使用隔离配置和明确的合成凭据。会话创建、恢复与模型切换继承所属 host 的路由值，不在执行期重读环境。 | 同上 |
-| `DISABLE_COMPACT` | **存在即生效**：关闭自动 compact，且把 micro compact 阈值设为 `1.0`；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
-| `DISABLE_AUTO_COMPACT` | **存在即生效**：关闭自动 compact；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
-| `COMPACT_THRESHOLD` | 覆盖自动 compact 阈值；只接受 `0.0` 到 `1.0` 的有限可解析数字，非法值保留配置值。 | `peri-acp-types/src/compact.rs` |
+| `DISABLE_COMPACT` | **存在即生效**：关闭 Async Compact；`0` 也会触发。 | `peri-acp-types/src/compact.rs` |
+| `DISABLE_AUTO_COMPACT` | **存在即生效**：关闭 Async Compact；`0` 也会触发。变量名沿用既有命名以兼容外部脚本。 | `peri-acp-types/src/compact.rs` |
+| `COMPACT_THRESHOLD` | 覆盖 Async Compact 触发阈值（默认 `0.65`）；只接受 `0.0` 到 `1.0` 的有限可解析数字，超过硬顶 `0.95` 按 `0.95` 执行；非法值保留配置值。 | `peri-acp-types/src/compact.rs` |
 
 Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行链只消费装配结果。
 
@@ -68,7 +68,7 @@ Compact 的环境变量在宿主装配时覆盖 `config.compact`；Agent 执行�
 
 ## Langfuse 与日志
 
-Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环境值覆盖同名 settings 值。旧键（`LANGFUSE_PUBLIC_KEY`…`LANGFUSE_USER_ID`）数值解析失败时保留 settings 或默认值，不报错；新键（`LANGFUSE_SPOOL_ENABLED` 起的 spool/预算键）逐键选择胜出来源（env > `langfuse.*` settings > default），胜出值非法即返回结构化配置错误、且不发布新配置快照（不回退默认），不接受旧 `PERI_` 别名：布尔键只接受 `true/false/1/0/on/off`，压缩键只接受 `gzip/none`，整数键只接受非零十进制（零、负数、浮点、溢出、空白均拒绝）。跨键约束（input/payload 阈值与读写块不超 `LANGFUSE_MEMORY_BUDGET_BYTES`，并发槽与时限非零）在 langfuse-client 构造期校验；队列等容量的最终运行约束还由 Controller/Client 执行。`LANGFUSE_METADATA` 与 `LANGFUSE_TAGS` 只有环境变量入口，settings 不提供同名键；两者非空才写入 trace，未采样错误轮次的合成 trace 优先保留 Peri 内部字段（`synthetic_error`/`error_class`/`error_schema_version`），配置同键不覆盖。
+Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环境值覆盖同名 settings 值。旧键（`LANGFUSE_PUBLIC_KEY`…`LANGFUSE_USER_ID`）数值解析失败时保留 settings 或默认值，不报错；新键（`LANGFUSE_SPOOL_ENABLED` 起的 spool/预算键）逐键选择胜出来源（env > `langfuse.*` settings > default），胜出值非法时记录含键名/来源/静态原因的结构化 warn（不回显原值）并使该键回退默认值，其余键与配置快照继续发布，不接受旧 `PERI_` 别名：布尔键只接受 `true/false/1/0/on/off`，压缩键只接受 `gzip/none`，整数键只接受非零十进制（零、负数、浮点、溢出、空白均拒绝）。跨键约束（input/payload 阈值与读写块不超 `LANGFUSE_MEMORY_BUDGET_BYTES`，并发槽与时限非零）在 langfuse-client 构造期校验；队列等容量的最终运行约束还由 Controller/Client 执行。`LANGFUSE_METADATA` 与 `LANGFUSE_TAGS` 只有环境变量入口，settings 不提供同名键；两者非空才写入 trace，未采样错误轮次的合成 trace 优先保留 Peri 内部字段（`synthetic_error`/`error_class`/`error_schema_version`），配置同键不覆盖。
 
 | 变量 | 控制什么；有效值与缺省行为 | 消费入口 |
 | --- | --- | --- |
@@ -85,7 +85,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `LANGFUSE_BATCH_MAX_QUEUE_BYTES` | 整个队列的字节预算；缺省 16 MiB。 | 同上 |
 | `LANGFUSE_BATCH_FLUSH_INTERVAL` | 批次定时发送间隔（秒）；缺省 10。 | 同上 |
 | `LANGFUSE_USER_ID` | 自定义观测 user 维度；缺省无。 | 同上 |
-| `LANGFUSE_METADATA` | trace 级自定义 metadata；JSON 对象文本，原样进入 `TraceBody.metadata`，Peri 不解释键或值。非法 JSON 或非对象时返回 `LangfuseConfigError::Invalid`（来源 Environment）并拒绝整份快照，错误只报键名与原因、不回显原值；缺省无。 | `peri-config/src/observability/langfuse_config.rs` |
+| `LANGFUSE_METADATA` | trace 级自定义 metadata；JSON 对象文本，原样进入 `TraceBody.metadata`，Peri 不解释键或值。非法 JSON 或非对象时该键回退空 metadata，记录含键名/来源/原因的结构化 warn 且不回显原值，不使快照失败；缺省无。 | `peri-config/src/observability/langfuse_config.rs` |
 | `LANGFUSE_TAGS` | trace 级自定义 tags；逗号分隔文本，逐段去空白并丢弃空段，每个元素一个 tag；空串、全空白或全逗号得到空列表；缺省无。 | 同上 |
 | `LANGFUSE_SPOOL_ENABLED` | 磁盘暂存开关；`true`/`false`/`1`/`0`/`on`/`off`（去空白、不分大小写），settings 侧须为 JSON bool；缺省 `true`。`false` 时不构造 native spool：不扫描/恢复/清理旧暂存、不新建磁盘文件，只走有界内存路径。 | `peri-config/src/observability_spool.rs` |
 | `LANGFUSE_COMPRESSION` | 上报正文内容编码；`gzip` 或 `none`（去空白、不分大小写），缺省 `gzip`；`none` 保持未压缩 OTLP 字节。 | `peri-config/src/observability_spool.rs` |
@@ -128,7 +128,7 @@ Langfuse 只有 public key 和 secret key **都存在**时才启用。以下环�
 | `PERI_SWARM_BUN_TOKEN` | 外层 Bearer，非空且无空白；Sandbox v1 服务要求此值，名字与网关共享（历史遗留名称）。Worker 环境剔除此值。 | `peri-sandbox-service/src/auth.rs`、`peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SWARM_SANDBOX_BASE_URL` | Swarm 访问 Sandbox v1 的唯一地址；设置后必须同时提供 Bearer（`PERI_SWARM_BUN_TOKEN` 或 `PERI_SWARM_SANDBOX_BEARER_ENV` 指定的变量）。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
 | `PERI_SWARM_SANDBOX_BEARER_ENV` | 变量名（非 token）；与 `PERI_SWARM_BUN_TOKEN` 互斥。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
-| `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 默认关；允许非 loopback 沙箱地址仍需显式端口、`http`，并拒绝 `0.0.0.0`、`::` 与公网字面地址。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
+| `PERI_SWARM_SANDBOX_ALLOW_NON_LOOPBACK` | 默认关；显式开启后允许非 loopback 沙箱地址（包括 `0.0.0.0`、`::` 与公网/保留/组播字面地址），仍需显式端口、`http`、无 userinfo/query/fragment，非 loopback 仍需外层 Bearer token；默认只接受 loopback；Rivet/engine 端点仍拒绝 unspecified/公网字面地址。 | `peri-swarm/src/bootstrap.rs`、`peri-swarm/src/config.rs` |
 | `PERI_SANDBOX_NODES_FILE` | 主控的 YAML 节点清单。每项包含 `id`、herdr-compose 转到本机的回环 `endpoint` 和凭据所在的 `token_env`（无 SSH 字段）。 | `peri-sandbox-service/src/v1/cluster.rs`、`deploy/peri-sandbox-herdr/` |
 | `PERI_SANDBOX_NODE_ID` | 执行服务的节点名，内容匹配主控清单，随本地 SQLite 根持久登记。 | `peri-sandbox-service/src/v1/mod.rs` |
 | `PERI_SANDBOX_PUBLIC_BASE_URL` | `mcp_url` 使用的 HTTP(S) origin。缺省取服务监听地址。Swarm 配置的 Sandbox 地址须一致。 | `peri-sandbox-service/src/main.rs` |

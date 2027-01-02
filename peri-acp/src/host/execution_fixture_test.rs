@@ -92,7 +92,6 @@ pub(in crate::host) fn initialize_runtime(
             session_id: ctx.session_id.clone(),
             queue,
             tasks: Arc::new(peri_agent::agent::async_tasks::TaskManager::new()),
-            idle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             _directory: directory,
         }));
     }
@@ -113,7 +112,6 @@ struct MockSessionAccess {
     session_id: String,
     queue: MessageQueue,
     tasks: Arc<dyn peri_acp_types::tasks::TaskManager>,
-    idle: Arc<std::sync::atomic::AtomicBool>,
     _directory: Option<Arc<tempfile::TempDir>>,
 }
 
@@ -124,9 +122,6 @@ impl SessionAccessPort for MockSessionAccess {
     fn session_inbox(&self, session_id: &str) -> Option<Arc<SessionInbox>> {
         (session_id == self.session_id)
             .then(|| Arc::new(SessionInbox::new(Arc::new(self.queue.clone()))))
-    }
-    fn idle_suspended_flag(&self, session_id: &str) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        (session_id == self.session_id).then(|| self.idle.clone())
     }
     fn task_manager(
         &self,
@@ -152,7 +147,6 @@ impl SessionAccessPort for MockSessionAccess {
     ) -> Option<peri_acp_types::frozen::DeregisterRuntimeFn> {
         None
     }
-    fn cancel_cascade_children(&self, _session_id: &str) {}
     fn cron_bridge_for(&self, _session_id: &str) -> bool {
         false
     }

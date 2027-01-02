@@ -10,7 +10,6 @@ use super::EffectiveToolErrorCode;
 use super::GatedTool;
 use super::McpClientPool;
 use super::McpMiddleware;
-use super::Middleware;
 use super::Ordering;
 use super::StartupProbe;
 use super::SystemMcpManifest;
@@ -178,9 +177,10 @@ async fn builtin_instance_cancellation_maps_to_interrupted() {
     let mut probe = StartupProbe::default();
 
     let started_at = std::time::Instant::now();
-    let error = Middleware::before_react_start(&middleware, &mut probe)
-        .await
-        .expect_err("取消必须中断本次启动");
+    let error =
+        peri_agent::middleware::capabilities::SystemMcp::ensure_ready(&middleware, &mut probe)
+            .await
+            .expect_err("取消必须中断本次启动");
     let elapsed = started_at.elapsed();
 
     assert!(

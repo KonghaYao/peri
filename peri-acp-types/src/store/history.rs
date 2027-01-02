@@ -11,7 +11,6 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::context_archive;
-use crate::context_archive::ARCHIVE_CHUNK_BYTES;
 pub use crate::history_projection::rewind_projection_updates;
 
 use crate::messages::{BaseMessage, MessageId};
@@ -46,9 +45,10 @@ impl ForkedHistory {
     /// 有效视图：已排除条目不在其中（与 `ActiveSessionSnapshot::payloads` 同一规则）。
     ///
     /// 复制结果本身保留完整 canonical 历史；只有发布到内存会话状态的那份集合
-    /// 取有效视图，否则 Full Compact 释放的正文会随 fork 回到执行上下文。
+    /// 取有效视图，否则异步压缩释放的正文会随 fork 回到执行上下文。
     pub fn active_payloads(&self) -> Vec<PersistedPayload> {
-        self.payloads
+        let mut active: Vec<_> = self
+            .payloads
             .iter()
             .filter(|payload| {
                 !self
@@ -57,7 +57,9 @@ impl ForkedHistory {
                     .is_some_and(|flags| flags.excluded)
             })
             .cloned()
-            .collect()
+            .collect();
+        restore_compact_order_read(&mut active, &self.flags, PersistedPayload::id);
+        active
     }
 }
 
@@ -98,8 +100,23 @@ pub fn remap_fork_history(
         id_map.insert(source_id, forked.id());
         payloads.push(forked);
     }
+    // A fork reissues source IDs but preserves the consumed body versions.
+    // Only retain evidence for sources actually inherited by the fork.
+    for payload in &mut payloads {
+        if let PersistedPayload::Message(crate::messages::BaseMessage::Ai { used_inputs, .. }) =
+            payload
+        {
+            used_inputs.retain_mut(|(source, _)| match id_map.get(source) {
+                Some(forked) => {
+                    *source = *forked;
+                    true
+                }
+                None => false,
+            });
+        }
+    }
     let remapped_payloads: HashMap<_, _> = payloads.iter().map(|p| (p.id(), p.clone())).collect();
-    let flags = source_payloads
+    let flags: HashMap<MessageId, MessageFlags> = source_payloads
         .iter()
         .filter_map(|source| {
             let source_id = source.id();
@@ -115,7 +132,8 @@ pub fn remap_fork_history(
 }
 
 /// Reissuing target identities must not make corrupt or unknown source archives valid.
-/// Check original IDs and bytes before allocating IDs or recalculating target digests.
+/// 只做结构校验；成员字节与摘要由加载边界（fork snapshot 加载）唯一验证，避免对已恢复
+/// 归档成员再次重序列化与哈希。
 fn validate_fork_archive_sources(
     payloads: &[PersistedPayload],
     flags: &HashMap<MessageId, MessageFlags>,
@@ -144,25 +162,13 @@ fn validate_fork_archive_sources(
             return Err(invalid());
         }
         for member in &catalog.members {
-            let payload = sources.get(&member.message_id).ok_or_else(invalid)?;
-            let canonical = super::serialize_persisted_payload(payload).map_err(|_| invalid())?;
-            let bytes = canonical.as_bytes();
-            if member.canonical_bytes != bytes.len() as u64
-                || member.content_digest != context_archive::content_digest(bytes)
-                || !member
-                    .chunk_digests
-                    .iter()
-                    .zip(bytes.chunks(ARCHIVE_CHUNK_BYTES))
-                    .all(|(expected, chunk)| *expected == context_archive::content_digest(chunk))
-            {
-                return Err(invalid());
-            }
+            sources.get(&member.message_id).ok_or_else(invalid)?;
         }
     }
     Ok(())
 }
 
-/// 投影 flag 规则：设置 directive 的同时标记 `truncated`（Micro compact 语义）。
+/// 设置旧版渲染指令时同时标记 truncated。摘要位置元数据不触发截断。
 ///
 /// 保留 `excluded` 等既有标记：投影与排除是两个独立事实，不互相清除。
 pub fn flags_with_projection(
@@ -226,7 +232,7 @@ pub fn rewind_keep_len(ids: &[MessageId], boundary: RewindBoundary) -> Result<us
 
 /// rewind 有效视图重建的条目视图：id、flags 与「是否 System 角色消息」。
 ///
-/// System 不参与排除（Full Compact 明确跳过它们），因此判定 excluded 段时也跳过。
+/// System 不参与排除，判定旧版 excluded 前缀时也跳过。
 pub type RewindFlagEntry = (MessageId, MessageFlags, bool);
 
 /// rewind 后必须清零 `excluded` 的条目 id（按历史顺序）。
@@ -238,17 +244,15 @@ pub type RewindFlagEntry = (MessageId, MessageFlags, bool);
 ///
 /// # 依据：每条排除的取代关系
 ///
-/// Full Compact 每次提交都排除「当时所有未被排除的 own 非 System 条目」，再在尾部追加一条
-/// 不被排除的摘要（见 `compact_v2/full.rs`），并在同一批里给每条被排除的条目写下**取代它的
-/// 那条摘要 id**（`MessageFlags::superseded_by()`）。本次 rewind 保留前缀之后，一条排除
+/// 压缩提交时在尾部追加摘要，同时给选段中每条被排除的消息记录
+/// **取代它的摘要 ID**（`MessageFlags::superseded_by()`）。本次 rewind 保留前缀之后，一条排除
 /// 是否仍有依据只取决于**它的那条摘要是否还在保留前缀里**：
 ///
 /// - 摘要仍在 ⇒ 排除依旧有依据：被取代的原文不进有效视图。
 /// - 摘要已被本次 rewind 删掉 ⇒ 依据消失：清零该条的 `excluded`，原文重新有效。
 ///
-/// 这个判定逐条成立，因此两次以上 Full 之后回退到排除段内部时，**早先批次**的排除会连同
-/// 它自己的摘要一起保留下来，不会出现「旧摘要与其覆盖的原文同时有效」的重复覆盖
-/// （A19「无原文／摘要重复覆盖」）。
+/// 多次压缩按各自的摘要 ID 独立判定。即使后提交的摘要覆盖更早的原文，也只
+/// 撤销依据消失的排除，避免同一段原文和摘要同时生效（A19）。
 ///
 /// # 未记录取代关系的历史行（保守回退）
 ///
@@ -387,6 +391,44 @@ fn remap_projection_references(
                         id: entry.message_id,
                     })?;
         }
+        if let Some(range) = projection.compact_range.take() {
+            let mut range = *range;
+            range.prior_receipts = range
+                .prior_receipts
+                .into_iter()
+                .filter_map(|(source, version)| {
+                    id_map.get(&source).map(|mapped| (*mapped, version))
+                })
+                .collect();
+            let mut valid = true;
+            if let Some((first, last)) = range.source.as_mut() {
+                match (id_map.get(first), id_map.get(last)) {
+                    (Some(mapped_first), Some(mapped_last)) => {
+                        *first = *mapped_first;
+                        *last = *mapped_last;
+                    }
+                    _ => valid = false,
+                }
+            }
+            if valid {
+                if let Some(after) = range.after.as_mut() {
+                    if let Some(mapped) = id_map.get(after) {
+                        *after = *mapped;
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            if valid {
+                projection.compact_range = Some(Box::new(range));
+            } else {
+                // 读取/fork 路径隔离问题摘要：剥离失效前驱元数据，按 canonical 顺序保留正文。
+                tracing::warn!(
+                    summary = ?target_message_id,
+                    "quarantining compact summary with invalid predecessor metadata during fork"
+                );
+            }
+        }
         if let Some(summary) = projection.superseded_by.as_mut() {
             *summary = *id_map
                 .get(summary)
@@ -440,6 +482,66 @@ pub fn appended_payloads(messages: &[BaseMessage]) -> Vec<PersistedPayload> {
         .iter()
         .map(|message| PersistedPayload::Message(message.clone()))
         .collect()
+}
+
+/// Restore the logical order in an active view. Canonical history remains in
+/// append order so rewind can undo the publication without losing its sources.
+/// A predecessor may itself be a previously published summary.
+pub fn restore_compact_order<T>(
+    entries: &mut [T],
+    flags: &HashMap<MessageId, MessageFlags>,
+    id: impl Fn(&T) -> MessageId,
+) -> Result<(), HistoryError> {
+    let mut children = HashMap::new();
+    for entry in entries.iter() {
+        let key = id(entry);
+        if let Some(range) = flags
+            .get(&key)
+            .and_then(|f| f.projection.as_ref())
+            .and_then(|p| p.compact_range.as_ref())
+        {
+            if children.insert(range.after, key).is_some() {
+                return Err(HistoryError::InvalidArchive { id: key });
+            }
+        }
+    }
+    if children.is_empty() {
+        return Ok(());
+    }
+    let mut ordered = HashMap::with_capacity(entries.len());
+    let mut previous = None;
+    for key in entries.iter().map(|entry| Some(id(entry))).chain([None]) {
+        while let Some(child) = children.remove(&previous) {
+            ordered.insert(child, ordered.len());
+            previous = Some(child);
+        }
+        let Some(key) = key else { break };
+        if !flags
+            .get(&key)
+            .and_then(|f| f.projection.as_ref())
+            .is_some_and(|p| p.compact_range.is_some())
+        {
+            ordered.insert(key, ordered.len());
+            previous = Some(key);
+        }
+    }
+    if let Some(&id) = children.values().next() {
+        return Err(HistoryError::InvalidArchive { id });
+    }
+    entries.sort_by_key(|entry| ordered[&id(entry)]);
+    Ok(())
+}
+
+/// 读取路径容错：元数据异常（前驱缺失、重复或成环）时保留 canonical 顺序并告警，
+/// 不让个别坏摘要令整段历史不可读。写入路径仍使用 [`restore_compact_order`] 强校验。
+pub fn restore_compact_order_read<T>(
+    entries: &mut [T],
+    flags: &HashMap<MessageId, MessageFlags>,
+    id: impl Fn(&T) -> MessageId,
+) {
+    if let Err(error) = restore_compact_order(entries, flags, &id) {
+        tracing::warn!(%error, "invalid compact summary order; keeping canonical order");
+    }
 }
 
 #[cfg(test)]

@@ -598,26 +598,43 @@ async fn cancel_without_active_turn_persists_stopped() {
     );
 }
 
-/// 用户 Stop 的受影响对象包含 cascade child：父子一起落 `stopped`。
 #[tokio::test]
-async fn cancel_persists_stopped_for_cascade_children() {
+async fn cancel_persists_stopped_only_for_the_current_loop() {
     let harness = RecoveryHarness::new().await;
     let thread_id = harness.thread_id.clone();
     let child = "cascade-child".to_owned();
     harness.add_child(&thread_id, &child, &thread_id).await;
+    let independent = "independent-child".to_owned();
     harness
-        .cfg
-        .session_manager
-        .get_session_mut(&thread_id)
-        .expect("session runtime")
-        .active_agents
-        .insert(
-            child.clone(),
-            peri_acp_types::session::AgentRuntime::new(
-                child.clone(),
-                peri_acp_types::thread::CancelPolicy::Cascade,
-            ),
-        );
+        .add_child(&thread_id, &independent, &thread_id)
+        .await;
+    harness.set_working(&child).await;
+    harness.set_working(&independent).await;
+    let token = tokio_util::sync::CancellationToken::new();
+    harness
+        .sessions
+        .lock()
+        .await
+        .get_mut(&thread_id)
+        .unwrap()
+        .cancel_token = Some(token.clone());
+    {
+        use peri_acp_types::thread::CancelPolicy;
+        let mut parent = harness
+            .cfg
+            .session_manager
+            .get_session_mut(&thread_id)
+            .unwrap();
+        for (id, policy) in [
+            (&child, CancelPolicy::Cascade),
+            (&independent, CancelPolicy::Independent),
+        ] {
+            parent.active_agents.insert(
+                id.clone(),
+                peri_acp_types::session::AgentRuntime::new(id.clone(), policy),
+            );
+        }
+    }
 
     push_notification(
         &harness,
@@ -632,8 +649,14 @@ async fn cancel_persists_stopped_for_cascade_children() {
     );
     assert_eq!(
         stored_work_state(&harness, &child).await,
-        WorkState::Stopped,
-        "应受取消影响的 child 不得保留自动续跑资格"
+        WorkState::Working,
+        "级联策略只用于显式取消任务或关闭会话"
+    );
+    assert!(token.is_cancelled());
+    assert_eq!(
+        stored_work_state(&harness, &independent).await,
+        WorkState::Working,
+        "当前 Loop 的 Stop 不影响独立任务"
     );
 }
 
@@ -660,4 +683,62 @@ async fn settle_after_stop_keeps_stopped() {
         stored_work_state(&harness, &thread_id).await,
         WorkState::Stopped
     );
+}
+
+#[tokio::test]
+async fn delayed_input_reclaim_does_not_block_another_sessions_stop() {
+    use peri_acp_types::session::{EnqueueUserInputRequest, MessageQueue, SessionInbox};
+    use peri_agent::session::user_input_mailbox::UserInputMailbox;
+    use tokio_util::sync::CancellationToken;
+
+    let mut harness = RecoveryHarness::new().await;
+    let first = harness.thread_id.clone();
+    harness.create_session().await;
+    let second = harness.thread_id.clone();
+    let cancel = CancellationToken::new();
+    harness
+        .sessions
+        .lock()
+        .await
+        .get_mut(&second)
+        .unwrap()
+        .cancel_token = Some(cancel.clone());
+
+    let queue = MessageQueue::new();
+    let mailbox = UserInputMailbox::new(
+        first.clone(),
+        Arc::new(SessionInbox::new(Arc::new(queue.clone()))),
+        Arc::new(|_| {}),
+    );
+    mailbox
+        .enqueue(&EnqueueUserInputRequest {
+            session_id: first.clone(),
+            generation: mailbox.generation().to_owned(),
+            command_id: "before-stop".into(),
+            input_id: uuid::Uuid::now_v7().to_string(),
+            content: "pending".into(),
+            original_draft: "pending".into(),
+            plugin_selections: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert!(mailbox.reserve_run().is_some());
+    harness
+        .cfg
+        .session_manager
+        .get_session_mut(&first)
+        .unwrap()
+        .user_input_mailbox = Some(mailbox);
+
+    let (entered, release) = queue.gate_next_query();
+    for id in [first, second] {
+        push_notification(&harness, "session/cancel", json!({"sessionId": id}));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run_server_loop(&harness), async { entered.await.unwrap() });
+    })
+    .await
+    .expect("the second notification must run while the first MQ read is blocked");
+    assert!(cancel.is_cancelled());
+    release.send(()).unwrap();
 }

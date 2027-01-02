@@ -60,6 +60,51 @@ async fn new_cancel_fixture() -> (
     (tmp, cfg, states, sid)
 }
 
+#[tokio::test]
+async fn cancelled_shell_retains_host_until_cleanup_delivery_finishes() {
+    let (_tmp, cfg, states, sid) = new_cancel_fixture().await;
+    let manager = cfg
+        .session_manager
+        .get_session(&sid)
+        .unwrap()
+        .task_manager
+        .clone();
+    let snapshot = || {
+        crate::host::requests::session_lifecycle::handle_bg_tasks(
+            &json!({"sessionId": sid}),
+            &cfg,
+            &states,
+        )
+        .unwrap()
+    };
+    let ticket = manager
+        .register(peri_acp_types::tasks::BgTaskRegistration {
+            task_id: "shell".into(),
+            kind: BgTaskKind::Shell,
+            summary: "cancelled shell".into(),
+            pid: None,
+            kill: Some(Box::new(|| {})),
+        })
+        .unwrap();
+    manager.cancel_async(ticket.task_id()).await.unwrap();
+    let cancelled = snapshot();
+    assert_eq!(cancelled["unsettled"], 0);
+    assert_eq!(cancelled["retained"], true);
+    manager.confirm_external_execution_stopped(&ticket);
+    assert_eq!(snapshot()["retained"], true);
+    manager.finalize_bg_shell(
+        None,
+        ticket,
+        "cancelled shell".into(),
+        false,
+        "cancelled".into(),
+        0,
+        false,
+        None,
+    );
+    assert_eq!(snapshot()["retained"], false);
+}
+
 /// A cancel that never resolves must still produce a bounded ACP failure, and
 /// the task must stay unsettled (no fabricated terminal state).
 #[tokio::test]

@@ -78,7 +78,7 @@ pub fn find_marketplace_json(dir: &Path) -> Option<PathBuf> {
     if root.exists() {
         return Some(root);
     }
-    let subdir = dir.join(".claude-plugin").join("marketplace.json");
+    let subdir = dir.join(".peri-plugin").join("marketplace.json");
     if subdir.exists() {
         return Some(subdir);
     }

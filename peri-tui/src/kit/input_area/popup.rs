@@ -104,7 +104,7 @@ pub(super) fn build_slash_items() -> Vec<SlashCompletionItem> {
             // 变换），继承主条目 kind/description/fullname/args。选中时
             // handle_slash_selection 先走 resolve_ui_command——ui 域别名
             // （history/his/resume → threads）直接本地打开面板；core 域别名
-            // （cls/reset/compress/undo）落输入框交 ACP 注册表 alias 索引解析。
+            // （cls/reset/undo）落输入框交 ACP 注册表解析。
             for alias in aliases {
                 let a = alias.to_lowercase();
                 out.push(SlashCompletionItem {

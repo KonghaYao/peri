@@ -309,6 +309,20 @@ fn test_subagent_stopped_no_session_update() {
 }
 
 #[test]
+fn test_compact_scheduled_no_session_update() {
+    assert_no_session_update(
+        &ExecutorEvent::CompactScheduled {
+            attempt_id: "turn_1".into(),
+            agent_id: "agent_1".into(),
+            step: 0,
+            strategy: CompactStrategy::Async,
+            trigger: CompactTrigger::Auto,
+        },
+        "CompactScheduled",
+    );
+}
+
+#[test]
 fn test_compact_started_no_session_update() {
     assert_no_session_update(
         &ExecutorEvent::CompactStarted {
@@ -323,6 +337,17 @@ fn test_compact_started_no_session_update() {
 }
 
 #[test]
+fn test_compact_ended_no_session_update() {
+    assert_no_session_update(
+        &ExecutorEvent::CompactEnded {
+            strategy: CompactStrategy::Async,
+            outcome: peri_acp_types::compact::CompactOutcome::Interrupted,
+        },
+        "CompactEnded",
+    );
+}
+
+#[test]
 fn test_compact_completed_no_session_update() {
     // CompactCompleted 是私有事件，不产生标准 SessionUpdate。
     assert_no_session_update(
@@ -333,6 +358,7 @@ fn test_compact_completed_no_session_update() {
             strategy: CompactStrategy::Micro,
             affected_count: 2,
             estimated_tokens_saved: 128,
+            estimated_tokens_after: 0,
             files: vec![],
             skills: vec![],
         },

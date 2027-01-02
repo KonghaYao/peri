@@ -68,17 +68,10 @@ pub(in crate::host) async fn run_prompt_with_outcome(
     let notifications =
         host::execution::ExecutionNotifications::from_params(&mut params, wire_origin)?;
     let session_id = host::extract_session_id(&params, "").to_owned();
-    let attempt_activation = match deployment.session_manager.get_session(&session_id) {
-        Some(runtime) => {
-            let activation = Arc::clone(&runtime.activation);
-            let queue = runtime.v2_message_queue.clone();
-            let result_watermark = runtime.async_result_mailbox.admission_watermark();
-            drop(runtime);
-            let watermark = queue.admission_watermark().await.unwrap_or(None);
-            Some((activation, watermark, result_watermark))
-        }
-        None => None,
-    };
+    let attempt_activation = deployment
+        .session_manager
+        .get_session(&session_id)
+        .map(|runtime| Arc::clone(&runtime.activation));
     let result = crate::host::prompt::prompt_turn::run_prompt_attempt(
         params,
         sessions,
@@ -94,9 +87,8 @@ pub(in crate::host) async fn run_prompt_with_outcome(
     )
     .await;
     if result.is_err() {
-        if let Some((activation, watermark, result_watermark)) = &attempt_activation {
-            activation.record_failed_attempt(watermark.clone());
-            activation.record_failed_result_watermark(*result_watermark);
+        if let Some(activation) = &attempt_activation {
+            activation.record_failed_attempt();
         }
         if notifications
             .finish_early(

@@ -7,6 +7,7 @@ use peri_acp_types::messages::MessageContent;
 use peri_acp_types::messages::MessageId;
 use peri_acp_types::session::UserInputState;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::window::PendingDeliveryNotification;
 use crate::session::user_input_mailbox::window::DELIVERY_JOURNAL_CAPACITY;
 use crate::session::user_input_mailbox::UserInputMailbox;
@@ -111,60 +112,58 @@ impl UserInputMailbox {
         delivered
     }
 
-    /// 仍存在于 MQ 的 Dispatching 记录恢复 Queued；已移交的不恢复。
-    pub(super) async fn reclaim(&self) {
-        let ids = {
-            let state = self.state.lock();
-            if !state.valid {
-                return;
+    /// 收回发送许可与释放执行身份必须同锁。MQ 查询失败也不能让旧选择搭上下次执行。
+    pub(super) fn revoke_selections(
+        &self,
+        state: &mut crate::session::user_input_mailbox::MailboxState,
+        preserved: &[String],
+    ) -> Option<u64> {
+        let mut revoked = Vec::new();
+        for record in &mut state.records {
+            if record.state == UserInputState::Dispatching && !preserved.contains(&record.input_id)
+            {
+                if record.live_dispatch() {
+                    record.admission = InputAdmission::Revoked {
+                        resume_prompt: record.admission == InputAdmission::Prompt,
+                    };
+                }
+                record.handed_off = false;
+                record.boundary_attempt = None;
+                let id = uuid::Uuid::parse_str(&record.input_id).expect("validated input id");
+                revoked.push(MessageId::from(id));
             }
-            let ids: Vec<String> = state
-                .records
-                .iter()
-                .filter(|record| record.state == UserInputState::Dispatching)
-                .map(|record| record.input_id.clone())
-                .collect();
-            ids
-        };
-        if ids.is_empty() {
-            return;
         }
+        if revoked.is_empty() {
+            return None;
+        }
+        state.retain_dispatching();
+        self.inbox.queue().withdraw_send_inputs(&revoked);
+        state.revision += 1;
+        Some(state.next_seq)
+    }
+
+    /// 只恢复仍在 MQ 的原选择。缺失或查询失败时保留记录，等待 Receive、显式重发或快照对账。
+    pub(super) async fn reclaim(&self, boundary: u64) {
         let existing: HashSet<String> = match self.query_user_inputs().await {
             Ok(entries) => entries
                 .iter()
                 .map(|entry| entry.id.as_uuid().to_string())
                 .collect(),
             Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "user input reclaim: MQ query failed; keeping dispatching runtime state"
-                );
+                tracing::warn!(%error, "user input reclaim: MQ query failed after revoking selection");
                 return;
             }
         };
-        let mut reclaimed = Vec::new();
         {
             let mut state = self.state.lock();
+            if !state.valid {
+                return;
+            }
             let mut changed = false;
             for record in &mut state.records {
-                if record.state == UserInputState::Dispatching
-                    && existing.contains(&record.input_id)
-                {
-                    record.state = UserInputState::Queued;
-                    record.handed_off = false;
-                    reclaimed.push(record.input_id.clone());
-                    changed = true;
+                if record.seq < boundary && existing.contains(&record.input_id) {
+                    changed |= record.confirm_pending();
                 }
-            }
-            state.ready.retain(|id| !reclaimed.contains(id));
-            if !reclaimed.is_empty() {
-                // 与复位同一临界区撤回：并发的 dispatch 在复位之后才提交的接纳
-                // 不能被这次撤回删掉，复位之前的接纳也不会残留成「已挑选」。
-                let reclaimed_ids: Vec<MessageId> = reclaimed
-                    .iter()
-                    .filter_map(|id| uuid::Uuid::parse_str(id).ok().map(MessageId::from))
-                    .collect();
-                self.inbox.queue().withdraw_send_inputs(&reclaimed_ids);
             }
             if changed {
                 state.revision += 1;

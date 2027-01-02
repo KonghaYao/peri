@@ -1,6 +1,6 @@
 use peri_acp_types::builtin_mcp;
 use peri_acp_types::builtin_mcp::BUILTIN_MCP_INSTANCES;
-use peri_agent::agent::state::AgentState;
+use peri_agent::agent::state::TestAgentState;
 use peri_agent::messages::BaseMessage;
 use peri_agent::middleware::r#trait::Middleware;
 use peri_agent::session;
@@ -10,7 +10,6 @@ use super::AgentCapability;
 use super::Arc;
 use super::BaseTool;
 use super::InvalidModelTier;
-use super::RwLock;
 use super::SubAgentMiddleware;
 use peri_agent::middleware::PromptSectionZone;
 use peri_mcp_core::agent_definition;
@@ -89,7 +88,7 @@ fn test_build_tool_returns_subagent_tool() {
 }
 
 #[tokio::test]
-async fn test_before_agent_no_longer_injects_summary() {
+async fn test_before_reason_catalog_no_longer_injects_summary() {
     use tempfile;
     let dir = tempfile::tempdir().unwrap();
     let agents_dir = dir.path().join(".claude").join("agents");
@@ -110,21 +109,21 @@ async fn test_before_agent_no_longer_injects_summary() {
             )
         }),
     );
-    let mut state = AgentState::new(dir.path().to_str().unwrap());
-    <SubAgentMiddleware as Middleware>::before_agent(&m, &mut state)
+    let mut state = TestAgentState::new(dir.path().to_str().unwrap());
+    <SubAgentMiddleware as Middleware>::before_reason_catalog(&m, &mut state)
         .await
         .unwrap();
 
-    // Agent list has been migrated to system prompt placeholder injection, before_agent no longer prepends messages
+    // Agent list has been migrated to system prompt placeholder injection, before_reason_catalog no longer prepends messages
     assert_eq!(
         state.messages().len(),
         0,
-        "before_agent should not inject agent summary messages"
+        "before_reason_catalog should not inject agent summary messages"
     );
 }
 
 #[tokio::test]
-async fn test_before_agent_no_agents_no_op() {
+async fn test_before_reason_catalog_no_agents_no_op() {
     let m = SubAgentMiddleware::new(
         vec![],
         None,
@@ -135,69 +134,11 @@ async fn test_before_agent_no_agents_no_op() {
             )
         }),
     );
-    let mut state = AgentState::new("/nonexistent");
-    <SubAgentMiddleware as Middleware>::before_agent(&m, &mut state)
+    let mut state = TestAgentState::new("/nonexistent");
+    <SubAgentMiddleware as Middleware>::before_reason_catalog(&m, &mut state)
         .await
         .unwrap();
     assert_eq!(state.messages().len(), 0);
-}
-
-/// Verify before_agent snapshots messages to shared parent_messages
-#[tokio::test]
-async fn test_before_agent_snapshots_messages() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
-    let m = SubAgentMiddleware::new(
-        vec![],
-        None,
-        Arc::new(|_: Option<&str>| {
-            crate::subagent::test_support::fixture_source(
-                std::sync::Arc::new(EchoLLM),
-                "fixture-scripted",
-            )
-        }),
-    )
-    .with_parent_messages(Arc::clone(&parent_messages));
-
-    let mut state = AgentState::new("/tmp");
-    state.add_message(BaseMessage::human("Hello"));
-    state.add_message(BaseMessage::ai("Hi"));
-
-    <SubAgentMiddleware as Middleware>::before_agent(&m, &mut state)
-        .await
-        .unwrap();
-
-    let snapshot = parent_messages.read();
-    assert_eq!(
-        snapshot.len(),
-        2,
-        "parent_messages should contain 2 snapshot messages"
-    );
-    assert_eq!(snapshot[0].content(), "Hello");
-    assert_eq!(snapshot[1].content(), "Hi");
-}
-
-/// Verify build_tool passes parent_messages to SubAgentTool
-#[test]
-fn test_build_tool_receives_parent_messages() {
-    let parent_messages: Arc<RwLock<Vec<BaseMessage>>> = Arc::new(RwLock::new(Vec::new()));
-
-    let m = SubAgentMiddleware::new(
-        vec![],
-        None,
-        Arc::new(|_: Option<&str>| {
-            crate::subagent::test_support::fixture_source(
-                std::sync::Arc::new(EchoLLM),
-                "fixture-scripted",
-            )
-        }),
-    )
-    .with_parent_messages(Arc::clone(&parent_messages));
-
-    let tool = m.build_tool("/tmp");
-    // SubAgentTool with parent_messages set should handle fork: true without error
-    // (the test verifies the field is passed through; functional test is in tool.rs)
-    assert_eq!(tool.name(), "Agent");
 }
 
 /// 回归测试（issue 2026-08-06-e2e-bg-task-area-entry-missing）：
@@ -774,6 +715,22 @@ fn subagent_section_declaration_shape() {
         content.contains("a loader suggestion may contain only an ID")
             && content.contains("verify the loaded definition before choosing parallelism"),
         "缺少 metadata 时必须验证定义或保守执行"
+    );
+    assert!(
+        content.contains("Do not pass the `model` parameter by default")
+            && content.contains("explorer and other read-only review roles")
+            && content.contains("small-window profile such as `sonnet`"),
+        "子代理模型默认不覆盖与 explorer 保护指引必须保留"
+    );
+    assert!(
+        content.contains(
+            "wait for its report or let it finish the snapshot review before modifying them"
+        ),
+        "后台只读审查期间避免并发修改的指引必须保留"
+    );
+    assert!(
+        content.contains("immediately return confirmed findings plus explicit unknowns without calling more tools"),
+        "send_only 催问收尾应要求立即返回已确认发现与 unknown"
     );
 }
 

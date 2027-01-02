@@ -43,6 +43,41 @@ pub(super) async fn expand(
         })
         .collect();
     let mut flags = std::mem::take(&mut snapshot.inherited.flags);
+    // A frozen prefix has already been placed in model order. Its summary
+    // carries prior receipts, but grants no access to the parent's originals.
+    let mut inherited_tail = None;
+    let mut inherited_sources = HashSet::new();
+    for payload in &snapshot.inherited.payloads {
+        let id = payload.id();
+        if let Some(range) = flags
+            .get_mut(&id)
+            .and_then(|f| f.projection.as_mut())
+            .and_then(|d| d.compact_range.as_mut())
+        {
+            range.source = None;
+            range.after = inherited_tail;
+            // A child can inherit the summary without the parent's task
+            // reminders. Only earlier sources copied into this prefix can
+            // carry first-use evidence into the independent fork.
+            range
+                .prior_receipts
+                .retain(|(source, _)| inherited_sources.contains(source));
+        }
+        if !flags.get(&id).is_some_and(|f| f.excluded) {
+            inherited_tail = Some(id);
+            inherited_sources.insert(id);
+        }
+    }
+    for range in snapshot
+        .flags
+        .values_mut()
+        .filter_map(|f| f.projection.as_mut())
+        .filter_map(|d| d.compact_range.as_mut())
+    {
+        if range.after.is_none() {
+            range.after = inherited_tail;
+        }
+    }
     flags.extend(std::mem::take(&mut snapshot.flags));
     let mut visible = std::mem::take(&mut snapshot.inherited.payloads);
     visible.append(&mut snapshot.payloads);
@@ -57,6 +92,7 @@ pub(super) async fn expand(
     }
     let mut recovered = Vec::new();
     let mut emitted: HashSet<_> = visible.iter().map(PersistedPayload::id).collect();
+    let mut archive_verified: HashSet<MessageId> = HashSet::new();
     let mut authorized_members: HashMap<ThreadId, HashSet<MessageId>> = HashMap::new();
     for (holder, root) in grants {
         let policy_version = flags
@@ -73,16 +109,7 @@ pub(super) async fn expand(
                 .map_err(|error| conflict(error.to_string()))?;
             for member in &catalog.members {
                 required.insert(member.message_id);
-                if let Some(existing) = known.get(&member.message_id) {
-                    let bytes = peri_acp_types::store::serialize_persisted_payload(existing)
-                        .map_err(|error| conflict(error.to_string()))?;
-                    if peri_acp_types::context_archive::content_digest(bytes.as_bytes())
-                        != member.content_digest
-                    {
-                        return Err(conflict(
-                            "frozen fork member differs from its authorized catalog",
-                        ));
-                    }
+                if known.contains_key(&member.message_id) {
                     continue;
                 }
                 let mut bytes = Vec::new();
@@ -117,6 +144,7 @@ pub(super) async fn expand(
                 if payload.id() != member.message_id {
                     return Err(conflict("fork archive member identity mismatch"));
                 }
+                archive_verified.insert(member.message_id);
                 known.insert(payload.id(), payload);
                 flags.insert(
                     member.message_id,
@@ -223,6 +251,7 @@ pub(super) async fn expand(
             .extend(required);
     }
     recovered.extend(visible);
+    validate_archive_sources(&recovered, &flags, &archive_verified)?;
     let positions: HashMap<_, _> = recovered
         .iter()
         .enumerate()
@@ -245,6 +274,68 @@ pub(super) async fn expand(
     snapshot.payloads = recovered;
     snapshot.flags = flags;
     Ok(snapshot)
+}
+
+/// 加载边界唯一一次校验归档目录与成员：从归档块恢复的成员已按原始字节验证摘要，
+/// 其余已加载成员在这里按 canonical 序列化核对。后续 fork remap 只做结构校验。
+fn validate_archive_sources(
+    payloads: &[PersistedPayload],
+    flags: &HashMap<MessageId, MessageFlags>,
+    archive_verified: &HashSet<MessageId>,
+) -> SessionResourceResult<()> {
+    let sources: HashMap<_, _> = payloads
+        .iter()
+        .map(|payload| (payload.id(), payload))
+        .collect();
+    for payload in payloads {
+        let id = payload.id();
+        if flags
+            .get(&id)
+            .is_some_and(|flags| flags.is_recovery_only() && !flags.excluded)
+        {
+            return Err(conflict(format!(
+                "archive dependencies for {id:?} are missing or inconsistent"
+            )));
+        }
+        let Some(catalog) = flags
+            .get(&id)
+            .and_then(|flags| flags.projection.as_ref())
+            .and_then(|projection| projection.archive_catalog.as_ref())
+        else {
+            continue;
+        };
+        let invalid = || {
+            conflict(format!(
+                "archive dependencies for {id:?} are missing or inconsistent"
+            ))
+        };
+        catalog.validate().map_err(|_| invalid())?;
+        if catalog.anchor_message_id != id {
+            return Err(invalid());
+        }
+        for member in &catalog.members {
+            let payload = sources.get(&member.message_id).ok_or_else(invalid)?;
+            if archive_verified.contains(&member.message_id) {
+                continue;
+            }
+            let canonical = peri_acp_types::store::serialize_persisted_payload(payload)
+                .map_err(|_| invalid())?;
+            let bytes = canonical.as_bytes();
+            if member.canonical_bytes != bytes.len() as u64
+                || member.content_digest != peri_acp_types::context_archive::content_digest(bytes)
+                || !member
+                    .chunk_digests
+                    .iter()
+                    .zip(bytes.chunks(ARCHIVE_CHUNK_BYTES))
+                    .all(|(expected, chunk)| {
+                        *expected == peri_acp_types::context_archive::content_digest(chunk)
+                    })
+            {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn authorize(

@@ -20,6 +20,9 @@ use rmcp::ClientLifecycleMode;
 
 use crate::server::MonitorMcpServer;
 
+// monitor_start returns before PowerShell has emitted its first line.
+const SHELL_TEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
+
 fn owner_meta(owner: &str) -> RequestMetaObject {
     let mut fields = serde_json::Map::new();
     fields.insert(TASK_OWNER_META_KEY.into(), owner.into());
@@ -98,7 +101,7 @@ async fn terminal_task(
     owner: &str,
     task_id: &str,
 ) -> rmcp::model::GetTaskResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + SHELL_TEST_TIMEOUT;
     loop {
         let task = get_task(client, owner, task_id).await.expect("tasks/get");
         if task.task.status().is_terminal() {
@@ -335,7 +338,7 @@ async fn get_task_meta_projects_camel_case_alert_counters_and_no_event_text() {
         &client,
         "session-a",
         serde_json::json!({
-            "command": "echo ok; echo ERROR first; echo ERROR second",
+            "command": "echo ok; echo 'ERROR first'; echo 'ERROR second'",
             "alert": "ERROR",
             "label": "build"
         }),
@@ -344,7 +347,7 @@ async fn get_task_meta_projects_camel_case_alert_counters_and_no_event_text() {
 
     // Poll `tasks/get` until both matches are projected. The first observation
     // of `alertMatched > 0` is what lets the host deliver without a baseline.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + SHELL_TEST_TIMEOUT;
     let meta = loop {
         let result = get_task(&client, "session-a", &task_id)
             .await
@@ -352,16 +355,14 @@ async fn get_task_meta_projects_camel_case_alert_counters_and_no_event_text() {
         let projected = result
             .meta
             .as_ref()
-            .and_then(|meta| meta.0.get("peri/monitor"))
-            .cloned();
-        if let Some(meta) = projected {
-            if meta["alertMatched"] == serde_json::json!(2) {
-                break meta;
-            }
+            .and_then(|meta| meta.0.get("peri/monitor"));
+        if let Some(meta) = projected.filter(|meta| meta["alertMatched"] == serde_json::json!(2)) {
+            break meta.clone();
         }
+        let status = result.task.status();
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "alert counters never reached 2"
+            !status.is_terminal() && tokio::time::Instant::now() < deadline,
+            "expected two alert matches, got status={status:?}, metadata={projected:?}"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };

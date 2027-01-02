@@ -333,6 +333,16 @@ impl BaseTool for McpToolBridge {
         None
     }
 
+    fn may_have_side_effects(&self) -> bool {
+        // Only builtin declarations known to be recomputable are read-only;
+        // external MCP servers keep the conservative default.
+        !matches!(
+            self.context_retention(),
+            peri_agent::tools::ContextRetention::Recomputable
+                | peri_agent::tools::ContextRetention::ArchiveRead
+        )
+    }
+
     fn visible_to_model(&self) -> bool {
         self.model_visible
     }
@@ -363,8 +373,12 @@ impl BaseTool for McpToolBridge {
     async fn invoke_output(
         &self,
         input: serde_json::Value,
-        ctx: peri_agent::tools::ToolContext<'_>,
+        mut ctx: peri_agent::tools::ToolContext<'_>,
     ) -> Result<peri_agent::tools::ToolOutput, Box<dyn std::error::Error + Send + Sync>> {
+        // These checks can fail locally without issuing a tools/call.
+        if let Some(started) = &mut ctx.mcp_dispatch_started {
+            **started = false;
+        }
         if self
             .policy
             .as_ref()
@@ -477,6 +491,9 @@ impl BaseTool for McpToolBridge {
                 }) as Box<dyn std::error::Error + Send + Sync>
             })?;
 
+        if let Some(started) = &mut ctx.mcp_dispatch_started {
+            **started = true;
+        }
         let response = match super::tool_request::call_tool(
             peer,
             request,

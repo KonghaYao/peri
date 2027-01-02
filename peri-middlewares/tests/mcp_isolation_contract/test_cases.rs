@@ -226,13 +226,13 @@ impl IsolationFixture {
 
 /// 两台真实 stdio MCP server（各自独立子进程 / transport / wire 日志）+ 真实配置加载：
 /// `run_initialize` 是唯一对 crate 外部可见的初始化入口，配置经 `{cwd}/.mcp.json` 注入，
-/// plugin 加载目录指向临时 `claude_home`，`HOME` 指向临时目录以免碰到本机配置。
+/// plugin 加载目录指向临时 `plugin_home`，`HOME` 指向临时目录以免碰到本机配置。
 pub(super) async fn isolation_fixture() -> IsolationFixture {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
-    let claude_home = dir.path().join("claude");
+    let plugin_home = dir.path().join("claude");
     let cwd = dir.path().join("project");
-    for path in [&home, &claude_home, &cwd] {
+    for path in [&home, &plugin_home, &cwd] {
         std::fs::create_dir_all(path).unwrap();
     }
     let env = EnvIsolation::set(&home);
@@ -275,7 +275,7 @@ pub(super) async fn isolation_fixture() -> IsolationFixture {
         Arc::new(peri_agent::agent::async_tasks::TaskManager::new());
     pool.bind_session_task_manager(FIXTURE_SESSION_ID, &manager);
     let (status_tx, _status_rx) = tokio::sync::watch::channel(McpInitStatus::Pending);
-    McpClientPool::run_initialize(pool.clone(), &cwd, &claude_home, status_tx, None).await;
+    McpClientPool::run_initialize(pool.clone(), &cwd, &plugin_home, status_tx, None).await;
 
     IsolationFixture {
         _dir: dir,

@@ -21,6 +21,7 @@ pub struct AgentContext<'context> {
     messages_cache: Vec<BaseMessage>,
 
     /// 本次 Receive 的输入身份，只供本批输入准备链读取。
+    first_input_batch: bool,
     input_message_ids: Option<&'context [MessageId]>,
 
     /// 标记已有消息是否被替换（用于输入准备 runner reconcile）
@@ -43,31 +44,49 @@ impl<'context> AgentContext<'context> {
     /// - 一次性克隆 transcript 的 visible_messages 到 messages_cache
     #[must_use]
     pub fn from_stage(ctx: &'context StageContext) -> Self {
-        let messages_cache = ctx
-            .session
-            .transcript
-            .read()
-            .visible_messages()
-            .into_iter()
-            .cloned()
-            .collect();
+        let messages_cache = crate::agent::AgentState::from_stage(ctx).visible_messages();
+        Self {
+            messages_cache,
+            ..Self::for_catalog(ctx)
+        }
+    }
+
+    /// 目录准备不需要复制整份会话历史。
+    pub(crate) fn for_catalog(ctx: &'context StageContext) -> Self {
         Self {
             ctx,
-            messages_cache,
+            messages_cache: Vec::new(),
             input_message_ids: None,
+            first_input_batch: false,
             messages_modified: false,
             session_id: ctx.project_session_id(),
             recall_buffer: Vec::new(),
         }
     }
 
-    /// 为本次输入准备绑定精确批次，Some(empty) 表示不处理历史用户消息。
-    pub(crate) fn with_input_message_ids(
-        mut self,
-        input_message_ids: &'context [MessageId],
+    /// Receive 已确定本批身份，按索引投影，避免反复复制历史或误改旧附件。
+    pub(crate) fn for_input(
+        ctx: &'context StageContext,
+        ids: &'context [MessageId],
+        first: bool,
     ) -> Self {
-        self.input_message_ids = Some(input_message_ids);
-        self
+        let messages_cache = {
+            let transcript = ctx.session.transcript.read();
+            ids.iter()
+                .filter_map(|&id| {
+                    if transcript.flags(id).excluded {
+                        return None;
+                    }
+                    transcript.get(id)?.as_message().cloned()
+                })
+                .collect()
+        };
+        Self {
+            messages_cache,
+            input_message_ids: Some(ids),
+            first_input_batch: first,
+            ..Self::for_catalog(ctx)
+        }
     }
 
     /// 获取消息缓存快照（供 runner reconcile 到 transcript 使用）
@@ -91,14 +110,19 @@ impl<'context> AgentContext<'context> {
             return;
         }
         for msg in &self.messages_cache {
-            transcript.replace_by_id(msg.clone());
+            if self
+                .input_message_ids
+                .is_none_or(|ids| ids.contains(&msg.id()))
+            {
+                transcript.replace_by_id(msg.clone());
+            }
         }
     }
 }
 
 impl MiddlewareState for AgentContext<'_> {
     fn execution_binding(&self) -> Option<peri_acp_types::session::ExecutionBinding> {
-        Some(self.ctx.session.turn.execution_binding())
+        Some(crate::agent::AgentState::from_stage(self.ctx).execution_binding())
     }
 
     fn session_id(&self) -> Option<&str> {
@@ -106,11 +130,15 @@ impl MiddlewareState for AgentContext<'_> {
     }
 
     fn cwd(&self) -> &str {
-        &self.ctx.session.turn.cwd
+        crate::agent::AgentState::from_stage(self.ctx).cwd()
     }
 
     fn messages(&self) -> &[BaseMessage] {
         &self.messages_cache
+    }
+
+    fn first_input_batch(&self) -> bool {
+        self.first_input_batch
     }
 
     fn input_message_ids(&self) -> Option<&[MessageId]> {
@@ -128,6 +156,12 @@ impl MiddlewareState for AgentContext<'_> {
     }
 
     fn replace_message(&mut self, message: BaseMessage) -> bool {
+        if self
+            .input_message_ids
+            .is_some_and(|ids| !ids.contains(&message.id()))
+        {
+            return false;
+        }
         let Some(existing) = self
             .messages_cache
             .iter_mut()
@@ -141,7 +175,7 @@ impl MiddlewareState for AgentContext<'_> {
     }
 
     fn current_step(&self) -> usize {
-        self.ctx.session.turn.current_step()
+        crate::agent::AgentState::from_stage(self.ctx).current_step()
     }
 
     /// 阶段级适配器只有模型 turn 事实：归属恒为 `ModelTurn`（session + turn 绑定）。
@@ -178,7 +212,6 @@ impl MiddlewareState for AgentContext<'_> {
             .async_ctx
             .background_activity
             .as_ref()
-            .or(self.ctx.async_ctx.idle_should_wait.as_ref())
             .is_some_and(|probe| probe())
     }
 

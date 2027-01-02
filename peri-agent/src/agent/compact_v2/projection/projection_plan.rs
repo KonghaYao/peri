@@ -10,7 +10,9 @@ pub(super) use std::collections::HashMap;
 pub(super) use std::collections::HashSet;
 
 pub(super) use crate::error::AgentResult;
-pub(super) use crate::messages::{BaseMessage, ContentBlock, MessageContent, MessageId};
+#[cfg(test)]
+use crate::messages::MessageId;
+pub(super) use crate::messages::{BaseMessage, ContentBlock, MessageContent};
 pub(super) use crate::session::transcript::MessageTranscript;
 
 pub const PROJECTION_POLICY_VERSION: u32 = 3;
@@ -65,45 +67,14 @@ impl ProviderCapabilities {
     }
 }
 
-// ─── MicroCompactPlan ─────────────────────────────────────────────────────────
-
-/// Micro Compact 计划（纯数据，不含消息副本）
+#[cfg(test)]
 #[derive(Debug, Default, Clone)]
-pub struct MicroCompactPlan {
+pub(crate) struct FixturePlan {
     pub policy_version: u32,
-    /// Existing source flags used to reject a stale plan while allowing tail appends.
-    pub source_flags: Vec<(MessageId, peri_acp_types::store::MessageFlags)>,
-    pub source_content: Vec<(MessageId, [u8; 32])>,
     pub catalogs: Vec<peri_acp_types::context_archive::ArchiveCatalog>,
     pub archive_roots: Vec<peri_acp_types::context_archive::ArchiveRoot>,
     pub receipt_budget_tokens: u64,
-    pub diagnostics: crate::agent::compact_v2::planner::PlanningDiagnostics,
-    pub target_reclaim_tokens: u64,
-    /// 按 transcript 位置稳定排序的 action 列表
     pub actions: Vec<ProjectionActionEntry>,
-    pub estimated_before_tokens: u64,
-    pub estimated_after_tokens: u64,
-    pub estimated_tokens_saved: u64,
-    /// 去重 message_id 数量
-    pub changed_messages: usize,
-    /// CompactToolInput 中的所有字段总数
-    pub changed_fields: usize,
-    /// 通过 stale/retention 筛选但无内容的候选数
-    pub no_op_candidates: usize,
-}
-
-impl MicroCompactPlan {
-    /// 估算 token 已节省量是否满足回收目标
-    #[must_use]
-    pub fn meets_target(&self) -> bool {
-        self.estimated_tokens_saved >= self.target_reclaim_tokens
-    }
-
-    /// 投影是否有实际 action 需要应用
-    #[must_use]
-    pub fn has_changes(&self) -> bool {
-        !self.actions.is_empty()
-    }
 }
 
 // ─── plan_from_persisted_directives ───────────────────────────────────────────
@@ -336,59 +307,7 @@ pub(super) fn effective_tool_result_action<'a>(
     effective
 }
 
-/// Reason 专用：在归档视图之后追加未处理结果事实。
-///
-/// 受保护条目的 canonical 位置不变（不改写 ID、不重复落库）；这里只把它们的
-/// 模型投影从原位置移到历史/摘要之后，确保摘要遗漏终态时主模型仍能看到。
-pub(crate) fn render_persisted_llm_view_with_protected(
-    transcript: &MessageTranscript,
-    caps: &ProviderCapabilities,
-    protected: &crate::session::async_result_mailbox::ProtectedResults,
-) -> AgentResult<Vec<BaseMessage>> {
-    if protected.is_empty() {
-        return render_persisted_llm_view(transcript, caps);
-    }
-    if protected.items.iter().any(|item| {
-        transcript
-            .projection_ref(item.delivery_id)
-            .is_some_and(|directive| !directive.entries.is_empty())
-    }) {
-        return Err(crate::error::AgentError::LlmError(
-            "protected result cannot carry a context projection".into(),
-        ));
-    }
-    let mut messages = render_persisted_llm_view(transcript, caps)?;
-    let protected_ids: HashSet<MessageId> = protected
-        .items
-        .iter()
-        .map(|item| item.delivery_id)
-        .collect();
-    messages.retain(|message| !protected_ids.contains(&message.id()));
-    for item in &protected.items {
-        let mut body =
-            peri_acp_types::system_reminder::encode_system_reminder(item.reminder.as_ref())
-                .map_err(|error| crate::error::AgentError::Other(anyhow::Error::new(error)))?;
-        if let Some(diagnostic) = &item.diagnostic {
-            body.push_str(&format!(
-                "\n\n[处理诊断] stage: {}; {}{}",
-                diagnostic.stage,
-                diagnostic.summary,
-                if diagnostic.auto_recovery_allowed {
-                    ""
-                } else {
-                    "；需要用户继续或新的外部输入后重试"
-                }
-            ));
-        }
-        messages.push(BaseMessage::Human {
-            id: item.delivery_id,
-            content: MessageContent::text(body),
-        });
-    }
-    crate::messages::tool_pairing::repair_model_tool_pairing(messages)
-}
-
-/// Reason 与 Full 共用的已提交模型视图；无效投影明确失败，禁止全文回灌。
+/// Reason 使用的已提交模型视图。无效旧投影明确失败，禁止全文回灌。
 pub fn render_persisted_llm_view(
     transcript: &MessageTranscript,
     caps: &ProviderCapabilities,
@@ -417,7 +336,7 @@ pub fn render_persisted_llm_view(
 /// 根据 actions 和 provider 能力渲染 LLM 可见消息列表。
 ///
 /// 纯函数：不修改 transcript，不写 flags，不调数据库。
-/// 只消费 action，不依赖 `MicroCompactPlan` 的收益指标——恢复路径没有估算值。
+/// 只消费 action，不依赖 `FixturePlan` 的收益指标——恢复路径没有估算值。
 pub fn render_llm_view(
     transcript: &MessageTranscript,
     actions: &[ProjectionActionEntry],
@@ -427,11 +346,13 @@ pub fn render_llm_view(
 }
 
 /// Render a candidate with its not-yet-committed catalogs using the same recovery renderer.
-pub fn render_micro_plan(
+#[cfg(test)]
+pub(crate) fn render_fixture_plan(
     transcript: &MessageTranscript,
-    plan: &MicroCompactPlan,
+    plan: &FixturePlan,
     caps: &ProviderCapabilities,
 ) -> AgentResult<Vec<BaseMessage>> {
+    assert_eq!(plan.policy_version, PROJECTION_POLICY_VERSION);
     let mut actions = match plan_from_persisted_directives(transcript, PROJECTION_POLICY_VERSION) {
         PersistedDirectiveRestore::Valid(restored) => restored.actions,
         PersistedDirectiveRestore::Absent => Vec::new(),

@@ -264,10 +264,9 @@ async fn tool_boundary_selects_only_the_oldest_input() {
     );
 }
 
-/// [回归] 边界之后剩下的输入在下一次 idle 按 FIFO 逐条交接，
-/// 两次模型请求不会合并。
+/// 被动输入在另一次执行已准入后才获得摄取机会。
 #[tokio::test]
-async fn boundary_inputs_after_the_oldest_wait_for_the_next_idle() {
+async fn a_passive_steer_does_not_promote_itself_after_the_last_request() {
     let (mailbox, _inbox) = make_mailbox();
     let ticket = mailbox
         .attach_external_attempt(CancellationToken::new(), false)
@@ -302,8 +301,18 @@ async fn boundary_inputs_after_the_oldest_wait_for_the_next_idle() {
 
     assert_eq!(
         record_state(&mailbox, &second.input_id),
-        Some((UserInputState::Dispatching, false)),
-        "第二条必须等到下一次 idle 才交接"
+        Some((UserInputState::Queued, false)),
+        "收尾不能为被动输入单独创建执行"
+    );
+    assert!(mailbox.reserve_run().is_none());
+    mailbox
+        .attach_external_attempt(CancellationToken::new(), false)
+        .await
+        .unwrap();
+    mailbox.select_tool_boundary_inputs().await.unwrap();
+    assert_eq!(
+        record_state(&mailbox, &second.input_id),
+        Some((UserInputState::Dispatching, true))
     );
 }
 

@@ -277,7 +277,7 @@ async fn test_atomic_exchange_shutdown_waits_behind_the_owned_transaction() {
 }
 
 #[tokio::test]
-async fn test_atomic_exchange_revision_change_rejects_hot_publication() {
+async fn test_atomic_exchange_concurrent_tail_append_keeps_hot_publication() {
     let (transcript, store, entered, release) = gated_transcript();
     let mut commit = Box::pin(MessageTranscript::commit_tool_exchange(
         &transcript,
@@ -290,6 +290,52 @@ async fn test_atomic_exchange_revision_change_rejects_hot_publication() {
     let later = BaseMessage::human("concurrent append");
     let later_id = later.id();
     transcript.write().append(later);
+    release
+        .send(())
+        .expect("release send test receiver must remain available for this delivery");
+    commit
+        .await
+        .expect("tail append must not reject hot publication");
+    flush(&transcript).await;
+    let payloads = store.payloads();
+    assert_eq!(payloads.len(), 4);
+    assert_eq!(
+        payloads[3].id(),
+        later_id,
+        "后续 writer 操作不能越过整批提交"
+    );
+    let expected: Vec<_> = payloads.iter().map(PersistedPayload::id).collect();
+    let hot: Vec<_> = transcript
+        .read()
+        .active_payloads()
+        .into_iter()
+        .map(|payload| payload.id())
+        .collect();
+    assert_eq!(
+        hot, expected,
+        "热态顺序必须与持久化顺序一致（交换在尾部追加之前）"
+    );
+    assert!(!transcript.read().compaction_commit_state().is_uncertain());
+    assert_eq!(transcript.read().len(), 4);
+}
+
+#[tokio::test]
+async fn test_atomic_exchange_destructive_change_rejects_hot_publication() {
+    let (transcript, store, entered, release) = gated_transcript();
+    let mut commit = Box::pin(MessageTranscript::commit_tool_exchange(
+        &transcript,
+        exchange(2, 8),
+    ));
+    assert!(poll!(commit.as_mut()).is_pending());
+    entered
+        .await
+        .expect("the entered fixture result is required for this assertion");
+    let later = BaseMessage::human("concurrent append");
+    let later_id = later.id();
+    transcript.write().append(later);
+    transcript
+        .write()
+        .replace_by_id(BaseMessage::human("replaced").with_message_id(later_id));
     release
         .send(())
         .expect("release send test receiver must remain available for this delivery");
@@ -350,7 +396,7 @@ async fn test_atomic_exchange_rejects_duplicate_ids_before_any_writer_effect() {
 async fn test_atomic_exchange_preserves_a_previous_full_compact_receipt() {
     let store = MockSessionResources::new();
     let current = MessageTranscript::new().with_persistence(store.clone(), "after-full".to_owned());
-    current.compaction_commit_state.mark_committed(true);
+    current.compaction_commit_state.mark_committed();
     let transcript = Arc::new(RwLock::new(current));
     MessageTranscript::commit_tool_exchange(&transcript, exchange(1, 8))
         .await

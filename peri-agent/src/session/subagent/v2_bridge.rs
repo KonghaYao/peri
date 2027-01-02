@@ -271,10 +271,6 @@ pub fn build_v2_subagent_context(
     let turn = session.start_attempt();
     let transcript = session.transcript();
     let queue_clone = session.queue().clone();
-    let async_compact = session
-        .effective_frozen()
-        .beta_flags
-        .is_enabled(peri_acp_types::beta_flags::ASYNC_COMPACT_V1);
 
     // 独立构造入口也以 Session 的冻结关闭集为准，不能依赖 factory 的预过滤。
     let disabled = session
@@ -336,8 +332,6 @@ pub fn build_v2_subagent_context(
 
     let mut builder = StageContext::builder(turn, transcript, queue_clone)
         .with_agent_id(resolved_agent_id)
-        .with_async_result_mailbox(session.async_result_mailbox())
-        .with_compact_exposure(session.compact_exposure())
         .with_pending_compact(session.pending_compact())
         .with_llm(v2_llm)
         .with_tools(combined_shared_tools)
@@ -350,34 +344,9 @@ pub fn build_v2_subagent_context(
         .with_session_context(session_context);
 
     if let Some(manager) = host.and_then(|host| host.task_manager.clone()) {
-        let wait = crate::agent::async_tasks::handoff::BoundedWait::new(
-            crate::agent::async_tasks::handoff::handoff_max_wait(),
-        );
         builder = builder
             .with_task_manager(manager.clone())
-            .with_idle_waiting()
-            .with_idle_registry(manager.registry().subscribe_activity())
-            .with_idle_should_wait({
-                let manager = Arc::clone(&manager);
-                let wait = Arc::clone(&wait);
-                Arc::new(move || wait.should_wait(manager.active_count() > 0))
-            })
-            .with_handoff_deadline({
-                let wait = Arc::clone(&wait);
-                Arc::new(move || wait.deadline())
-            })
-            .with_pending_handoff(Arc::new(move || {
-                if !wait.take_due() {
-                    return None;
-                }
-                let tasks = manager.pending_handoff_tasks();
-                (!tasks.is_empty()).then(|| {
-                    crate::agent::async_tasks::handoff::PendingHandoff::bounded_wait(
-                        tasks,
-                        wait.waited(),
-                    )
-                })
-            }));
+            .with_background_activity(Arc::new(move || manager.active_count() > 0));
     }
 
     if let Some(budget) = context_budget {
@@ -386,7 +355,6 @@ pub fn build_v2_subagent_context(
     if let Some(cc) = compact_config {
         builder = builder.with_compact_config(cc);
     }
-    builder = builder.with_async_compact(async_compact);
     if let Some(llm) = compact_llm {
         builder = builder.with_compact_llm(llm);
     }

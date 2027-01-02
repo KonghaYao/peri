@@ -11,7 +11,6 @@
 //! （`McpPoolPort` / `ToolSearchPort` / `CronSchedulerPort`）接入，本模块装配时
 //! downcast 还原具体实例。
 
-mod hooks;
 mod mcp;
 mod preparation;
 mod prompt;
@@ -35,16 +34,13 @@ use crate::hitl::HumanInTheLoopMiddleware;
 use crate::middleware::TodoMiddleware;
 use crate::permission::default_requires_approval;
 use crate::permission::PermissionMiddleware;
-use crate::plugin::PluginMiddleware;
 use crate::subagent::SubAgentMiddleware;
 use crate::tool_search::ToolSearchMiddleware;
 use crate::AtMentionMiddleware;
 use crate::GitAttributionMiddleware;
 use crate::GoalMiddleware;
 use crate::ImageMiddleware;
-use parking_lot::RwLock;
 use peri_agent::agent::events::AgentEventHandler;
-use peri_agent::messages::BaseMessage;
 use peri_agent::middleware::chain::MiddlewareChain;
 use peri_agent::session::factory::ChainSlot;
 use peri_agent::session::factory::MiddlewareChainAssembler;

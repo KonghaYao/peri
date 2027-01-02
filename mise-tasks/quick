@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+#MISE description="Run focused Clippy and Rust tests for the current edit"
+"""Local feedback only. Keep the full commit and CI checks independent."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args):
+    command = ["bash", "scripts/cargo-rmcp-patched.sh", *args]
+    print(f"[quick] {shlex.join(command)}", file=sys.stderr, flush=True)
+    start = time.monotonic()
+    status = subprocess.run(command, cwd=ROOT).returncode
+    print(f"[quick] {args[0]} {time.monotonic() - start:.2f}s", file=sys.stderr)
+    if status:
+        sys.exit(status)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="只检查选定目标，默认检查直接改动包的库和单元测试。")
+    parser.add_argument("-p", "--package", action="append", help="指定包，可重复，替代自动选择")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--lib", action="store_true", help="库单元测试（默认）")
+    target.add_argument("--test", metavar="NAME", help="集成测试目标")
+    target.add_argument("--bin", metavar="NAME", help="二进制目标")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--test-only", action="store_true")
+    mode.add_argument("--lint-only", action="store_true")
+    parser.add_argument("--exact", action="store_true", help="完整匹配测试名")
+    parser.add_argument("filter", nargs="?", help="仅过滤测试执行，Clippy 仍检查所选目标")
+    args = parser.parse_args()
+    names = [*(args.package or []), args.test, args.bin]
+    if any(not name.strip() for name in names if name is not None):
+        parser.error("包名和目标名不能为空")
+    if args.exact and not args.filter:
+        parser.error("--exact 需要完整测试名")
+    if args.lint_only and args.filter is not None:
+        parser.error("--lint-only 不接受测试过滤词")
+    if args.filter is not None and (not args.filter or args.filter.startswith("-")):
+        parser.error("测试过滤词不能为空或以 - 开头")
+
+    if args.package:
+        scope = [arg for name in args.package for arg in ("-p", name)]
+    else:
+        scope = subprocess.check_output(
+            ["bash", "scripts/changed-crate-args.sh", "--direct-only"], cwd=ROOT, text=True
+        ).split()
+        if not scope:
+            parser.error("未检测到改动的 Rust 包，请用 -p 指定包名")
+    if args.test:
+        scope.extend(["--test", args.test])
+    elif args.bin:
+        scope.extend(["--bin", args.bin])
+    else:
+        scope.append("--lib")
+        print("[quick] 仅检查 --lib，集成测试或二进制请指定 --test NAME 或 --bin NAME", file=sys.stderr)
+
+    if os.environ.get("CARGO_INCREMENTAL") == "0":
+        print("[quick] CARGO_INCREMENTAL=0 已禁用增量编译，重复修改时可考虑取消该设置", file=sys.stderr)
+    if not args.test_only:
+        if not args.test:
+            print("[quick] Clippy 使用测试配置，不检查目标的 #[cfg(not(test))] 分支", file=sys.stderr)
+        run("clippy", "--locked", "--no-deps", "--profile", "test", *scope, "--", "-D", "warnings")
+    if not args.lint_only:
+        filters = ["--exact"] if args.exact else []
+        if args.filter:
+            filters.append(args.filter)
+        run("nextest", "run", "--locked", "--no-tests", "fail", *scope, "--", *filters)
+
+
+if __name__ == "__main__":
+    main()

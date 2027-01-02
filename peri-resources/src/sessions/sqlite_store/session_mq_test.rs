@@ -730,6 +730,89 @@ async fn receive_reports_already_present_for_the_same_content() {
     assert_eq!(mq_count(&fixture, &thread).await, 0);
 }
 
+/// 非严格来源（系统提醒/后台结果）同 ID 变化正文：重投按既有忽略，Receive 不丢消息。
+#[tokio::test]
+async fn non_strict_source_same_id_changed_content_is_idempotent() {
+    let fixture = Fixture::new().await;
+    let thread = fixture.thread("mq").await;
+    let id = MessageId::new();
+    let first = fixture
+        .data
+        .mq_enqueue(&thread, terminal_input(id, "result A"))
+        .await
+        .unwrap();
+    assert_eq!(first.disposition, MqEnqueueDisposition::Inserted);
+    let replay = fixture
+        .data
+        .mq_enqueue(&thread, terminal_input(id, "panic B"))
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.disposition,
+        MqEnqueueDisposition::Existing,
+        "非严格来源复用旧 ID 不判身份冲突"
+    );
+    assert_eq!(mq_count(&fixture, &thread).await, 1);
+    let rows = fixture
+        .data
+        .mq_query(&thread, MqFilter::default())
+        .await
+        .unwrap();
+    match &rows[0].payload {
+        PersistedPayload::SystemReminder { reminder, .. } => {
+            assert_eq!(reminder.as_reminder().body, "result A");
+        }
+        other => panic!("unexpected payload {other:?}"),
+    }
+
+    let received = fixture
+        .data
+        .mq_receive(&thread, selection(&rows[0], MqReceiveDisposition::Commit))
+        .await
+        .unwrap();
+    assert_eq!(received.items[0].status, MqReceiveStatus::Committed);
+    let handed_off = fixture
+        .data
+        .mq_enqueue(&thread, terminal_input(id, "result C"))
+        .await
+        .unwrap();
+    assert_eq!(
+        handed_off.disposition,
+        MqEnqueueDisposition::AlreadyHandedOff
+    );
+    assert_eq!(history_len(&fixture, &thread).await, 1);
+}
+
+/// 非严格来源历史已有同 ID 不同正文：Receive 报 AlreadyPresent，保留历史原文。
+#[tokio::test]
+async fn receive_non_strict_source_changed_history_is_already_present() {
+    let fixture = Fixture::new().await;
+    let thread = fixture.thread("mq").await;
+    let id = MessageId::new();
+    let entry = fixture
+        .data
+        .mq_enqueue(&thread, terminal_input(id, "pending A"))
+        .await
+        .unwrap();
+    let original = terminal_input(id, "history B");
+    fixture
+        .data
+        .append_history(&thread, &[original.payload])
+        .await
+        .unwrap();
+    let outcome = fixture
+        .data
+        .mq_receive(
+            &thread,
+            selection(&entry.entry, MqReceiveDisposition::Commit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.items[0].status, MqReceiveStatus::AlreadyPresent);
+    assert_eq!(mq_count(&fixture, &thread).await, 0);
+    assert_eq!(history_len(&fixture, &thread).await, 1);
+}
+
 /// 选择基于旧快照（水位不符）是 Missing：什么都不写。
 #[tokio::test]
 async fn receive_missing_selection_writes_nothing() {

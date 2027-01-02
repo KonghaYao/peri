@@ -205,6 +205,11 @@ const CANCELLED_OUTPUT_MARKERS: &[&str] = &[
 const NOTIFICATION_SUMMARY_LIMIT: usize = 200;
 /// 诊断上界（字符数）。超出时截断并显式标注。
 const NOTIFICATION_DIAGNOSTIC_LIMIT: usize = 400;
+/// 后台子代理报告注入父会话的正文上限（tokens，按 chars/4 估算）。
+///
+/// 固定在单步工具预算上限以下，避免完成提醒绕开单步工具预算把父会话一次推回
+/// 压缩阈值；完整报告仍保留在子线程中，可经 `resume` 取回。
+const NOTIFICATION_REPORT_MAX_TOKENS: usize = 4_000;
 
 impl BackgroundTaskResult {
     /// 终态标签：通知正文与提醒标题的单一权威。
@@ -276,7 +281,7 @@ impl BackgroundTaskResult {
         } else if self.success {
             // 非 shell 任务（subagent 等）没有输出文件，结果正文是唯一交付。
             text.push_str("\nresult:\n");
-            text.push_str(&self.output);
+            text.push_str(&self.notification_result_report());
         }
         // child_thread_id 存在时追加恢复提示行：
         // 主 agent 从 bg 完成/失败通知中得知被中断的 subagent 可凭 thread_id 恢复
@@ -291,6 +296,40 @@ impl BackgroundTaskResult {
             text.push_str(&failure.render_model_summary());
         }
         text
+    }
+
+    fn notification_result_report(&self) -> String {
+        let max_chars = NOTIFICATION_REPORT_MAX_TOKENS.saturating_mul(4);
+        let total_chars = self.output.chars().count();
+        let Some(child_thread_id) = self.child_thread_id.as_deref() else {
+            return self.output.clone();
+        };
+        if total_chars <= max_chars {
+            return self.output.clone();
+        }
+        let total_tokens = total_chars.div_ceil(4);
+        // 预留标记的最大字符长度（数字按 total_tokens 的最坏位数估算）。
+        let marker_probe = format!(
+            "\n\n[Report truncated for the parent context budget: showed 0/{total_tokens} tokens (head and tail); full report remains in the child thread, resume with Agent(resume_thread_id: {child_thread_id}) if omitted details are needed.]\n\n"
+        );
+        let marker_budget = marker_probe.chars().count().saturating_add(16);
+        let keep_chars = max_chars.saturating_sub(marker_budget);
+        let head_chars = keep_chars.saturating_mul(3) / 4;
+        let tail_chars = keep_chars.saturating_sub(head_chars);
+        let head: String = self.output.chars().take(head_chars).collect();
+        let tail: String = self
+            .output
+            .chars()
+            .rev()
+            .take(tail_chars)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let shown_tokens = (head_chars + tail_chars).div_ceil(4);
+        format!(
+            "{head}\n\n[Report truncated for the parent context budget: showed {shown_tokens}/{total_tokens} tokens (head and tail); full report remains in the child thread, resume with Agent(resume_thread_id: {child_thread_id}) if omitted details are needed.]\n\n{tail}"
+        )
     }
 
     fn is_shell_task(&self) -> bool {
@@ -481,6 +520,7 @@ pub enum AttemptErrorKind {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CompactStrategy {
+    Async,
     /// 跳过 compact（cache-aware delay 或预算充足）
     Skip,
     Micro,
@@ -498,7 +538,7 @@ pub enum CompactTrigger {
 }
 
 fn default_compact_strategy() -> CompactStrategy {
-    CompactStrategy::Full
+    CompactStrategy::Async
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -511,23 +551,12 @@ pub enum CompactThreshold {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MiddlewareHook {
-    BeforeAgent,
-    AfterAgent,
-    BeforeTool,
+    BeforeInput,
+    BeforeReasonCatalog,
+    BeforeToolsBatch,
     AfterTool,
-    BeforeModel,
-    AfterModel,
-    OnError,
-    OnSessionStart,
-    OnSessionEnd,
-    OnUserPrompt,
-    BeforeCompact,
-    AfterCompact,
-    OnPermissionRequest,
-    OnSubagentStart,
-    OnSubagentStop,
-    OnTurnEnd,
-    OnNotification,
+    AfterToolsBatch,
+    AfterAgent,
 }
 
 /// Agent 执行过程中的增量事件（v1 协议化载体）
@@ -771,7 +800,20 @@ pub enum ExecutorEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent_failure: Option<crate::error::SafeSubagentFailure>,
     },
-    /// 上下文压缩开始
+    /// 后台异步摘要已调度成功并开始生成（与发布阶段 CompactStarted 区分）
+    CompactScheduled {
+        /// 所属 Turn ID
+        attempt_id: String,
+        /// 触发压缩的 Agent ID
+        agent_id: String,
+        /// 当前 ReAct 步数
+        step: usize,
+        /// 压缩策略
+        strategy: CompactStrategy,
+        /// 压缩触发方式
+        trigger: CompactTrigger,
+    },
+    /// 上下文压缩开始（进入提交发布阶段）
     CompactStarted {
         /// 所属 Turn ID
         attempt_id: String,
@@ -784,13 +826,20 @@ pub enum ExecutorEvent {
         /// 压缩触发方式
         trigger: CompactTrigger,
     },
+    /// 上下文压缩未提交结束（失败/取消/延后），关闭客户端的压缩中状态
+    CompactEnded {
+        /// 实际采用的压缩策略
+        strategy: CompactStrategy,
+        /// 结束语义（Failed / Interrupted / Deferred 等）
+        outcome: crate::compact::CompactOutcome,
+    },
     /// 上下文压缩完成（状态重建信号 + TUI 展示信息）
     CompactCompleted {
-        /// 摘要文本（full compact 时非空，micro compact 时为空）。
+        /// 摘要文本。旧版仅投影事件可能为空。
         summary: String,
-        /// 压缩后的新消息列表（full compact 时非空）——TUI 重建数据源。
+        /// 发布后的有效消息列表，供展示端重建视图。
         messages: Vec<crate::messages::BaseMessage>,
-        /// 压缩触发方式（Manual=用户 /compact 命令；Auto=agent 内部自动压缩）。
+        /// 当前执行自动触发，Manual 仅用于历史事件。
         #[serde(default)]
         trigger: CompactTrigger,
         /// 实际采用的压缩策略。
@@ -799,13 +848,16 @@ pub enum ExecutorEvent {
         /// 被压缩或投影的消息数量。
         #[serde(default)]
         affected_count: usize,
-        /// 估算节省的 token 数量。
+        /// 压缩前估算与刷新后估算之差（不虚报回落时可为 0）。
         #[serde(default)]
         estimated_tokens_saved: u64,
-        /// Full compact 后重新注入的文件信息。
+        /// 刷新后的压缩后估算 token 数（用于完成时立即刷新上下文占用展示）。
+        #[serde(default)]
+        estimated_tokens_after: u64,
+        /// 压缩完成时从有效消息中提取的文件信息。
         #[serde(default)]
         files: Vec<CompactFileInfo>,
-        /// Full compact 后重新注入的 Skill 名称。
+        /// 压缩完成时从有效消息中提取的 Skill 名称。
         #[serde(default)]
         skills: Vec<String>,
     },

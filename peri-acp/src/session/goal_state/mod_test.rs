@@ -373,7 +373,10 @@ async fn test_blocked_goal_reopens_and_enqueues_recovery_reminder() {
         .unwrap();
     assert_eq!(state.snapshot().status, Some(GoalStatus::Blocked));
 
-    let message = recovery_at(&queue, 15).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(5 * 60)).await;
+    assert!(state.has_scheduled_recovery());
+    let message = recovery_at(&queue, 10).await;
 
     let snap = state.snapshot();
     assert_eq!(snap.status, Some(GoalStatus::Active), "恢复尝试应重开 goal");
@@ -505,6 +508,35 @@ async fn test_active_goal_error_schedules_recovery_after_interval() {
     assert!(reminder
         .body
         .contains("resume at the first unfinished step"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_terminal_never_arms_or_repeats_goal_recovery() {
+    use peri_acp_types::error::AgentError;
+    use peri_agent::goal::schedule_goal_recovery_after_error;
+    use peri_model::{ModelError, ProtocolErrorKind};
+
+    let (state, queue) = make_recovery_state();
+    state.create_goal("检查模型恢复".into()).await.unwrap();
+    let controller: Arc<dyn GoalController> = Arc::new(state.clone());
+    let refused = AgentError::ModelError(ModelError::protocol(ProtocolErrorKind::ProviderTerminal));
+    let transient = AgentError::ModelError(ModelError::protocol(ProtocolErrorKind::Provider));
+
+    for recovering in [false, true] {
+        if recovering {
+            schedule_goal_recovery_after_error(Some(&controller), &transient, false).await;
+            recovery_at(&queue, 3).await;
+        }
+        schedule_goal_recovery_after_error(Some(&controller), &refused, false).await;
+        peri_time::sleep(Duration::from_secs(7 * 60)).await;
+        assert!(queue.is_empty().await.unwrap());
+        assert_eq!(state.snapshot().status, Some(GoalStatus::Active));
+    }
+
+    state.block_goal("等待外部条件".into()).await.unwrap();
+    schedule_goal_recovery_after_error(Some(&controller), &refused, false).await;
+    recovery_at(&queue, 15).await;
+    assert_eq!(state.snapshot().status, Some(GoalStatus::Active));
 }
 
 #[tokio::test(start_paused = true)]

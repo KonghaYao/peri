@@ -1,4 +1,4 @@
-//! Full Compact 提交事实的即时发布。
+//! Async Compact 提交事实的即时发布。
 //!
 //! `CompactCompleted` 只表示“提交已发生、事件已产生”，不携带存储水位。窗口通知
 //! 需要读取 Store 的精确边界并在 Host 侧发布，因此由宿主注入
@@ -13,7 +13,7 @@ use peri_acp_types::session_resources::SessionResourceError;
 use peri_acp_types::thread::ThreadId;
 use std::sync::Arc;
 
-/// Host 侧 Full Compact 提交观察者：在 `CompactCompleted` 产生时立即读取 Store
+/// Host 侧 摘要提交观察者：在 `CompactCompleted` 产生时立即读取 Store
 /// 的精确边界并通知已打开的窗口，不等待 prompt 收尾。
 pub(crate) struct StoreCompactCommitObserver {
     sessions: SharedSessions,

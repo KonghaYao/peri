@@ -40,15 +40,15 @@ async fn test_tick_once_empty_thread_list() {
 
 #[tokio::test]
 #[serial]
-async fn no_session_projection_preserves_only_labeled_startup_plugins_and_hooks() {
+async fn no_session_projection_preserves_only_labeled_startup_plugins() {
     reset_snapshot_atoms();
     let mut source = make_minimal_source(None);
-    source.hooks.push(HookSummary {
-        plugin_name: "startup-only".into(),
+    source.plugins.push(crate::kit::atoms::PluginSummary {
+        name: "startup-only".into(),
         ..Default::default()
     });
-    super::tick_once(&source, &mut isolated_refresh()).await.expect("no session projection preserves only labeled startup plugins and hooks: fixture task and request must complete successfully");
-    assert_eq!(HOOK_LIST.state().read()[0].plugin_name, "startup-only");
+    super::tick_once(&source, &mut isolated_refresh()).await.expect("no session projection preserves only labeled startup plugins: fixture task and request must complete successfully");
+    assert_eq!(PLUGIN_LIST.state().read()[0].name, "startup-only");
     assert!(CRON_JOBS.state().read().is_empty());
     assert!(MCP_SERVERS.state().read().is_empty());
     assert_eq!(
@@ -56,8 +56,7 @@ async fn no_session_projection_preserves_only_labeled_startup_plugins_and_hooks(
         Some(crate::i18n::tr("service-projection-startup").as_str())
     );
     ACTIVE_SESSION_ID.set("session-without-client".into());
-    super::tick_once(&source, &mut isolated_refresh()).await.expect("no session projection preserves only labeled startup plugins and hooks: fixture task and request must complete successfully");
-    assert!(HOOK_LIST.state().read().is_empty());
+    super::tick_once(&source, &mut isolated_refresh()).await.expect("no session projection preserves only labeled startup plugins: fixture task and request must complete successfully");
     assert!(PLUGIN_LIST.state().read().is_empty());
     assert_eq!(
         SERVICE_PROJECTION_ERROR.state().read().as_deref(),

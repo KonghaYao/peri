@@ -8,8 +8,17 @@ use crate::agent::events_v2::{ObserveEvent, RenderEvent, StateEvent};
 use crate::agent::stages::StageContext;
 use crate::session::{MessageKind, MessageSource, QueuedMessage, QueuedPayload};
 use peri_acp_types::event::ExecutorEvent;
-use peri_acp_types::session::{MessageDisposition, MqReceivePurpose, MqReceiveStatus, MqWatermark};
+use peri_acp_types::session::{
+    ExecutionBinding, MessageDisposition, MqEntry, MqFilter, MqReceivePurpose, MqReceiveStatus,
+};
 use peri_acp_types::store::PersistedPayload;
+use std::collections::HashSet;
+
+/// The warning has replaced the guard in history. An automatic Goal retry
+/// would no longer encounter that guard before entering Reason.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct UnresolvedMcpDispatch(pub(crate) String);
 
 // ─── Receive 阶段类型 ────────────────────────────────────────────────────────
 
@@ -54,34 +63,99 @@ pub async fn run_receive(input: ReceiveInput) -> crate::error::AgentResult<Recei
 
 pub(super) async fn run_receive_with_budget(
     input: ReceiveInput,
-    exhausted_after: Option<MqWatermark>,
+    exhausted_after: Option<&HashSet<crate::messages::MessageId>>,
 ) -> crate::error::AgentResult<ReceiveOutput> {
+    // 已在队尾的 Stop 或 MCP 未决记录必须先于下一次模型请求生效。
+    // 仍按原顺序逐页提交，每次提交前重新检查取消和预算。
+    let mut stalled_pages = 0usize;
+    let (mut output, mut more_controls) = receive_page(&input, exhausted_after).await?;
+    let mut last_progress = output.consumed_count > 0 || output.budget_deferred_count > 0;
+    while more_controls
+        && !output.stop_requested
+        && output.budget_deferred_count == 0
+        && !super::react_loop::settlement_due(&input.context)
+    {
+        if !last_progress {
+            stalled_pages += 1;
+            if stalled_pages >= MAX_STALLED_RECEIVE_PAGES {
+                return Err(
+                    anyhow::anyhow!("no progress toward pending Receive control message").into(),
+                );
+            }
+        } else {
+            stalled_pages = 0;
+        }
+        let (page, more) = receive_page(&input, exhausted_after).await?;
+        let progressed = page.consumed_count > 0 || page.budget_deferred_count > 0;
+        output.consumed_count += page.consumed_count;
+        output.wake_up_count += page.wake_up_count;
+        output.input_message_ids.extend(page.input_message_ids);
+        output.process_message_ids.extend(page.process_message_ids);
+        output.budget_deferred_count = page.budget_deferred_count;
+        output.stop_requested = page.stop_requested;
+        more_controls = more;
+        last_progress = progressed;
+    }
+    Ok(output)
+}
+
+/// Missing rows may be consumed by another writer between selection and commit;
+/// retry a bounded number of pages before failing an unresolved control scan.
+const MAX_STALLED_RECEIVE_PAGES: usize = 4;
+
+fn stops_execution(entry: &MqEntry, execution: &ExecutionBinding) -> bool {
+    entry.source == MessageSource::HookStopIntent
+        && entry.policy.disposition(execution) != MessageDisposition::Suppressed
+}
+
+async fn receive_page(
+    input: &ReceiveInput,
+    exhausted_after: Option<&HashSet<crate::messages::MessageId>>,
+) -> crate::error::AgentResult<(ReceiveOutput, bool)> {
     let execution = input.context.session.turn.execution_binding();
     let queue = input.context.session.queue.clone();
-    // 同步 hook 的分离入队可能仍在提交：先等它落库，本轮选择才不会漏掉该消息。
-    queue.await_pending_enqueues().await;
+    let cancel = &input.context.session.turn.cancel_token;
     // Receive 是消费能力：只有生命周期 owner 视图能取得许可并原子移交。
     let owner = queue.owner();
     let permit = owner.begin_receive(MqReceivePurpose::ModelLoop, execution.clone());
-    let selected = owner
-        .select_for_receive(&permit)
+    // Stop 可中断只读选择，独立写入仍由 MQ 持有，不借旧执行摄取迟到的结果。
+    let (selected, more_controls) = cancel
+        .run_until_cancelled(async {
+            queue.await_pending_enqueues().await;
+            let unresolved_guard =
+                super::tool_dispatch::mcp_guard::settle_pending(&queue, &execution).await?;
+            let filter = MqFilter {
+                selected_user_inputs: Some(queue.producer().selected_input_ids()),
+                ..MqFilter::default()
+            };
+            let matches: fn(&MqEntry, &ExecutionBinding) -> bool = if unresolved_guard {
+                |entry, execution| {
+                    stops_execution(entry, execution)
+                        || super::tool_dispatch::mcp_guard::is_guard(entry)
+                }
+            } else {
+                stops_execution
+            };
+            owner
+                .select_for_receive_with_lookahead(&permit, filter, matches)
+                .await
+        })
         .await
-        .map_err(|error| anyhow::anyhow!(error))?;
+        .ok_or(crate::error::AgentError::Interrupted)??;
     // 停止意图只在产生它的执行中生效；resume 后新执行看到的旧 Stop 按
     // Suppressed 处理（存储只删行、不写历史，也不停新 run）。
-    let stop_requested = selected.iter().any(|item| {
-        item.entry.source == MessageSource::HookStopIntent
-            && item.entry.policy.disposition(&execution) != MessageDisposition::Suppressed
-    });
-    // 预算耗尽时只消费循环开始时已存在的可消费前缀；其余留在 MQ，
-    // 不能先出队再补历史。Stop 生效时不因预算推迟。
-    let (consumed, deferred) = if stop_requested {
+    let stop_requested = selected
+        .iter()
+        .any(|item| stops_execution(&item.entry, &execution));
+    // 旧草稿可以在本轮最后一次 Act 才获准发送。按入口时的资格保留后来选中的输入，
+    // 入队时间只决定顺序。Stop 生效时不因预算推迟。
+    let (mut consumed, deferred) = if stop_requested {
         (selected, Vec::new())
-    } else if let Some(watermark) = exhausted_after.as_ref() {
+    } else if let Some(initial_ids) = exhausted_after {
         let cut = selected
             .iter()
             .position(|item| {
-                item.entry.policy.ensures_processing() && item.entry.watermark() > *watermark
+                item.entry.policy.ensures_processing() && !initial_ids.contains(&item.entry.id)
             })
             .unwrap_or(selected.len());
         let mut selected = selected;
@@ -90,6 +164,13 @@ pub(super) async fn run_receive_with_budget(
     } else {
         (selected, Vec::new())
     };
+    let unknown_mcp = cancel
+        .run_until_cancelled(super::tool_dispatch::mcp_guard::reconcile(
+            &queue,
+            &mut consumed,
+        ))
+        .await
+        .ok_or(crate::error::AgentError::Interrupted)??;
     let budget_deferred_count = deferred
         .iter()
         .filter(|item| item.entry.policy.ensures_processing())
@@ -111,6 +192,10 @@ pub(super) async fn run_receive_with_budget(
                 Err(error) => return Err(anyhow::anyhow!(error).into()),
             }
         }
+    }
+    // 一旦发起原子移交，就必须核对提交事实并完成交付确认，不能中途丢弃。
+    if cancel.is_cancelled() {
+        return Err(crate::error::AgentError::Interrupted);
     }
     let outcome = owner
         .receive(permit, consumed)
@@ -170,7 +255,9 @@ pub(super) async fn run_receive_with_budget(
             MessageKind::Defer => defer_count += 1,
             MessageKind::Info => info_count += 1,
         }
-        if entry.policy.disposition(&execution) == MessageDisposition::Process {
+        if item.status == MqReceiveStatus::Committed
+            && entry.policy.disposition(&execution) == MessageDisposition::Process
+        {
             wake_up_count += 1;
             if let Some(id) = payload_id(&entry.payload) {
                 process_message_ids.push(id);
@@ -262,22 +349,34 @@ pub(super) async fn run_receive_with_budget(
         "Receive 阶段原子移交 MQ"
     );
 
-    if conflict_count > 0 {
-        // 已处理的条目仍然有效；这里只把冲突事实显式暴露给上层，不静默继续。
-        return Err(anyhow::anyhow!(
+    let conflict = (conflict_count > 0).then(|| {
+        format!(
             "thread MQ identity conflict: {conflict_count} row(s) removed without writing history"
         )
-        .into());
+    });
+    if let Some(warning) = unknown_mcp {
+        // 同页的身份冲突也要上报，但不能把未决的外部写入降级为可自动恢复的错误。
+        let warning = match conflict {
+            Some(conflict) => format!("{conflict}\n{warning}"),
+            None => warning,
+        };
+        return Err(anyhow::Error::new(UnresolvedMcpDispatch(warning)).into());
+    }
+    if let Some(conflict) = conflict {
+        return Err(anyhow::anyhow!(conflict).into());
     }
 
-    Ok(ReceiveOutput {
-        consumed_count,
-        wake_up_count,
-        budget_deferred_count,
-        input_message_ids: user_ids,
-        process_message_ids,
-        stop_requested,
-    })
+    Ok((
+        ReceiveOutput {
+            consumed_count,
+            wake_up_count,
+            budget_deferred_count,
+            input_message_ids: user_ids,
+            process_message_ids,
+            stop_requested,
+        },
+        more_controls,
+    ))
 }
 
 fn payload_id(payload: &PersistedPayload) -> Option<crate::messages::MessageId> {
@@ -287,6 +386,16 @@ fn payload_id(payload: &PersistedPayload) -> Option<crate::messages::MessageId> 
     }
 }
 
+fn already_present_mirror(
+    flags: &Result<
+        std::collections::HashMap<crate::messages::MessageId, peri_acp_types::store::MessageFlags>,
+        peri_acp_types::session_resources::SessionResourceError,
+    >,
+    id: crate::messages::MessageId,
+) -> bool {
+    !matches!(flags, Ok(flags) if flags.get(&id).is_some_and(|flags| flags.excluded))
+}
+
 /// 已提交行只 mirror 热态，不再触发同一条数据库写入。
 async fn process_entry(
     context: &StageContext,
@@ -294,10 +403,6 @@ async fn process_entry(
     status: MqReceiveStatus,
 ) {
     let message = QueuedMessage::from_mq_entry(entry.clone());
-    // McpNotification 也承载被动订阅和仅界面可见的诊断。按持久化策略
-    // 恢复处理责任，避免普通通知在移交历史时被升级为 Ready。
-    let terminal_result =
-        entry.source.is_background_completion() && entry.policy.ensures_processing();
     let delivery_id = message.delivery_id;
     let payload_id = payload_id(&entry.payload);
 
@@ -308,24 +413,6 @@ async fn process_entry(
             .transcript
             .write()
             .mirror_committed_payload(entry.payload.clone());
-        if let (Some(delivery_id), true) = (delivery_id, terminal_result) {
-            if let PersistedPayload::SystemReminder { reminder, .. } = &entry.payload {
-                if let Err(error) = context.session.async_result_mailbox.mark_canonical_ready(
-                    delivery_id,
-                    reminder,
-                    entry.source.clone(),
-                    None,
-                ) {
-                    // 身份冲突是确定性的：结果保护责任无法登记，但 MQ 行已移交，
-                    // 不能回滚；留下可关联诊断并继续处理后续输入。
-                    tracing::warn!(
-                        delivery_id = %delivery_id.as_uuid(),
-                        %error,
-                        "conflicting canonical terminal delivery identity"
-                    );
-                }
-            }
-        }
         if !newly_committed {
             return;
         }
@@ -340,39 +427,39 @@ async fn process_entry(
         return;
     }
     if let PersistedPayload::SystemReminder { reminder, .. } = &entry.payload {
+        let id = delivery_id.unwrap_or_default();
+        if context.session.transcript.read().is_excluded(id) {
+            tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
+            return;
+        }
         let port = context.session.transcript.read().idempotent_reminder_port();
         let Some((resources, thread_id, _)) = port else {
             context
                 .session
                 .transcript
                 .write()
-                .mirror_committed_reminder(delivery_id.unwrap_or_default(), reminder.clone());
+                .mirror_committed_reminder(id, reminder.clone());
             return;
         };
-        let id = delivery_id.unwrap_or_default();
-        match resources.load_message_flags(&thread_id, &[id]).await {
-            Ok(flags) if flags.get(&id).is_some_and(|flags| flags.excluded) => {
-                // 归档原文不得回灌热态；派生模型视图会按保护记录重新投影。
-                tracing::warn!(
-                    delivery_id = %id.as_uuid(),
-                    "protected async result canonical reminder is excluded; \
-                     derived model view will re-append it"
-                );
-            }
-            Ok(_) => {
-                context
-                    .session
-                    .transcript
-                    .write()
-                    .mirror_committed_reminder(id, reminder.clone());
-            }
-            Err(error) => {
-                tracing::warn!(
-                    delivery_id = %id.as_uuid(),
-                    %error,
-                    "already-present reminder flags unavailable; hot transcript not mirrored"
-                );
-            }
+        let flags = resources.load_message_flags(&thread_id, &[id]).await;
+        if let Err(error) = &flags {
+            // 存储抖动按未排除处理，避免已提交提醒从热态静默消失。
+            tracing::warn!(
+                delivery_id = %id.as_uuid(),
+                %error,
+                "already-present reminder flags unavailable; mirroring as active"
+            );
+        }
+        if already_present_mirror(&flags, id) {
+            context
+                .session
+                .transcript
+                .write()
+                .mirror_committed_reminder(id, reminder.clone());
+        } else {
+            // A duplicate delivery must never resurrect archived history.
+            context.session.transcript.write().remember_excluded(id);
+            tracing::debug!(delivery_id = %id.as_uuid(), "already archived");
         }
     } else {
         context

@@ -6,6 +6,8 @@
 use std::collections::HashSet;
 
 use peri_acp_types::event_v2::StateEvent;
+use peri_acp_types::messages::MessageContent;
+use peri_acp_types::session::MessageKind;
 use peri_acp_types::session::MqEntry;
 use peri_acp_types::session::MqFilter;
 use peri_acp_types::session::UserInputQueueItem;
@@ -13,6 +15,7 @@ use peri_acp_types::session::UserInputQueueSnapshot;
 use peri_acp_types::session::UserInputQueueTerminalItem;
 use peri_acp_types::session::UserInputState;
 
+use crate::session::user_input_mailbox::mailbox::InputAdmission;
 use crate::session::user_input_mailbox::InputRecord;
 use crate::session::user_input_mailbox::MailboxState;
 use crate::session::user_input_mailbox::SnapshotSeed;
@@ -132,6 +135,9 @@ fn merge_store_entries(
     for entry in entries {
         let input_id = entry.id.as_uuid().to_string();
         known.insert(input_id.clone());
+        if state.admissions_in_flight.contains(&entry.id.as_uuid()) {
+            continue;
+        }
         let Some((content, original_draft)) =
             crate::session::user_input_mailbox::state::user_input_payload(entry)
         else {
@@ -141,12 +147,15 @@ fn merge_store_entries(
             );
             continue;
         };
-        if state
+        if let Some(record) = state
             .records
-            .iter()
-            .any(|record| record.input_id == input_id)
-            || state.terminal_identities.contains_key(&entry.id.as_uuid())
+            .iter_mut()
+            .find(|record| record.input_id == input_id)
         {
+            changed |= record.confirm_pending();
+            continue;
+        }
+        if state.terminal_identities.contains_key(&entry.id.as_uuid()) {
             continue;
         }
         let seq = state.next_record_seq();
@@ -158,17 +167,35 @@ fn merge_store_entries(
             &original_draft,
             &plugin_selections,
         );
-        state.records.push(InputRecord::new(
+        let mut record = InputRecord::new(
             input_id,
             fingerprint,
             seq,
             content,
             original_draft,
             plugin_selections,
-        ));
+        );
+        // MQ 只证明输入仍待发。旧代次的发送选择可能已被 Stop 撤销，重选前按草稿保留。
+        if state.unconfirmed_input(fingerprint) {
+            record.admission = InputAdmission::Unconfirmed;
+        } else if entry.kind == MessageKind::Prompt
+            && entry.original_draft.is_none()
+            && entry.plugin_selections.is_empty()
+            && matches!(&record.content, MessageContent::Text(text) if !text.is_empty())
+        {
+            // spawn / resume 直接写入委托。缺少原稿本身不授予任何发送资格。
+            record.admission = InputAdmission::Direct;
+        }
+        state.records.push(record);
         changed = true;
     }
-    if prune {
+    // Stop 可能将一个仍在提交的输入恢复为 Queued。交付日志依赖原记录，
+    // 等旧执行确认交付或退出后再清理未命中的记录。
+    if prune
+        && !state
+            .unfinished_attempt_token()
+            .is_some_and(|token| token.is_cancelled())
+    {
         // MQ 行消失说明已被 Receive 消费或取消。只清理查询开始前已存在、
         // 且查询结果确定不存在的 Queued；查询期间新增的记录必须保留。
         let before = state.records.len();
