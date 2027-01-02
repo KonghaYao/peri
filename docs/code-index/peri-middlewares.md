@@ -285,7 +285,7 @@ Builtin Workspace Bash 提醒只带退出信息与输出文件引用；提醒 me
 | --- | --- |
 | AGENTS.md 注入 | agents_md/agents_md_middleware.rs（AgentsMdMiddleware / read_frozen_content） |
 | Goal steering | goal/middleware/goal_middleware.rs（GoalMiddleware / after_agent）；goal/tool/goal_tool.rs（GoalTool） |
-| Agent 定义 / 默认 prompt / @mention / 归属 | 定义走 `mcp/agent_registry.rs`；default_system_prompt/；at_mention/；attribution/ 经 `workspace_io.rs::WorkspaceFileReader` 读写入前后的正文。批次授权后按 tool-call 身份缓存基线，结算时提取，取消或失败时随批次释放。 |
+| Agent 定义 / 默认 prompt / @mention / 归属 | 定义走 `mcp/agent_registry.rs`；default_system_prompt/；at_mention/；attribution/ 经 `workspace_io.rs::WorkspaceFileReader` 读写入前后的正文（服务端 `text: null` 映射为 `WorkspaceReadError::NotFound`，新文件基线按空正文处理）。批次授权后按 tool-call 身份缓存基线，结算时提取，取消或失败时随批次释放。 |
 | 工具包装 / 定义消费 / 辅助 | tools/（ArcToolWrapper / BoxToolWrapper）；Agent 定义类型与 `parse_agent_file` 在 `peri-mcp-core::agent_definition`（`peri-mcp-core/src/agent_definition/`），本 crate 不保留 parser 模块或兼容 re-export；meta_harness/（段落覆盖经 workspace `peri-meta://` 资源）；SubAgentTool 动态建议（subagent/tool/definitions.rs，`fuzzy_rank` 本地排序）；host_ports.rs |
 
 ### 跨 crate 事实源（不在本 crate 内，改前先看这里）
