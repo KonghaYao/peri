@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::{
@@ -717,4 +718,51 @@ async fn test_batcher_legacy_retry_field_never_overrides_client_http_policy() {
             assert!(!error.to_string().contains("private-response-marker"));
         }
     }
+}
+
+#[derive(Clone, Default)]
+struct WarnCounter(Arc<AtomicUsize>);
+
+impl WarnCounter {
+    fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+impl tracing::Subscriber for WarnCounter {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// 清理延期：跨 owner 的 Busy 竞争只降级为调试日志，真实删除失败仍保留 WARN。
+#[test]
+fn spool_cleanup_busy_deferral_is_not_a_warning() {
+    use crate::spool::SpoolError;
+
+    let warnings = WarnCounter::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        super::shutdown::log_cleanup_deferred(&SpoolError::Busy);
+        assert_eq!(warnings.count(), 0, "Busy 竞争不得产生 WARN");
+        super::shutdown::log_cleanup_deferred(&SpoolError::Unavailable);
+        assert_eq!(warnings.count(), 1, "真实删除失败必须保留 WARN");
+    });
 }
