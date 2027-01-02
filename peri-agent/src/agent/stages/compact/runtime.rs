@@ -1,6 +1,7 @@
 //! Runtime bridge: a blocked request retains its execution identity outside
 //! the Loop. Ordinary background summaries grant no right to enter Reason.
-use super::compact_stage::{check_after_publish, publish};
+use super::compact_stage::{check_after_publish, current_over_budget, publish};
+use super::CompactReason;
 use crate::agent::stages::{react_loop, LoopResult, StageContext};
 use crate::error::AgentError;
 
@@ -90,6 +91,7 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
             let Some(job) = context.compact.pending_compact.take_ready() else {
                 return LoopResult::Interrupted;
             };
+            let reason = job.reason();
             match publish(&context, job)
                 .await
                 .and_then(|previous| check_after_publish(&context, previous))
@@ -97,7 +99,21 @@ pub async fn run_react_loop(context: StageContext, max_iterations: usize) -> Loo
                 Ok(()) => break,
                 Err(AgentError::CompactPending) => continue,
                 Err(AgentError::Interrupted) => return LoopResult::Interrupted,
-                Err(error) => return LoopResult::Error(error),
+                Err(error) => {
+                    // 超窗压缩失败时请求无法装入窗口，保留显式错误；比例/驻留
+                    // 摘要失败或版本失效只丢弃本次摘要并恢复原请求，不永久阻塞。
+                    let uncertain = context
+                        .session
+                        .transcript
+                        .read()
+                        .compaction_commit_state()
+                        .is_uncertain();
+                    if reason == CompactReason::Over || uncertain || current_over_budget(&context) {
+                        return LoopResult::Error(error);
+                    }
+                    tracing::warn!(%error, "discarded completed summary; resuming the request");
+                    break;
+                }
             }
         }
         resumed = true;

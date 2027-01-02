@@ -61,7 +61,13 @@ async fn scheduled_event_emitted_once_per_new_background_job() {
     tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
         .await
         .unwrap();
-    assert!(!step(&ctx).await.unwrap());
+    assert!(
+        matches!(
+            step(&ctx).await,
+            Err(crate::error::AgentError::CompactPending)
+        ),
+        "复用在途任务时后续请求让出等待发布"
+    );
 
     let scheduled = std::iter::from_fn(|| events.try_observe())
         .filter(|event| {

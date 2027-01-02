@@ -49,11 +49,10 @@ pub(crate) struct PreparedHandoff {
 /// 压缩后保留尾部的 token 预算。
 ///
 /// 正常窗口（固定前缀低于比例阈值）除配置上限与窗口五分之一外，还要从比例
-/// 阈值余量中扣除摘要预留，使压缩后的基础估算（固定前缀 + 摘要 + 尾部）明显
-/// 低于阈值。否则 64k 窗口下固定前缀 22–25k 加上摘要 2.5–4.5k 会贴着 41,600
-/// 触发线，生成期的新增内容立即把占用推过硬顶。摘要预留以 `summary_max_tokens`
-/// 为上限，并同时按窗口四分之一与比例阈值的一半封顶，避免极小窗口下预留吃光
-/// 尾部预算。
+/// 阈值余量中扣除与摘要生成同源的窗口自适应长度目标，使压缩后的基础估算
+/// （固定前缀 + 实际摘要 + 尾部）明显低于阈值。64k 窗口固定前缀约 22k 时目标
+/// 约 9.9k、尾部约 9.7k，足以完整保留一批 8–10k 的并行 Read 结果；200k 窗口
+/// 的目标仍是 16k、尾部维持 20k 上限。
 ///
 /// 固定前缀本身已越过比例阈值时（32k 小窗口由冻结 system/工具定义主导），
 /// 比例阈值已无法达到，尾部改按请求硬顶余量保留：硬顶扣除固定前缀、生效的
@@ -92,9 +91,14 @@ pub(crate) fn tail_budget_tokens(
                 .saturating_sub(work_margin),
         );
     }
-    let summary_reserve = u64::from(config.summary_max_tokens)
-        .min(window / 4)
-        .min(threshold / 2);
+    let summary_target = generation::SummaryWindow {
+        context_window: Some(window_u32),
+        hard_cap_tokens: hard_cap_tokens.or_else(|| Some(window.saturating_sub(window / 25))),
+        fixed_prefix_tokens,
+    }
+    .summary_target_tokens(config.summary_max_tokens);
+    // 极小窗口或低阈值配置下不让摘要预留吃光尾部预算；64k/200k 目标低于此上限。
+    let summary_reserve = u64::from(summary_target).min(threshold / 2);
     cap.min(
         threshold
             .saturating_sub(fixed_prefix_tokens)

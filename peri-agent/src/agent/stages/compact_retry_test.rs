@@ -335,7 +335,10 @@ async fn running_job_is_reused_and_prefix_compaction_preserves_tail_and_rewind()
     tokio::time::timeout(std::time::Duration::from_secs(3), worker.entered.notified())
         .await
         .unwrap();
-    assert!(!step(&ctx).await.unwrap());
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+        "a pending proportional compact must backpressure the next request"
+    );
     let appended = ctx
         .session
         .transcript
@@ -2425,21 +2428,48 @@ fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
     let window = 64_000u32;
     let threshold = (f64::from(window) * config.effective_async_compact_threshold()).ceil() as u64;
     assert_eq!(threshold, 41_600);
-    for fixed in [22_000u64, 25_000] {
+    // T41/T43：摘要预留改用与摘要生成同源的窗口自适应目标。
+    // fixed 21,967 → target 9,868，tail = min(12,800, 41,600 - 21,967 - 9,868) = 9,765。
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(window),
+            Some(61_440),
+            21_967,
+        ),
+        9_765
+    );
+    // fixed 22,000 → target 9,860，tail = 41,600 - 22,000 - 9,860 = 9,740。
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(
+            &config,
+            Some(window),
+            Some(61_440),
+            22_000,
+        ),
+        9_740
+    );
+    assert_eq!(
+        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(window), None, 21_967),
+        9_765,
+        "缺省 hard_cap 与摘要目标使用同一 window - window/25 口径"
+    );
+    for fixed in [21_967u64, 22_000, 25_000] {
         let tail = crate::agent::compact_v2::handoff::tail_budget_tokens(
             &config,
             Some(window),
             Some(61_440),
             fixed,
         );
-        let baseline = fixed + tail + 4_500;
         assert!(
-            baseline <= threshold - 8_000,
-            "fixed={fixed} tail={tail} baseline={baseline} must leave >=8k margin below {threshold}"
+            (7_400..=9_800).contains(&tail),
+            "fixed={fixed} tail={tail} must keep the adaptive summary target while fitting an 8-10k read batch"
         );
+        // 实际摘要约 4k：基础估算 = 固定前缀 + 实际摘要 + 尾部，距阈值仍 >=5k。
+        let baseline = fixed + tail + 4_000;
         assert!(
-            tail > 0,
-            "fixed={fixed} must keep a positive tail budget at 64k"
+            baseline <= threshold - 5_000,
+            "fixed={fixed} tail={tail} baseline={baseline} must leave >=5k margin below {threshold}"
         );
     }
     assert_eq!(
@@ -2702,6 +2732,350 @@ async fn sixty_four_k_generation_growth_reports_refreshed_after_and_retriggers()
         2,
         "growth above 41,600 must re-trigger proportional compaction instead of waiting for the hard limit"
     );
+}
+
+#[tokio::test]
+async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    const THRESHOLD: u64 = 41_600;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    // 14,000 chars ≈ 3,500 tokens，压后基础估算 ≈ 34.5k，距 41,600 留出 >6k。
+    worker.summary_chars.store(14_000, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    let old_work = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    // 8 个并行 Read 结果 36,000 chars + 调用参数 ≈ 9.05k tokens，落在 ~9.7k 尾部预算内。
+    let payloads: Vec<String> = (0..8)
+        .map(|index| read_payload("t43", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t43", &payloads);
+    let before = ctx.compact.token_tracker.read().estimated_context_tokens();
+    assert!(before.is_none(), "no provider usage yet");
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = worker.requests.lock();
+        let request_text = serde_json::to_string(&requests[0]).unwrap();
+        assert!(request_text.contains(&"o".repeat(100)));
+        assert!(
+            !request_text.contains("RECENT_READ t43"),
+            "retained read batch must stay out of the summary input"
+        );
+        // 64k fixed 21,967：target=(61,440-21,967)/4=9,868，首轮 4,934，max_tokens 19,736。
+        assert_eq!(summary_request_target(&requests[0]), 4_934);
+        assert_eq!(requests[0].max_tokens, Some(19_736));
+    }
+    let current = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        matches!(step(&ctx).await, Err(AgentError::CompactPending)),
+        "a pending proportional compact must backpressure the next request"
+    );
+    assert!(
+        matches!(
+            super::admit_final_request(&ctx, current),
+            Err(AgentError::CompactPending)
+        ),
+        "final request admission must also yield to the pending compact"
+    );
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after < THRESHOLD - 5_000,
+        "after={after} must leave >=5k margin below the 41,600 threshold"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 10, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        assert!(!visible.iter().any(|message| message.id() == old_work));
+        let visible_ids: std::collections::HashSet<_> =
+            visible.iter().map(|message| message.id()).collect();
+        for id in &batch {
+            assert!(
+                visible_ids.contains(id),
+                "paired call and every read result must stay in the retained tail"
+            );
+            assert!(
+                !history.is_excluded(*id),
+                "retained read batch must not be excluded by compaction"
+            );
+        }
+        let text = serde_json::to_string(&visible).unwrap();
+        for index in 0..8 {
+            assert!(text.contains(&format!("RECENT_READ t43 #{index}")));
+        }
+    }
+    super::admit_final_request(&ctx, after)
+        .expect("request carrying the retained read tail must be admitted");
+
+    // 下一请求直接看到保留的 Read 结果并执行 Edit，不重读也不再次压缩。
+    let edit_calls = Arc::new(AtomicUsize::new(0));
+    ctx.runtime.tools.write().insert(
+        "Edit".into(),
+        Arc::new(EditTool(edit_calls.clone())) as Arc<dyn BaseTool>,
+    );
+    ctx.runtime.tool_catalog = Arc::new(
+        crate::session::tool_catalog::SessionToolCatalog::try_new(
+            ctx.runtime.tools.read().clone(),
+            None,
+        )
+        .expect("catalog with Edit"),
+    );
+    let edit_model = Arc::new(EditScriptModel {
+        fixed_prompt_tokens: FIXED,
+        requests: Default::default(),
+        edited: AtomicUsize::new(0),
+        saw_recent_read: std::sync::atomic::AtomicBool::new(false),
+    });
+    ctx.runtime.llm = edit_model.clone();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("64k turn with retained read tail must converge");
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(
+        edit_calls.load(Ordering::SeqCst),
+        1,
+        "model must perform an Edit after seeing the retained read results"
+    );
+    assert!(edit_model.saw_recent_read.load(Ordering::SeqCst));
+    {
+        let requests = edit_model.requests.lock();
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        for index in 0..8 {
+            assert!(
+                first.contains(&format!("RECENT_READ t43 #{index}")),
+                "next model request must carry the retained read result #{index}"
+            );
+        }
+    }
+    assert_eq!(
+        worker.calls.load(Ordering::SeqCst),
+        1,
+        "turn after compaction must not re-enter a compact loop"
+    );
+}
+
+#[tokio::test]
+async fn sixty_four_k_proportional_generation_backpressures_then_resumes() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    const THRESHOLD: u64 = 41_600;
+    let (_bound, mut ctx, main, worker, mut events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.summary_chars.store(14_000, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    let payloads: Vec<String> = (0..8)
+        .map(|index| read_payload("t43b", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t43b", &payloads);
+    worker.paused.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(crate::agent::stages::run_react_loop(ctx.clone(), 8));
+    wait_entered(&worker).await;
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    // 摘要生成期主循环让出等待，不发起新模型请求造成额外增长。
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        main.requests.lock().is_empty(),
+        "pending proportional compact must block the next model request"
+    );
+    assert!(ctx.compact.pending_compact.has_job());
+    // 生成期间外部到达的用户消息只进入队列，不再发起新请求造成额外增长。
+    ctx.session
+        .queue
+        .push_async(QueuedMessage::prompt(
+            MessageSource::UserInput,
+            BaseMessage::human("message during summary"),
+        ))
+        .await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(main.requests.lock().is_empty());
+    complete(&ctx, &worker).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("backpressured turn must resume after publish")
+        .unwrap();
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = main.requests.lock();
+        assert_eq!(requests.len(), 2);
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        assert!(first.contains("RECOVERED"));
+        assert!(first.contains("message during summary"));
+        for index in 0..8 {
+            assert!(
+                first.contains(&format!("RECENT_READ t43b #{index}")),
+                "resumed request must carry retained read result #{index}"
+            );
+        }
+    }
+    let after = std::iter::from_fn(|| events.try_observe()).find_map(|event| match event {
+        ObserveEvent::MessagesCompacted {
+            estimated_tokens_after,
+            ..
+        } => Some(estimated_tokens_after),
+        _ => None,
+    });
+    let after = after.expect("compaction must publish MessagesCompacted");
+    assert!(
+        after < THRESHOLD - 5_000,
+        "published after={after} must leave >=5k margin below {THRESHOLD}"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible: std::collections::HashSet<_> =
+            history.visible_messages().iter().map(|m| m.id()).collect();
+        for id in &batch {
+            assert!(
+                visible.contains(id),
+                "retained read batch must stay visible"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sixty_four_k_proportional_summary_failure_resumes_request() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    let (_bound, mut ctx, main, worker, _events) =
+        make_scenario_with_fixed_prompt(usize::MAX, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    let payloads: Vec<String> = (0..8)
+        .map(|index| read_payload("t43f", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t43f", &payloads);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        crate::agent::stages::run_react_loop(ctx.clone(), 8),
+    )
+    .await
+    .expect("failed proportional summary must not block the turn forever");
+    assert!(
+        matches!(result, LoopResult::Completed),
+        "proportional summary failure must resume with original history: {result:?}"
+    );
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 2);
+    {
+        let requests = main.requests.lock();
+        assert_eq!(requests.len(), 2);
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        assert!(!first.contains("RECOVERED"));
+        for index in 0..8 {
+            assert!(first.contains(&format!("RECENT_READ t43f #{index}")));
+        }
+    }
+    {
+        let history = ctx.session.transcript.read();
+        let visible: std::collections::HashSet<_> =
+            history.visible_messages().iter().map(|m| m.id()).collect();
+        for id in &batch {
+            assert!(
+                visible.contains(id),
+                "original read batch must be preserved"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sixty_four_k_proportional_discarded_summary_resumes_request() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    let (_bound, mut ctx, main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    let old_work = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    let payloads: Vec<String> = (0..8)
+        .map(|index| read_payload("t43d", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t43d", &payloads);
+    worker.paused.store(true, Ordering::SeqCst);
+    let run = tokio::spawn(crate::agent::stages::run_react_loop(ctx.clone(), 8));
+    wait_entered(&worker).await;
+    // 摘要生成期间前缀内容被改写，发布时版本失配只能丢弃本次摘要。
+    ctx.session
+        .transcript
+        .write()
+        .replace_by_id(BaseMessage::ai("x".repeat(56_000)).with_message_id(old_work));
+    complete(&ctx, &worker).await;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        .await
+        .expect("discarded summary must resume the request")
+        .unwrap();
+    assert!(matches!(result, LoopResult::Completed), "{result:?}");
+    assert_eq!(worker.calls.load(Ordering::SeqCst), 1);
+    {
+        let requests = main.requests.lock();
+        assert_eq!(requests.len(), 2);
+        let first = serde_json::to_string(&requests[0]).unwrap();
+        assert!(!first.contains("RECOVERED"));
+        assert!(first.contains("xxxxxxxxxx"));
+        for index in 0..8 {
+            assert!(first.contains(&format!("RECENT_READ t43d #{index}")));
+        }
+    }
+    {
+        let history = ctx.session.transcript.read();
+        let visible: std::collections::HashSet<_> =
+            history.visible_messages().iter().map(|m| m.id()).collect();
+        for id in &batch {
+            assert!(
+                visible.contains(id),
+                "original read batch must be preserved"
+            );
+        }
+    }
 }
 
 async fn wait_entered(model: &SummaryModel) {
@@ -3135,6 +3509,196 @@ impl ReactLLM for EditScriptModel {
         });
         Ok(response)
     }
+}
+
+struct ReadEditRoundModel {
+    fixed_prompt_tokens: u64,
+    marker: String,
+    call_id: String,
+    requests: parking_lot::Mutex<Vec<Vec<BaseMessage>>>,
+    edited: AtomicUsize,
+    saw_recent_read: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl ReactLLM for ReadEditRoundModel {
+    fn estimate_request_tokens(&self, messages: &[BaseMessage], tools: &[&dyn BaseTool]) -> u64 {
+        crate::agent::token::estimate_request_tokens(messages, tools)
+            .saturating_add(self.fixed_prompt_tokens)
+    }
+
+    async fn generate_reasoning(
+        &self,
+        messages: &[BaseMessage],
+        _: &[&dyn BaseTool],
+        _: Option<StreamingContext>,
+    ) -> crate::error::AgentResult<Reasoning> {
+        self.requests.lock().push(messages.to_vec());
+        let text = serde_json::to_string(messages).unwrap_or_default();
+        let saw = text.contains(&self.marker);
+        if saw {
+            self.saw_recent_read.store(true, Ordering::SeqCst);
+        }
+        let mut response = if saw && self.edited.load(Ordering::SeqCst) == 0 {
+            self.edited.fetch_add(1, Ordering::SeqCst);
+            Reasoning::with_tools(
+                "",
+                vec![ToolCall::new(
+                    self.call_id.clone(),
+                    "Edit",
+                    serde_json::json!({"path": "recent.rs"}),
+                )],
+            )
+        } else {
+            Reasoning::with_answer("", "done")
+        };
+        let estimate = crate::agent::token::estimate_request_tokens(messages, &[])
+            .saturating_add(self.fixed_prompt_tokens);
+        response.usage = Some(peri_model::TokenUsage {
+            input_tokens: u32::try_from(estimate).unwrap_or(u32::MAX),
+            output_tokens: 10,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
+        });
+        Ok(response)
+    }
+}
+
+#[tokio::test]
+async fn sixty_four_k_read_compact_edit_rounds_keep_latest_batch_visible() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    const THRESHOLD: u64 = 41_600;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.summary_chars.store(14_000, Ordering::SeqCst);
+    let edit_calls = Arc::new(AtomicUsize::new(0));
+    ctx.runtime.tools.write().insert(
+        "Edit".into(),
+        Arc::new(EditTool(edit_calls.clone())) as Arc<dyn BaseTool>,
+    );
+    ctx.runtime.tool_catalog = Arc::new(
+        crate::session::tool_catalog::SessionToolCatalog::try_new(
+            ctx.runtime.tools.read().clone(),
+            None,
+        )
+        .expect("catalog with Edit"),
+    );
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    let old_work = ctx
+        .session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    for round in 0..3usize {
+        let prefix = format!("r{round}");
+        let payloads: Vec<String> = (0..8)
+            .map(|index| read_payload(&prefix, index, 4_500))
+            .collect();
+        let batch = append_parallel_read_batch(&ctx, &prefix, &payloads);
+        if round > 0 {
+            ctx.session
+                .queue
+                .push_async(QueuedMessage::prompt(
+                    MessageSource::UserInput,
+                    BaseMessage::human(format!("continue round {round}")),
+                ))
+                .await;
+        }
+        let model = Arc::new(ReadEditRoundModel {
+            fixed_prompt_tokens: FIXED,
+            marker: format!("RECENT_READ {prefix} #"),
+            call_id: format!("edit-{prefix}"),
+            requests: Default::default(),
+            edited: AtomicUsize::new(0),
+            saw_recent_read: std::sync::atomic::AtomicBool::new(false),
+        });
+        ctx.runtime.llm = model.clone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::agent::stages::run_react_loop(ctx.clone(), 12),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round} must converge without blocking"));
+        assert!(
+            matches!(result, LoopResult::Completed),
+            "round {round}: {result:?}"
+        );
+        assert_eq!(
+            worker.calls.load(Ordering::SeqCst),
+            round + 1,
+            "round {round} must compact exactly once"
+        );
+        assert_eq!(
+            edit_calls.load(Ordering::SeqCst),
+            round + 1,
+            "round {round} must execute Edit without re-reading"
+        );
+        assert!(
+            model.saw_recent_read.load(Ordering::SeqCst),
+            "round {round} must see its retained read batch"
+        );
+        {
+            let requests = model.requests.lock();
+            let first = serde_json::to_string(&requests[0]).unwrap();
+            for index in 0..8 {
+                assert!(
+                    first.contains(&format!("RECENT_READ {prefix} #{index}")),
+                    "round {round} first request missing read result #{index}"
+                );
+            }
+        }
+        {
+            let summary_requests = worker.requests.lock();
+            let request = serde_json::to_string(
+                summary_requests
+                    .last()
+                    .expect("summary request must be recorded"),
+            )
+            .unwrap();
+            assert!(
+                !request.contains(&format!("RECENT_READ {prefix} #")),
+                "round {round}: retained read batch must stay out of the summary input"
+            );
+        }
+        let after = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap();
+        assert!(
+            after < THRESHOLD - 5_000,
+            "round {round} after={after} must leave >=5k margin below {THRESHOLD}"
+        );
+        {
+            let history = ctx.session.transcript.read();
+            let visible_ids: std::collections::HashSet<_> = history
+                .visible_messages()
+                .iter()
+                .map(|message| message.id())
+                .collect();
+            for id in &batch {
+                assert!(
+                    visible_ids.contains(id) && !history.is_excluded(*id),
+                    "round {round}: latest read batch must stay in the retained tail"
+                );
+            }
+        }
+    }
+    assert!(
+        !ctx.session
+            .transcript
+            .read()
+            .visible_messages()
+            .iter()
+            .any(|message| message.id() == old_work),
+        "older work must be replaced by the prefix summary"
+    );
 }
 
 struct ThinkingSummaryModel {
