@@ -997,3 +997,37 @@ fn test_estimated_tool_tokens_enables_early_compact_warning() {
         "工具结果 + input 已超 90%，应触发 Async Compact"
     );
 }
+
+#[test]
+fn test_settled_compaction_sample_requires_new_growth() {
+    let mut tracker = TokenTracker::default();
+    assert!(tracker.refresh_input_estimate(1_000));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    assert!(tracker.compaction_settled_for_current_sample());
+    tracker.reset();
+    assert!(tracker.compaction_settled_for_current_sample());
+    assert!(!tracker.refresh_input_estimate(900));
+    assert!(tracker.compaction_settled_for_current_sample());
+    assert!(tracker.refresh_input_estimate(1_200));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    tracker.accumulate(&make_usage(1_300, 10, None, None));
+    assert!(!tracker.compaction_settled_for_current_sample());
+    tracker.mark_compaction_settled();
+    tracker.add_estimated_tool_tokens("x");
+    assert!(!tracker.compaction_settled_for_current_sample());
+}
+
+#[test]
+fn test_context_budget_available_stays_above_threshold_caps_for_common_windows() {
+    for window in [32_000u32, 64_000, 200_000] {
+        let budget = ContextBudget::new(window);
+        let available = u64::from(window.saturating_sub(budget.output_reserve));
+        assert_eq!(available, u64::from(window) * 24 / 25);
+        let default_threshold = (f64::from(window) * 0.90).ceil() as u64;
+        let hard_cap = (f64::from(window) * 0.95).ceil() as u64;
+        assert!(default_threshold < available, "window={window}");
+        assert!(hard_cap <= available, "window={window}");
+    }
+}

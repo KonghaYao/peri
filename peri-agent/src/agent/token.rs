@@ -42,6 +42,9 @@ pub struct TokenTracker {
     /// 最近一次已消费的自动 Compact 压力样本。
     #[serde(skip)]
     consumed_pressure_sample: Option<PressureSampleKey>,
+    /// 最近一次成功发布压缩时的压力样本代次；同一样本仍超窗时不再自动重调度。
+    #[serde(skip)]
+    settled_compaction_sample: Option<PressureSampleKey>,
     /// 当前请求视图的近似大小；不伪装成 provider usage，也不跨恢复复用。
     #[serde(skip)]
     current_input_estimate: Option<u64>,
@@ -188,15 +191,19 @@ impl TokenTracker {
         self.current_input_estimate
     }
 
+    fn pressure_generations(&self) -> PressureSampleKey {
+        PressureSampleKey {
+            usage_generation: self.usage_generation,
+            tool_growth_generation: self.tool_growth_generation,
+            view_growth_generation: self.view_growth_generation,
+        }
+    }
+
     pub(crate) fn pressure_sample_key(&self) -> Option<PressureSampleKey> {
         if self.last_usage.is_none() && self.current_input_estimate.is_none() {
             return None;
         }
-        Some(PressureSampleKey {
-            usage_generation: self.usage_generation,
-            tool_growth_generation: self.tool_growth_generation,
-            view_growth_generation: self.view_growth_generation,
-        })
+        Some(self.pressure_generations())
     }
 
     pub(crate) fn consume_pressure_sample(&mut self, key: PressureSampleKey) {
@@ -205,6 +212,15 @@ impl TokenTracker {
 
     pub(crate) fn is_pressure_sample_consumed(&self, key: PressureSampleKey) -> bool {
         self.consumed_pressure_sample == Some(key)
+    }
+
+    /// 记录一次成功发布的压缩；同代次压力证据下，后续触发不得再自动调度。
+    pub(crate) fn mark_compaction_settled(&mut self) {
+        self.settled_compaction_sample = Some(self.pressure_generations());
+    }
+
+    pub(crate) fn compaction_settled_for_current_sample(&self) -> bool {
+        self.settled_compaction_sample == Some(self.pressure_generations())
     }
 
     /// 驻留预算门控：只应由调用方传入可回收的活跃 own 字节。
@@ -240,6 +256,7 @@ impl TokenTracker {
         let usage_generation = self.usage_generation;
         let tool_growth_generation = self.tool_growth_generation;
         let consumed_pressure_sample = self.consumed_pressure_sample;
+        let settled_compaction_sample = self.settled_compaction_sample;
         let view_growth_generation = self.view_growth_generation;
         let current_input_estimate = self.current_input_estimate;
         let prompt_suffix_tokens = self.prompt_suffix_tokens;
@@ -248,6 +265,7 @@ impl TokenTracker {
             usage_generation,
             tool_growth_generation,
             consumed_pressure_sample,
+            settled_compaction_sample,
             view_growth_generation,
             current_input_estimate,
             prompt_suffix_tokens,

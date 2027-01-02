@@ -5,7 +5,7 @@
 //! against the live transcript before publication. Removed entries are excluded
 //! and point at the new summary so rewind/fork keep the original bodies.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use peri_acp_types::projection::CompactRange;
 use peri_acp_types::store::{CompactionChange, MessageFlags};
@@ -115,38 +115,42 @@ fn tool_call_ids(message: &BaseMessage) -> Vec<String> {
     ids
 }
 
-/// Move the split backward until no tool result in the suffix refers to a
-/// tool call in the prefix. The tail itself stays byte-for-byte unchanged.
+fn is_compaction_summary(t: &MessageTranscript, id: MessageId) -> bool {
+    t.projection_ref(id)
+        .and_then(|directive| directive.compact_range.as_ref())
+        .is_some()
+}
+
+/// Advance the split past every tool result in the suffix whose call is in
+/// the prefix. Keeping the exchange in the prefix honors the tail budget;
+/// pulling the split backward would retain an oversized parallel tool batch
+/// and shrink the prefix to nothing useful (often only the previous summary).
 fn align_tool_pairing(entries: &[&TranscriptEntry], mut boundary: usize) -> usize {
-    loop {
-        if boundary == 0 {
-            return 0;
-        }
-        let mut call_index: HashMap<String, usize> = HashMap::new();
-        for (index, entry) in entries[..boundary].iter().enumerate() {
-            let Some(message) = entry.as_message() else {
-                continue;
-            };
-            for id in tool_call_ids(message) {
-                call_index.entry(id).or_insert(index);
-            }
-        }
-        let mut move_to: Option<usize> = None;
-        for entry in &entries[boundary..] {
-            let Some(message) = entry.as_message() else {
-                continue;
-            };
-            for id in tool_result_ids(message) {
-                if let Some(index) = call_index.get(&id).copied() {
-                    move_to = Some(move_to.map_or(index, |current| current.min(index)));
-                }
-            }
-        }
-        match move_to {
-            Some(index) if index < boundary => boundary = index,
-            _ => return boundary,
+    let mut calls = HashSet::new();
+    for entry in &entries[..boundary] {
+        if let Some(message) = entry.as_message() {
+            calls.extend(tool_call_ids(message));
         }
     }
+    let mut cursor = boundary;
+    let mut scan = boundary;
+    while scan < entries.len() {
+        if let Some(message) = entries[scan].as_message() {
+            if tool_result_ids(message).iter().any(|id| calls.contains(id)) {
+                boundary = scan + 1;
+            }
+        }
+        if boundary > cursor {
+            for entry in &entries[cursor..boundary] {
+                if let Some(message) = entry.as_message() {
+                    calls.extend(tool_call_ids(message));
+                }
+            }
+            cursor = boundary;
+        }
+        scan += 1;
+    }
+    boundary
 }
 
 impl HandoffSnapshot {
@@ -204,17 +208,34 @@ impl HandoffSnapshot {
             boundary = entries.len();
         }
 
-        let prefix = &entries[..boundary];
-        let mut messages = Vec::new();
-        for entry in prefix {
-            if let Some(message) = model_visible_projected(entry)? {
-                messages.push(message);
+        let collect = |boundary: usize| -> AgentResult<(Vec<BaseMessage>, bool)> {
+            let mut messages = Vec::new();
+            let mut has_real = false;
+            for entry in &entries[..boundary] {
+                if let Some(message) = model_visible_projected(entry)? {
+                    if !is_compaction_summary(t, entry.id()) {
+                        has_real = true;
+                    }
+                    messages.push(message);
+                }
             }
+            Ok((messages, has_real))
+        };
+        let (mut messages, mut has_real) = collect(boundary)?;
+        if !has_real && boundary < entries.len() {
+            // The selected prefix would only regenerate an existing summary.
+            // Take the remaining active history so a pending trigger still
+            // makes progress; a lone summary has nothing left to compact.
+            boundary = entries.len();
+            let (all_messages, all_real) = collect(boundary)?;
+            messages = all_messages;
+            has_real = all_real;
         }
-        if messages.is_empty() {
+        if messages.is_empty() || !has_real {
             return Ok(None);
         }
 
+        let prefix = &entries[..boundary];
         let before_tokens = estimate_request_tokens(&messages, &[]);
         let prefix_ids = entries.iter().map(|entry| entry.id()).collect::<Vec<_>>();
         let version = fingerprint(t, &prefix_ids)?;

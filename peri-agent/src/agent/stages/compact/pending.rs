@@ -117,6 +117,10 @@ impl PendingCompact {
         }
     }
 
+    pub(super) fn has_job(&self) -> bool {
+        self.state.lock().job.is_some()
+    }
+
     pub(in crate::agent::stages) fn completion(&self) -> Option<watch::Receiver<()>> {
         self.state.lock().job.as_ref().map(|job| job.ready.clone())
     }
