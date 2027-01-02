@@ -8,7 +8,7 @@
 
 ## 1. 委派与归属
 
-工具 schema 不提供同步/异步开关；旧输入中的 `run_in_background` 兼容忽略。缺少任务管理器或必要授权时返回错误。发起后由所属会话的 TaskManager 管理任务、取消和资源，模型 tool-call ID 关联展示，不能代替任务注册票据。主会话可委派只读调查给 explorer；角色与工具随该会话的实际能力装配。[工具实现](../../peri-middlewares/src/subagent/tool/define/sub_agent_tool.rs)
+工具 schema 不提供同步/异步开关；旧输入中的 `run_in_background` 兼容忽略。缺少任务管理器或必要授权时返回错误。发起后由所属会话的 TaskManager 管理任务、取消和资源，模型 tool-call ID 关联展示，不能代替任务注册票据。主会话可委派只读调查给 explorer；角色与工具随该会话的实际能力装配。委派默认省略 `model` 覆盖以保留定义自身模型（explorer/只读审查保持其大窗口定义模型，不用小窗口 profile 覆盖）；后台只读审查运行期间避免并发修改其审查文件；explorer 证据足够即收尾（每文件最多完整读一次，之后 Grep+小片段，未知写 unknown，40 步内交付）；`resume_thread_id` + `send_only` 催问只要求立即返回已确认发现与 unknown、不再调用工具。[工具实现](../../peri-middlewares/src/subagent/tool/define/sub_agent_tool.rs)
 
 每个 child 拥有自己的 thread、MQ 和任务作用域。相同 workspace 或 MCP 连接上的父、子及并行 child 可各自持有 Bash 任务。内置或受信远端 Workspace 接收由宿主注入的 `_meta["peri/taskOwner"]`，按直接发起会话过滤任务查询、取消和订阅；身份来自宿主，连接的认证由部署负责。通用 MCP 客户端仍可按该服务自己的任务语义使用。[任务归属元数据](../../peri-middlewares/src/mcp/client/task_owner_metadata.rs) · [Workspace 归属测试](../../mcp-packages/workspace/src/workspace_tasks_wire_test/task_owner_listing.rs)
 

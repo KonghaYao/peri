@@ -26,7 +26,7 @@
 
 同一 assistant step 的全部工具结果在写入 transcript 前共享单步合计预算 `min(8_000, window/10)` tokens（按字符 `chars/4` 估算；64k=6,400、32k=3,200、200k=8,000；主会话与子代理按各自窗口执行，位于 `peri-agent/src/agent/stages/tool_dispatch/tool_output_budget.rs`）。超出时按模型调用顺序截断正文并附加明确的已显示/总 token 标记：每个 `tool_call` 仍保留自己的 `tool_result` 消息与既有 ID/配对，不丢弃结果、不改变 MCP 工具名、不把原始完整输出回灌 `system_reminder`；小输出批次保持原样。Read 结果按完整行截断，标记给出已显示行数、建议下一 `offset`/`limit` 并提示可编辑已显示行；预算耗尽时保留尽量多的前缀或返回缩小范围/分步调用的短提示，只有预算真正耗尽时才允许空结果。截断后的内容进入 transcript 与 token 估算，显示事件仍可保留完整输出。后台子代理完成通知注入父会话时，成功报告正文同样限制在 4,000 tokens（保留头尾）并注明完整报告在子线程中可经 `resume` 取回，避免完成提醒绕开单步预算。
 
-摘要与续接提示（`compact_v2/descriptions/summary_system_prompt.md`、`summary_user_prompt.md` 与 `peri-acp-types/src/compact.rs` 的 `CONTINUATION_HINT`）明确摘要与保留尾是下一步工作的记忆：压缩后从摘要的当前任务与可执行下一步继续推进，不为了恢复已总结文件而批量/整文件重读；需要精确原文编辑时只读取最小必要片段（`offset`/`limit`），读后立即 `Edit`/`Write` 或验证。摘要输出需记录已读/已改文件状态与明确下一步，不得把“重读已总结文件”列为默认下一步；这些内部提示仅进入摘要生成与续接消息，不展示内部 prompt 列表到用户 UI。
+摘要与续接提示（`compact_v2/descriptions/summary_system_prompt.md`、`summary_user_prompt.md`、`peri-acp-types/src/compact.rs` 的 `CONTINUATION_HINT` 与主系统提示 `07_runtime.md`）明确摘要与保留尾是下一步工作的记忆：压缩后从摘要的当前任务与可执行下一步继续推进，不为了恢复已总结文件而批量/整文件重读；摘要必须携带跨多次压缩持续保留的**累计已修改文件清单**（所有成功 Edit/Write/Bash 写入的文件及一句话改动，不得丢弃历史修改，最终答复覆盖全部历史修改）与**待编辑 verbatim 片段**（每个下一/待执行 Edit/Write 的文件路径、最小唯一可逐字复制的 `old_string` 原文与目标替换/意图，声明这些片段已保存在摘要中、可直接用于 Edit 而无需重读整文件；仅保存立即待改片段，32k 目标约 2,188 tokens 时优先保留全部修改清单与最关键 1–2 个片段）。下一步必须是具体可执行动作（直接 Edit 或验证命令），不得把重读整文件列为步骤；确需原文时仅允许先 Grep 定位、再只读 10–40 行并立刻编辑。摘要输出需记录已读/已改文件状态与明确下一步，不得把“重读已总结文件”列为默认下一步；这些内部提示仅进入摘要生成与续接消息，不展示内部 prompt 列表到用户 UI。
 
 [请求回执](../../peri-agent/src/session/transcript/coverage.rs) 由最终请求的来源 ID 和实际内容版本产生，随有效模型响应一起提交；版本哈希按已提交条目缓存，仅在内容替换或破坏性变更后失效，请求与核对路径都比较缓存值。
 

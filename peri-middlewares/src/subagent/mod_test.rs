@@ -716,6 +716,22 @@ fn subagent_section_declaration_shape() {
             && content.contains("verify the loaded definition before choosing parallelism"),
         "缺少 metadata 时必须验证定义或保守执行"
     );
+    assert!(
+        content.contains("Do not pass the `model` parameter by default")
+            && content.contains("explorer and other read-only review roles")
+            && content.contains("small-window profile such as `sonnet`"),
+        "子代理模型默认不覆盖与 explorer 保护指引必须保留"
+    );
+    assert!(
+        content.contains(
+            "wait for its report or let it finish the snapshot review before modifying them"
+        ),
+        "后台只读审查期间避免并发修改的指引必须保留"
+    );
+    assert!(
+        content.contains("immediately return confirmed findings plus explicit unknowns without calling more tools"),
+        "send_only 催问收尾应要求立即返回已确认发现与 unknown"
+    );
 }
 
 /// [M2] frontmatter `model` 未知档位必须 typed 拒绝（不静默回退父模型）。

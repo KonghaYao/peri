@@ -113,4 +113,11 @@ fn test_current_continuation_prioritizes_archived_skills_and_targeted_checks() {
     assert!(CONTINUATION_HINT.contains("minimal necessary slice (offset/limit)"));
     assert!(CONTINUATION_HINT.contains("edit or verify immediately"));
     assert!(CONTINUATION_HINT.contains("do not pre-read all files before acting"));
+    assert!(CONTINUATION_HINT.contains("cumulative modified-files list"));
+    assert!(CONTINUATION_HINT.contains("preserve it across later compactions"));
+    assert!(CONTINUATION_HINT.contains(
+        "cover every historical modification in the final answer, not just the latest round"
+    ));
+    assert!(CONTINUATION_HINT.contains("pending-edit verbatim snippets"));
+    assert!(CONTINUATION_HINT.contains("edited directly without re-reading the whole file"));
 }

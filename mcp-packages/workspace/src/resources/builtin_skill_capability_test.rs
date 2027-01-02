@@ -346,6 +346,19 @@ fn explorer_definition_relies_on_prompt_not_tool_allowlist() {
         body.contains("READ-ONLY"),
         "工具白名单已移除，提示词必须保留只读约束"
     );
+    assert!(
+        body.contains("output the report immediately")
+            && body.contains("Read each file in full at most once")
+            && body.contains("use Grep and small slices only"),
+        "explorer 必须有证据充分即收尾、不重复整读的指引"
+    );
+    assert!(
+        body.contains("write `unknown`")
+            && body.contains("Cite only lines you actually read")
+            && body.contains("do not reopen an investigation round")
+            && body.contains("within 40 steps"),
+        "explorer 必须有 unknown、只引用已读行与步数收尾指引"
+    );
 }
 
 #[test]

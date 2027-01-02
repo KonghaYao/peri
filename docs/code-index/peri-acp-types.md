@@ -77,6 +77,7 @@ typed schema、默认值、领域合并、scope/revision/explain/update 归
 | --- | --- |
 | 配置契约 | `CompactConfig`；`deserialize_threshold_range`；`apply_env_overrides`；工具语义由 `BaseTool::context_retention`/builtin 声明提供，配置不提升未知副作用的可删除权限 |
 | 执行结果契约 | `CompactOutcome::{Applied,Failed}`。旧策略与 `FullEscalationReason` 仅作兼容 |
+| 续接标记 | `CONTINUATION_HINT`（单行完整首行）+ `is_continuation_hint` 兼容旧标记；要求从累计修改清单与下一步继续、用摘要 pending-edit verbatim 片段直接编辑、最小片段读取后立即编辑，最终答复覆盖全部历史修改 |
 | 提取函数 | `extract_file_info`（解析 `[最近读取的文件: ...]` 前缀）；`extract_skill_names`（解析 `[激活的 Skill 指令: ...]` 前缀） |
 
 ### tools（src/tools.rs）

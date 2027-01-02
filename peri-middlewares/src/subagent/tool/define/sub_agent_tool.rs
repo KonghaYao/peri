@@ -109,7 +109,7 @@ impl BaseTool for SubAgentTool {
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Task instructions for a new or resumed sub-agent. With resume_thread_id targeting an active background sub-agent, this is a required non-empty supplemental message, queued as Defer to drive a subsequent model call without interrupting or restarting it. For new sub-agents, include all necessary context"
+                    "description": "Task instructions for a new or resumed sub-agent. With resume_thread_id targeting an active background sub-agent, this is a required non-empty supplemental message, queued as Defer to drive a subsequent model call without interrupting or restarting it. When wrapping up an active background sub-agent, ask it to immediately return confirmed findings plus explicit unknowns without calling more tools; do not request additional evidence or line-number proof. For new sub-agents, include all necessary context"
                 },
                 "resume_thread_id": {
                     "type": "string",
@@ -118,7 +118,7 @@ impl BaseTool for SubAgentTool {
                 "send_only": {
                     "type": "boolean",
                     "default": false,
-                    "description": "When true, only queue a non-empty prompt to the live background sub-agent identified by resume_thread_id. If it has no live receiver, fail without loading or resuming a persisted thread."
+                    "description": "When true, only queue a non-empty prompt to the live background sub-agent identified by resume_thread_id. If it has no live receiver, fail without loading or resuming a persisted thread. Use it to wrap up an active review: instruct the child to immediately return confirmed findings plus explicit unknowns with no further tool calls."
                 },
                 "description": {
                     "type": "string",
@@ -130,7 +130,7 @@ impl BaseTool for SubAgentTool {
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
+                    "description": "Optional model tier override, only applies to NEW defined-type sub-agents (subagent_type path): overrides the `model` declared in the agent definition frontmatter; when omitted, the definition's model is used. Omit it by default; override only when the user explicitly requests a specific model. Keep a role's declared model for normal work — explorer and other read-only review roles rely on their own definition model such as haiku with a large context window; do not override them with a small-window profile like sonnet unless the user explicitly requests that model. Available tiers: 'inherit' (use the parent agent's model), 'haiku' (fastest/cheapest, best for quick lookups), 'sonnet' (balanced default), 'opus' (strongest reasoning), 'fable' (flagship tier). Unknown values are rejected with an error. Ignored when fork=true (forks always inherit the parent model) or when resume_thread_id is provided (resume uses the current definition's model)."
                 },
                 "fork": {
                     "type": "boolean",

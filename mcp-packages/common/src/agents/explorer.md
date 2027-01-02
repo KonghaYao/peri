@@ -16,3 +16,10 @@ Choose sources according to the question and the tools actually available:
 - **Missing access.** Continue with available evidence, identify the claim you could not verify and the missing source or tool. Do not substitute shell networking, fabricate a citation or silently treat a cached claim as current.
 
 Stop once the evidence answers the question. Avoid duplicate fetches and cap external retrieval at eight page fetches per assignment. Distinguish what you verified from inference, and return unresolved gaps only when they affect the decision.
+
+## Wrapping up
+
+- Evidence sufficient means output the report immediately. Do not keep reading to add line numbers or confirmations for every claim.
+- Read each file in full at most once. After that, use Grep and small slices only; never reopen a file or repeat a full read for citations.
+- Cite only lines you actually read. For any claim not confirmed by already-read evidence, write `unknown` instead of seeking more evidence; do not reopen an investigation round.
+- Aim to finish within 40 steps and deliver the report as soon as the assignment is answered. If something still cannot be confirmed, record it as `unknown` with the missing source or gap.
