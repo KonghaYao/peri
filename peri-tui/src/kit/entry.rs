@@ -194,6 +194,7 @@ pub async fn run_kit_fullscreen(
     {
         let cfg = app.services.peri_config.read();
         crate::i18n::init(cfg.config.language.as_deref());
+        crate::i18n::bind_ui_language();
         // 加载配置中的主题（默认 peri-dark）
         let theme_name = atoms::TUI_CONFIG_HANDLE
             .get()

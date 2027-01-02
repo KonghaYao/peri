@@ -983,3 +983,61 @@ fn workspace_read_and_edit_cards_keep_header_suffix() {
         );
     }
 }
+
+/// Info 注记超过可用列宽时按宽度折行并保留完整正文，不得尾部截断成省略号。
+#[test]
+fn info_system_note_wraps_instead_of_truncating() {
+    let grid = GridSpec::grid_for(220);
+    let tail = "TAIL_SENTINEL";
+    let text = format!(
+        "Async compaction completed (141 messages, ~118869 tokens saved (est.), context 92% → 34%, 0 files, 0 skills) — {tail}"
+    );
+    let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+        text,
+        level: TuiNoteLevel::Info,
+        content_hash: 203,
+        standalone: true,
+    });
+    let lines = render::vm_to_lines(&vm, &grid);
+    assert!(lines.len() > 1, "长完成提示应在内容列宽内折行: {lines:?}");
+    for line in &lines {
+        let rendered = super::line_text(line);
+        assert!(
+            !rendered.contains('…'),
+            "不得用省略号截断正文: {rendered:?}"
+        );
+        assert!(
+            rendered.width() <= grid.line_width() as usize,
+            "折行后每行不得超过网格宽度: {rendered:?}"
+        );
+    }
+    let joined = super::all_text(&lines);
+    assert!(joined.contains("Async compaction completed"));
+    assert!(joined.contains(tail), "折行不得丢失尾部正文: {joined}");
+    assert!(
+        super::line_text(&lines[1]).contains('\u{2502}'),
+        "续行保留过程区竖线前缀: {:?}",
+        super::line_text(&lines[1])
+    );
+}
+
+/// 窄宽度下同样完整折行，不丢正文。
+#[test]
+fn info_system_note_wraps_at_standard_width() {
+    let grid = GridSpec::grid_for(80);
+    let tail = "END_OF_NOTE";
+    let text = format!(
+        "上下文压缩完成 （压缩 141 条消息，估算节省 118869 tokens，上下文占用 92% → 34%） — {tail}"
+    );
+    let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+        text,
+        level: TuiNoteLevel::Info,
+        content_hash: 204,
+        standalone: true,
+    });
+    let lines = render::vm_to_lines(&vm, &grid);
+    assert!(lines.len() > 1);
+    let joined = super::all_text(&lines);
+    assert!(!joined.contains('…'));
+    assert!(joined.contains(tail));
+}

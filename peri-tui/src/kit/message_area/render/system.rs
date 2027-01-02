@@ -74,18 +74,27 @@ pub(super) fn render_system_note_lines(
         TuiNoteLevel::Info => {
             // [用户定案 2026-10-14] 注记不画 `── label ──` 横线——走普通过程行：
             // 左缘标记列 `│` + 正文（与 reasoning 摘要同形），不填充行尾。
-            let label = clean.first().cloned().unwrap_or_default();
-            let mut spans = super::helpers::process_first_prefix(
-                env,
-                grid,
-                "\u{2502}",
-                Style::default().fg(sem.text.dim),
-            );
-            spans.push(Span::styled(
-                crate::truncate::truncate_to_width(&label, grid.process_content_width()),
-                Style::default().fg(sem.text.dim),
-            ));
-            vec![Line::from(spans)]
+            // 内容超过可用列宽时按宽度折行，完整保留正文而不是尾部截断。
+            let text_style = Style::default().fg(sem.text.dim);
+            let width = grid.process_content_width();
+            let mut lines = Vec::new();
+            for line in clean.iter().filter(|line| !line.is_empty()) {
+                for wrapped in peri_tui_components::text::wrap_by_width(line, width) {
+                    let mut spans = if lines.is_empty() {
+                        super::helpers::process_first_prefix(env, grid, "\u{2502}", text_style)
+                    } else {
+                        super::helpers::process_cont_prefix(grid, sem.text.dim)
+                    };
+                    spans.push(Span::styled(wrapped, text_style));
+                    lines.push(Line::from(spans));
+                }
+            }
+            if lines.is_empty() {
+                lines.push(Line::from(super::helpers::process_first_prefix(
+                    env, grid, "\u{2502}", text_style,
+                )));
+            }
+            lines
         }
         TuiNoteLevel::Warning => {
             let (symbol, color) = (super::helpers::sym(env).warning, sem.status.warning);
