@@ -698,10 +698,14 @@ async fn archived_skill_body_is_absent_and_the_first_request_requires_reload() {
     )
     .unwrap()
     .unwrap();
-    let summary =
-        crate::agent::compact_v2::generation::generate(messages, &FixedSummaryModel, &config)
-            .await
-            .unwrap();
+    let summary = crate::agent::compact_v2::generation::generate(
+        messages,
+        &FixedSummaryModel,
+        &config,
+        crate::agent::compact_v2::generation::SummaryWindow::default(),
+    )
+    .await
+    .unwrap();
     let (change, _) = segment
         .prepare(&transcript, &config, &retention, &summary)
         .unwrap();

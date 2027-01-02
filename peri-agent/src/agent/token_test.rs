@@ -999,23 +999,6 @@ fn test_estimated_tool_tokens_enables_early_compact_warning() {
 }
 
 #[test]
-fn test_post_compaction_threshold_rearms_only_below_threshold() {
-    let mut tracker = TokenTracker::default();
-    assert!(tracker.threshold_trigger_armed(20_800));
-    tracker.record_post_compaction_estimate(22_500);
-    assert!(!tracker.threshold_trigger_armed(20_800));
-    tracker.clear_post_compaction_estimate_below(22_600, 20_800);
-    assert!(!tracker.threshold_trigger_armed(20_800));
-    tracker.clear_post_compaction_estimate_below(20_799, 20_800);
-    assert!(tracker.threshold_trigger_armed(20_800));
-    tracker.record_post_compaction_estimate(22_500);
-    tracker.reset();
-    assert!(!tracker.threshold_trigger_armed(20_800));
-    tracker.record_post_compaction_estimate(18_000);
-    assert!(tracker.threshold_trigger_armed(20_800));
-}
-
-#[test]
 fn test_settled_compaction_sample_requires_new_growth() {
     let mut tracker = TokenTracker::default();
     assert!(tracker.refresh_input_estimate(1_000));

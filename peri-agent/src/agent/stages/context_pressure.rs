@@ -35,10 +35,14 @@ pub(crate) fn refresh(ctx: &StageContext) -> AgentResult<bool> {
         .refresh_preflight(estimate))
 }
 
-/// 请求中不可被压缩移除的固定前缀估算：基础 system、env、外部指令与 direct 工具定义。
+/// 请求中不可被压缩移除的固定前缀估算：基础 system、env、外部指令与 direct 工具定义，
+/// 加上 pin 阶段绑定的动态 system 贡献补差（`prompt_suffix_tokens`）。
 /// 压缩只替换历史消息，固定前缀高于比例阈值时无法靠压缩把上下文压回阈值以下。
 pub(crate) fn fixed_prefix_tokens(ctx: &StageContext) -> u64 {
     let tools = visible_tools(ctx);
     let tool_refs: Vec<_> = tools.iter().map(|tool| tool.as_ref()).collect();
-    ctx.runtime.llm.estimate_request_tokens(&[], &tool_refs)
+    ctx.runtime
+        .llm
+        .estimate_request_tokens(&[], &tool_refs)
+        .saturating_add(ctx.compact.token_tracker.read().prompt_suffix_tokens())
 }

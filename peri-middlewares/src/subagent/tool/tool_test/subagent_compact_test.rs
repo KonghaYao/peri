@@ -9,6 +9,7 @@ use super::subagent_compact_fixture::{
 };
 use super::RecordingBridge;
 use peri_acp_types::compact::CompactConfig;
+use peri_acp_types::event_v2::ObserveEvent;
 use peri_agent::messages::BaseMessage;
 use peri_agent::session::subagent::SubagentLlmSource;
 use peri_agent::tools::BaseTool;
@@ -568,5 +569,70 @@ async fn nested_subagent_inherits_child_session_compact_policy() {
             .map(|budget| budget.context_window),
         Some(WORK_WINDOW),
         "孙代理模型窗口未知时回退子会话窗口"
+    );
+}
+
+#[tokio::test]
+async fn child_model_default_window_overrides_parent_small_window() {
+    const PARENT_WINDOW: u32 = 64_000;
+    const CHILD_DEFAULT_WINDOW: u32 = 200_000;
+    let dir = tempfile::tempdir().unwrap();
+    write_agent_def(dir.path(), "compact-agent");
+    let bridge = Arc::new(RecordingBridge {
+        observes: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let summary = SummaryModel::new();
+    let host = compact_host(
+        dir.path(),
+        "fixture-subagent-child-window",
+        PARENT_WINDOW,
+        Arc::clone(&summary) as Arc<dyn Model>,
+        Arc::clone(&bridge),
+    )
+    .await;
+    let results = Arc::new(AtomicUsize::new(0));
+    // 子模型 profile 未配置 contextWindow 时解析为 200k；父会话配置 64k。
+    let model = ScriptedCompactModel::new(Some(CHILD_DEFAULT_WINDOW), 0);
+    let tool = host.bind(
+        super::with_agent_face(
+            compact_tool(&host.cwd, &model, Arc::clone(&results)),
+            dir.path(),
+        )
+        .await,
+    );
+    let prompt = "x".repeat(412_000); // ≈103k tokens：超过父 64k 阈值，但低于子 200k 阈值
+    let receipt = tool
+        .invoke(
+            serde_json::json!({
+                "subagent_type": "compact-agent",
+                "prompt": prompt,
+            }),
+            host.context(&[]),
+        )
+        .await
+        .expect("后台启动应成功");
+    assert!(receipt.contains("Background task"), "{receipt}");
+    let completed = host.wait_background_completion().await;
+    assert!(completed.success, "子代理应成功完成：{}", completed.output);
+    assert_eq!(
+        summary.call_count(),
+        0,
+        "103k tokens under the child model's 200k window must not trigger compaction"
+    );
+    let events = bridge.observes.lock().unwrap().clone();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            ObserveEvent::CompactScheduled { .. }
+                | ObserveEvent::CompactStarted { .. }
+                | ObserveEvent::MessagesCompacted { .. }
+        )),
+        "父 64k 窗口不得误用于子代理压缩触发: {events:?}"
+    );
+    assert_eq!(model.requests().len(), 1);
+    let request = serde_json::to_string(&model.requests()[0]).unwrap();
+    assert!(
+        request.len() > 400_000,
+        "request must carry the ~103k-token prompt so the check is meaningful"
     );
 }

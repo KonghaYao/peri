@@ -16,9 +16,9 @@
 
 配置见 [CompactConfig](../../peri-acp-types/src/compact.rs)。开关 `async_compact_enabled` 默认开启，旧键 `auto_compact_enabled` 作为反序列化别名继续可读；Async Compact 触发阈值 `async_compact_threshold` 默认为窗口的 65%（200k 窗口为 130,000 tokens），硬顶 95%（超出按 95% clamp；显式配置如 0.90 仍按配置执行；请求准入硬顶为窗口扣除输出预留 `window/25`，约 96%），旧键 `auto_compact_threshold` 同样作为别名可读。已废弃的目标水位 `auto_compact_target` 不再有对应字段，旧键被 serde 忽略且不参与任何行为。非法阈值（负数或非有限数）回落默认 0.65，不再 clamp 成 0.0 的必触发值。驻留预算 `max_resident_history_bytes` 默认为 128 MiB，0 关闭。该值只统计**活跃自有区**（不含 inherited 与已排除原文）的 reserved bytes，不能推断进程 RSS；超限触发后记录水位，需超过上次触发水位才会再次触发（滞后），避免继承区或易失原文造成空转。关闭 Async Compact 仍恢复已提交的摘要和旧投影。
 
-`compact_user_message_max_tokens`（默认 20,000）控制压缩后保留尾部的 token 预算；实际预算同时不超过窗口的五分之一，并收缩为比例阈值扣除不可压缩固定请求前缀（基础 system、direct 工具定义、env、外部指令）后的余量。固定请求前缀本身已越过阈值时（如 32k 窗口冻结 system 与工具定义约 22k，占 69%），尾部预算为 0 且比例阈值暂停，只由硬顶输入预算与驻留门控触发压缩，避免压缩后仍贴近硬顶导致新增少量内容就反复压缩。尾部只保留最近的活跃自有条目，前缀中旧 assistant/tool 工作、旧摘要、提醒、受保护证据和用户消息一并进入摘要输入，不再按保留策略或保护边界筛选。外部 Codex 兼容层的后台预压缩与 post-turn 阈值（默认 0）以及 OpenAI 原生 compaction item / `compaction_trigger` 能力分支尚未启用，作为后续扩展点。
+`compact_user_message_max_tokens`（默认 20,000）控制压缩后保留尾部的 token 预算；实际预算同时不超过窗口的五分之一，并收缩为比例阈值扣除不可压缩固定请求前缀（基础 system、direct 工具定义、env、外部指令，以及 pin 阶段绑定的动态 system 贡献补差 `prompt_suffix_tokens`）与摘要预留后的余量。摘要预留取 `summary_max_tokens`，且不超过窗口四分之一与比例阈值的一半：64k 窗口下为 16k，固定前缀 22–25k、摘要 2.5–4.5k 时压缩后的基础估算约 28–30k，明显低于 41,600 的 65% 阈值并留出 11k 以上余量；200k 窗口仍保持 20k 的配置上限。固定请求前缀本身已越过阈值时（如 32k 窗口冻结 system 与工具定义约 22k，占 69%），尾部预算为 0 且比例阈值暂停，只由硬顶输入预算与驻留门控触发压缩，避免压缩后仍贴近硬顶导致新增少量内容就反复压缩。摘要长度目标同样按硬顶余量自适应：目标取 `min(summary_max_tokens, 模型已解析单次输出上限, max(512, (硬顶 - 固定前缀)/4))`，摘要请求的 `max_tokens` 取 `min(模型已解析单次输出上限, target * 2)`（未声明输出上限的 provider 仅在窗口收紧目标时写入该上界）。32k 窗口固定前缀 22k 时余量 8,720 → 目标 2,180、首轮目标 1,090、`max_tokens` 4,360，压后估算约 24–25k（≤78%、距硬顶 5k+）；64k 窗口目标 9,860、首轮 4,930、`max_tokens` 19,720；200k 窗口余量远大于 16k 目标，保持 16,000/8,000 与 32,000 不变。固定前缀的 `prompt_suffix_tokens` 保证首轮比例检查也使用完整 system 估算（不含未绑定时的纯估算）。尾部只保留最近的活跃自有条目，前缀中旧 assistant/tool 工作、旧摘要、提醒、受保护证据和用户消息一并进入摘要输入，不再按保留策略或保护边界筛选。外部 Codex 兼容层的后台预压缩与 post-turn 阈值（默认 0）以及 OpenAI 原生 compaction item / `compaction_trigger` 能力分支尚未启用，作为后续扩展点。
 
-纯前缀替换不设保护规则、工具 retention/回执保护、旧摘要保护、最小收益门槛、排除区间或碎片多段迭代。边界只保证协议有效：若尾部预算边界会拆开 `tool_call` / `tool_use` 与 `tool_result` 配对，边界推进到该交换最后一条结果之后，使整个交换进入压缩前缀，尾部其余消息逐字节保持原样；不再向后收缩到调用消息，否则单个超出尾部预算的大并行工具批次会把前缀压到只剩旧摘要。若按预算选出的前缀只包含既有摘要，则把剩余活跃历史一并纳入前缀以取得进展；活跃历史只剩摘要时没有可压缩内容。继承的 ancestor 区只读，不参与自有区压缩。一次压缩后上下文只剩 compact 信息与保留尾部；摘要消息本身在后续压缩中不被特殊保护，可再次进入前缀被新摘要替换。同一压力样本只调度一次，压缩发布后需要新的正增长或压力证据才会再次触发主动阈值压缩。比例阈值只在固定请求前缀低于阈值且上次压缩后的估算已回落到阈值以下时待命；固定前缀已超过阈值或压缩后仍停在阈值上方时暂停比例触发，直到观察到估算回落到阈值以下（硬顶与驻留门控不受影响）。
+纯前缀替换不设保护规则、工具 retention/回执保护、旧摘要保护、最小收益门槛、排除区间或碎片多段迭代。边界只保证协议有效：若尾部预算边界会拆开 `tool_call` / `tool_use` 与 `tool_result` 配对，边界推进到该交换最后一条结果之后，使整个交换进入压缩前缀，尾部其余消息逐字节保持原样；不再向后收缩到调用消息，否则单个超出尾部预算的大并行工具批次会把前缀压到只剩旧摘要。若按预算选出的前缀只包含既有摘要，则把剩余活跃历史一并纳入前缀以取得进展；活跃历史只剩摘要时没有可压缩内容。继承的 ancestor 区只读，不参与自有区压缩。一次压缩后上下文只剩 compact 信息与保留尾部；摘要消息本身在后续压缩中不被特殊保护，可再次进入前缀被新摘要替换。同一压力样本只调度一次，压缩发布后需要新的正增长或压力证据才会再次触发主动阈值压缩。比例阈值只在固定请求前缀低于阈值时待命；固定前缀已超过阈值时暂停比例触发，只保留硬顶与驻留门控。压缩后估算仍高于阈值不暂停比例触发：真实估算（含摘要生成期增长）高于阈值时，新的正增长会再次按比例压缩，直到回落；估算回落至阈值以下则立即恢复待命。
 
 压缩前的活跃前缀条目全部标记 `excluded` 与 `superseded_by = 摘要 ID`；摘要携带 `compact_range`（`source` 指向前缀首尾，`after = None` 使摘要位于自有区最前，`prior_receipts` 保留仍存活跃来源的已提交回执），因此已发布摘要替换整个前缀而不只是某个连续工具交换。
 
@@ -27,7 +27,7 @@
 ## 生成、发布与让出
 
 1. [PendingCompact](../../peri-agent/src/agent/stages/compact/pending.rs) 固定会话、来源、有效前缀和内容版本。执行器仅收到被压缩前缀的模型可见消息副本与生成配置，不持有历史写入权。跳过和生成期间都不会在 transcript 预写占位行；TUI 的压缩中提示只是本地展示层状态，不进入历史。
-2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。摘要请求超过模型上下文窗口时从最旧的历史消息开始裁剪并重试同一逻辑请求；裁完仍超窗时把 provider 的超窗错误原样返回。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
+2. [生成器](../../peri-agent/src/agent/compact_v2/generation.rs) 独立运行。摘要请求上限默认 3 次，整项工作超时 180 秒。截断时回填已得正文，无正文只允许一次缩短目标后的再生成。摘要预算按窗口硬顶余量收紧长度目标与请求 `max_tokens`（见上文公式；200k 保持 16,000/8,000/32,000，64k 为 9,860/4,930/19,720，32k 固定前缀 22k 时为 2,180/1,090/4,360），保留现有恢复循环。摘要请求超过模型上下文窗口时从最旧的历史消息开始裁剪并重试同一逻辑请求；裁完仍超窗时把 provider 的超窗错误原样返回。模型视图在启动生成前释放，正文缓存按实例、修订和 provider 能力区分。[模型视图测试](../../peri-agent/src/agent/stages/model_view_test.rs)
 3. 发布前重查归属、配置、前缀/历史版本与工具配对。无关的尾部追加允许保留并出现在压缩后尾部之后；摘要未净缩小、内容校验失败、版本不匹配或生成失败只丢弃本次摘要并保留原内容，不升级为致命 `LlmError`：请求仍可装入窗口时良性跳过继续，仍超窗时照常发送请求，由 provider 返回超窗错误；摘要恢复预算耗尽仍以 `CompactRecoveryExhausted` 显式结束本轮。失败不永久拉黑同一快照，后续显式触发可重试（单次任务仍受 3 次逻辑请求与 180s 整项超时约束）。已发出的请求继续持有原快照。
 4. [Transcript](../../peri-agent/src/session/transcript/message_transcript.rs) 等待已有写入后提交摘要消息和替换关系。确认提交后才更新热态、释放已归档的自有正文并重建索引。结果不确定时必须重载。易失会话仍保留被排除的原文。
 5. [Runtime](../../peri-agent/src/agent/stages/compact/runtime.rs) 保留受阻请求的执行身份、Loop 入口已获准的输入 ID 和已耗迭代预算。停止当前请求撤销续跑，回退和关闭使任务失效。若重算后的实际估计值严格下降且仍超窗，可再启动一次前缀压缩；请求装入窗口后不再为达到某个目标水位继续迭代。普通摘要结果只在可发布的执行边界处理，不单独启动推理。会话结束当前轮时尚未完成的工作可在下一次进入同一会话时发布；收尾发布后若仍超窗，已启动的后续后台工作同样留待下一次进入时继续。
@@ -35,7 +35,7 @@
 ## 压缩中状态与可观察事件
 
 - `PendingCompact` 成功调度新的后台摘要任务时发出 `CompactScheduled`（`peri/agent_event` 为 `compact_scheduled`）；复用已有在途任务、调度失败、取消或没有可用压缩内容时不重发。它与提交发布阶段才发出的 `CompactStarted` 区分：Langfuse compact span 仍以发布阶段为起点，`CompactScheduled` 只驱动客户端的压缩中状态。
-- 提交成功发 `MessagesCompacted`（客户端 `compact_completed`，携带 `estimated_tokens_saved` 与压缩后估算 `estimated_tokens_after`）；未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
+- 提交成功发 `MessagesCompacted`（客户端 `compact_completed`，携带 `estimated_tokens_before`、`estimated_tokens_after` 与 `estimated_tokens_saved`）。事件在提交后先刷新模型视图再发出：`estimated_tokens_after` 是刷新后的真实压缩后估算（包含摘要生成期新增内容），`estimated_tokens_saved = estimated_tokens_before.saturating_sub(estimated_tokens_after)`，不再用发布时估算减冻结前缀本地节省量推断压缩后值；生成期增长导致仍高于阈值时如实展示。未提交结束（发布失败、取消、延后）发 `CompactEnded`（`compact_ended`，携带策略与 `outcome`）。普通 turn Stop 不取消后台任务；回退、历史替换（`/clear`、`/rewind`）或会话失效使任务失效并通知取消。
 - TUI 在消息流/当前回合的 SystemNote 区域显示一条本地压缩中行（`app-compact-compressing`，按稳定内容标记识别，不进入 transcript），压缩中行与完成提示作为独立可见行展示、不折进正文空档过程折叠组。`compact_completed` 清除该行并显示完成提示，`compact_ended`、回退、执行失败或会话重置清除该行。仅收到发布阶段 `CompactStarted`（旧端或调度事件缺失）时不注入该行，安全降级为只显示既有完成提示。完成时 TUI 用 `estimated_tokens_after` 立即刷新状态栏上下文占用（旧事件缺省时按 `estimated_tokens_saved` 扣减），后续 Act 的 `StateSnapshotMeta` 再以实际用量校正。
 - 后台任务跨 turn 存活，其压缩中行随 turn 结束归档到已提交展示区并保持可见，直到上述终态事件到达。事件出口按 turn 订阅，不跨 turn 保留发送权：若任务在 turn 结束后失败/超时，其终态在下一次进入同一会话的 Compact 边界发布时以 `CompactEnded` 收敛；期间回退、`/clear` 或会话重置会直接清除该行。
 
@@ -65,6 +65,6 @@ SQLite 与远端 PostgreSQL 共用 [排序与引用规则](../../peri-acp-types/
 
 ## 验证
 
-[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、65% 阈值与 95% 硬顶、200k 下 65% 触发与压后回落、32k 固定提示词（约占 69%）只在硬顶触发且不循环压缩、超窗前缀压缩、摘要请求超窗裁剪与 provider 错误返回、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
+[阶段与 SQLite 回归](../../peri-agent/src/agent/stages/compact_retry_test.rs) 覆盖前缀整段替换、尾部保留、工具配对边界对齐、65% 阈值与 95% 硬顶、200k 下 65% 触发与压后回落、32k 固定提示词（约占 69%）只在硬顶触发且不循环压缩、32k 自适应摘要预算收敛与 MaxTokens 恢复、首轮固定前缀含 pin 补差、超窗前缀压缩、摘要请求超窗裁剪与 provider 错误返回、快照版本失配丢弃、生成期追加、事务成功后的热态与冷恢复、显式回退、失败与停止；摘要预算单测见 [generation_test.rs](../../peri-agent/src/agent/compact_v2/generation_test.rs)。另见 [fork 与位置校验](../../peri-acp-types/src/store/history_test.rs)、[远端事务测试](../../peri-resources/src/sessions/remote/full_remote_test.rs)。远端实测需要独立的 PostgreSQL 测试环境。
 
 [返回 10 Agent 执行循环](10-agent-loop.md) · [设计目录](README.md)

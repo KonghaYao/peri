@@ -166,9 +166,14 @@ async fn compact(session: &Arc<Session>, _cwd: &str) {
     .unwrap()
     .unwrap();
     assert!(messages.iter().any(|m| m.id() == old));
-    let summary = crate::agent::compact_v2::generation::generate(messages, &SummaryModel, &config)
-        .await
-        .unwrap();
+    let summary = crate::agent::compact_v2::generation::generate(
+        messages,
+        &SummaryModel,
+        &config,
+        crate::agent::compact_v2::generation::SummaryWindow::default(),
+    )
+    .await
+    .unwrap();
     let (change, _) = segment
         .prepare(&transcript, &config, &tools, &summary)
         .unwrap();

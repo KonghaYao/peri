@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::CompactReason;
 use crate::agent::compact_v2::handoff::HandoffSnapshot;
 use crate::agent::compact_v2::{generation, CompactConfig};
 use crate::agent::events::CompactStrategy;
@@ -125,7 +126,12 @@ impl PendingCompact {
         self.state.lock().job.as_ref().map(|job| job.ready.clone())
     }
 
-    pub(super) fn start(&self, ctx: &StageContext, config: &CompactConfig) -> AgentResult<bool> {
+    pub(super) fn start(
+        &self,
+        ctx: &StageContext,
+        config: &CompactConfig,
+        reason: CompactReason,
+    ) -> AgentResult<bool> {
         let Some(worker) = ctx.compact.compact_llm.clone() else {
             return Ok(false);
         };
@@ -139,11 +145,14 @@ impl PendingCompact {
             }
             state.epoch
         };
-        let context_window = ctx
+        let context_budget = ctx
             .compact
             .context_budget
             .as_ref()
-            .map(|budget| budget.context_window);
+            .filter(|budget| budget.context_window > 0);
+        let context_window = context_budget.map(|budget| budget.context_window);
+        let hard_cap_tokens = context_budget
+            .map(|budget| u64::from(budget.context_window.saturating_sub(budget.output_reserve)));
         let fixed_prefix_tokens = super::context_pressure::fixed_prefix_tokens(ctx);
         let (session, snapshot, messages) = {
             let transcript = ctx.session.transcript.read();
@@ -174,18 +183,45 @@ impl PendingCompact {
         let step = ctx.session.turn.current_step();
         let attribution = ctx.model_call_context("compact", format!("compact:{step}:{operation}"));
         let settings = config.clone();
+        let window = generation::SummaryWindow {
+            context_window,
+            hard_cap_tokens,
+            fixed_prefix_tokens,
+        };
         let (signal, ready) = watch::channel(());
         let task = tokio::spawn(async move {
             let _completion = signal;
             let model = ScopedModel::new(worker.as_ref(), attribution);
             tokio::time::timeout(
                 Duration::from_secs(180),
-                generation::generate(messages, &model, &settings),
+                generation::generate(messages, &model, &settings, window),
             )
             .await
             .map_err(|_| AgentError::LlmError("background compact timed out".into()))?
         });
-        tracing::debug!(step, operation, "scheduled asynchronous compact");
+        let tokens = ctx
+            .compact
+            .token_tracker
+            .read()
+            .estimated_context_tokens()
+            .unwrap_or(0);
+        let threshold = context_window.filter(|window| *window > 0).map(|window| {
+            (f64::from(window) * config.effective_async_compact_threshold()).ceil() as u64
+        });
+        let tail_budget = snapshot.tail_budget();
+        tracing::info!(
+            step,
+            operation,
+            trigger = reason.as_str(),
+            tokens,
+            threshold,
+            fixed_prefix_tokens,
+            tail_budget,
+            context_window,
+            agent_id = %ctx.session.agent_id,
+            session_id = ?ctx.project_session_id(),
+            "scheduled asynchronous compact"
+        );
         // CompactScheduled must be emitted before the job becomes visible so a
         // follow-up publish (CompactStarted) can never be observed first.
         ctx.runtime

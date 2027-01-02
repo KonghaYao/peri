@@ -809,10 +809,10 @@ pub enum ExecutorEvent {
         /// 被压缩或投影的消息数量。
         #[serde(default)]
         affected_count: usize,
-        /// 估算节省的 token 数量。
+        /// 压缩前估算与刷新后估算之差（不虚报回落时可为 0）。
         #[serde(default)]
         estimated_tokens_saved: u64,
-        /// 压缩后估算 token 数（用于完成时立即刷新上下文占用展示）。
+        /// 刷新后的压缩后估算 token 数（用于完成时立即刷新上下文占用展示）。
         #[serde(default)]
         estimated_tokens_after: u64,
         /// 压缩完成时从有效消息中提取的文件信息。

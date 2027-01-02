@@ -1,0 +1,160 @@
+//! SummaryBudget 窗口余量自适应回归：32k 收紧、64k 收敛、200k 保持。
+
+use super::generation::{SummaryBudget, SummaryWindow};
+use super::CompactConfig;
+use crate::error::AgentError;
+use peri_model::{ModelCapabilities, ModelRequest, ModelResponse, ModelStream};
+use tokio_util::sync::CancellationToken;
+
+struct BudgetModel {
+    output_limit: Option<u32>,
+}
+
+#[async_trait::async_trait]
+impl peri_model::Model for BudgetModel {
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
+
+    fn output_token_limit(&self) -> Option<u32> {
+        self.output_limit
+    }
+
+    async fn stream(
+        &self,
+        _: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelStream> {
+        unreachable!("summary budget tests never stream")
+    }
+
+    async fn complete(
+        &self,
+        _: ModelRequest,
+        _: CancellationToken,
+    ) -> peri_model::ModelResult<ModelResponse> {
+        unreachable!("summary budget tests never complete")
+    }
+}
+
+fn budget(
+    output_limit: Option<u32>,
+    context_window: Option<u32>,
+    hard_cap: Option<u64>,
+    fixed: u64,
+) -> SummaryBudget {
+    let model = BudgetModel { output_limit };
+    SummaryBudget::resolve(
+        &model,
+        &CompactConfig::default(),
+        SummaryWindow {
+            context_window,
+            hard_cap_tokens: hard_cap,
+            fixed_prefix_tokens: fixed,
+        },
+    )
+    .expect("valid summary budget")
+}
+
+#[test]
+fn thirty_two_k_window_bounds_summary_target_and_request_limit() {
+    let budget = budget(Some(32_000), Some(32_000), Some(30_720), 22_000);
+    // 硬顶 30,720 减固定前缀 22,000 的余量 8,720 取四分之一。
+    assert_eq!(budget.target_tokens, 2_180);
+    assert_eq!(budget.initial_target_tokens(), 1_090);
+    assert_eq!(budget.regeneration_target_tokens(), 545);
+    assert_eq!(budget.request_max_tokens(), Some(4_360));
+    assert!(budget.request_max_tokens().unwrap() < 32_000);
+}
+
+#[test]
+fn sixty_four_k_window_bounds_summary_target_below_provider_limit() {
+    let budget = budget(Some(32_000), Some(64_000), Some(61_440), 22_000);
+    // headroom = 61,440 - 22,000 = 39,440；四分之一 9,860。
+    assert_eq!(budget.target_tokens, 9_860);
+    assert_eq!(budget.initial_target_tokens(), 4_930);
+    assert_eq!(budget.regeneration_target_tokens(), 2_465);
+    assert_eq!(budget.request_max_tokens(), Some(19_720));
+}
+
+#[test]
+fn two_hundred_k_window_keeps_configured_target_and_provider_limit() {
+    for fixed in [0u64, 22_000] {
+        let budget = budget(Some(32_000), Some(200_000), Some(192_000), fixed);
+        assert_eq!(budget.target_tokens, 16_000);
+        assert_eq!(budget.initial_target_tokens(), 8_000);
+        assert_eq!(budget.regeneration_target_tokens(), 4_000);
+        assert_eq!(budget.request_max_tokens(), Some(32_000));
+    }
+}
+
+#[test]
+fn hard_cap_falls_back_to_window_output_reserve_when_absent() {
+    let budget = budget(Some(32_000), Some(32_000), None, 22_000);
+    assert_eq!(budget.target_tokens, 2_180);
+}
+
+#[test]
+fn undeclared_output_limit_only_sets_request_ceiling_when_window_shrinks_target() {
+    let limited = budget(None, Some(32_000), Some(30_720), 22_000);
+    assert_eq!(limited.target_tokens, 2_180);
+    assert_eq!(limited.request_max_tokens(), Some(4_360));
+
+    let unconstrained = budget(None, Some(200_000), Some(192_000), 0);
+    assert_eq!(unconstrained.target_tokens, 16_000);
+    assert_eq!(unconstrained.request_max_tokens(), None);
+}
+
+#[test]
+fn tiny_headroom_keeps_minimum_summary_target() {
+    let budget = budget(Some(32_000), Some(32_000), Some(30_720), 30_720);
+    assert_eq!(budget.target_tokens, 512);
+    assert_eq!(budget.initial_target_tokens(), 256);
+    assert_eq!(budget.request_max_tokens(), Some(1_024));
+}
+
+#[test]
+fn provider_output_limit_still_caps_target_below_window_bound() {
+    let budget = budget(Some(1_024), Some(32_000), Some(30_720), 22_000);
+    assert_eq!(budget.target_tokens, 1_024);
+    assert_eq!(budget.request_max_tokens(), Some(1_024));
+}
+
+#[test]
+fn invalid_summary_budget_config_is_rejected() {
+    let model = BudgetModel {
+        output_limit: Some(32_000),
+    };
+    let config = CompactConfig {
+        summary_max_tokens: 0,
+        ..CompactConfig::default()
+    };
+    assert!(matches!(
+        SummaryBudget::resolve(&model, &config, SummaryWindow::default()),
+        Err(AgentError::CompactSummaryBudgetInvalid { .. })
+    ));
+
+    let config = CompactConfig {
+        summary_max_requests: 0,
+        ..CompactConfig::default()
+    };
+    assert!(matches!(
+        SummaryBudget::resolve(
+            &model,
+            &config,
+            SummaryWindow {
+                context_window: Some(32_000),
+                ..Default::default()
+            },
+        ),
+        Err(AgentError::CompactSummaryBudgetInvalid { .. })
+    ));
+
+    let model = BudgetModel {
+        output_limit: Some(0),
+    };
+    assert!(matches!(
+        SummaryBudget::resolve(&model, &CompactConfig::default(), SummaryWindow::default()),
+        Err(AgentError::CompactSummaryBudgetInvalid { .. })
+    ));
+}
