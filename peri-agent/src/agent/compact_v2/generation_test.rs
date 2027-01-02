@@ -72,11 +72,13 @@ fn thirty_two_k_window_bounds_summary_target_and_request_limit() {
 #[test]
 fn sixty_four_k_window_bounds_summary_target_below_provider_limit() {
     let budget = budget(Some(32_000), Some(64_000), Some(61_440), 22_000);
-    // headroom = 61,440 - 22,000 = 39,440；四分之一 9,860。
-    assert_eq!(budget.target_tokens, 9_860);
-    assert_eq!(budget.initial_target_tokens(), 4_930);
-    assert_eq!(budget.regeneration_target_tokens(), 2_465);
-    assert_eq!(budget.request_max_tokens(), Some(19_720));
+    // headroom = 61,440 - 22,000 = 39,440；自适应 9,860，但窗口 1/10 收紧到 6,400。
+    assert_eq!(budget.target_tokens, 6_400);
+    assert_eq!(budget.initial_target_tokens(), 3_200);
+    assert_eq!(budget.regeneration_target_tokens(), 1_600);
+    // max(target*2=12,800, reasoning floor 8,192) = 12,800。
+    assert_eq!(budget.request_max_tokens(), Some(12_800));
+    assert!(budget.target_tokens <= 64_000 / 10);
 }
 
 #[test]
@@ -127,9 +129,10 @@ fn reasoning_floor_respects_window_half_and_provider_limit() {
     assert_eq!(capped.target_tokens, 2_180);
     assert_eq!(capped.request_max_tokens(), Some(4_096));
 
-    // 64k/200k 的目标两倍已高于 8,192，保持原值。
+    // 64k/200k 的目标两倍已高于 8,192，保持各自上限。
     let sixty_four = budget(Some(32_000), Some(64_000), Some(61_440), 22_000);
-    assert_eq!(sixty_four.request_max_tokens(), Some(19_720));
+    assert_eq!(sixty_four.target_tokens, 6_400);
+    assert_eq!(sixty_four.request_max_tokens(), Some(12_800));
     let two_hundred = budget(Some(32_000), Some(200_000), Some(192_000), 22_000);
     assert_eq!(two_hundred.request_max_tokens(), Some(32_000));
 }

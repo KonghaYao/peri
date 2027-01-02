@@ -48,62 +48,18 @@ pub(crate) struct PreparedHandoff {
 
 /// 压缩后保留尾部的 token 预算。
 ///
-/// 正常窗口（固定前缀低于比例阈值）除配置上限与窗口五分之一外，还要从比例
-/// 阈值余量中扣除与摘要生成同源的窗口自适应长度目标，使压缩后的基础估算
-/// （固定前缀 + 实际摘要 + 尾部）明显低于阈值。64k 窗口固定前缀约 22k 时目标
-/// 约 9.9k、尾部约 9.7k，足以完整保留一批 8–10k 的并行 Read 结果；200k 窗口
-/// 的目标仍是 16k、尾部维持 20k 上限。
-///
-/// 固定前缀本身已越过比例阈值时（32k 小窗口由冻结 system/工具定义主导），
-/// 比例阈值已无法达到，尾部改按请求硬顶余量保留：硬顶扣除固定前缀、生效的
-/// 窗口自适应摘要目标与一份确定性的工作余量（窗口 1/16），剩余预算留给最近
-/// 活跃消息，使压缩后的请求仍有工作余量并能看到刚读到的工具结果。
+/// 公式与不变式见 [super::budget::tail_budget_tokens]：原公式叠加「压缩后至少
+/// 容纳一个满额单步工具批」约束，与单步工具输出预算共用同一窗口 helper。
+/// 64k 固定前缀 21,967 时摘要目标 6,400、单步 6,400、尾部 6,833；32k 固定前缀
+/// 21,967 时摘要目标 2,188、单步 3,200、尾部 3,365；200k 目标 16,000、尾部保持
+/// 配置上限 20,000。
 pub(crate) fn tail_budget_tokens(
     config: &CompactConfig,
     context_window: Option<u32>,
     hard_cap_tokens: Option<u64>,
     fixed_prefix_tokens: u64,
 ) -> u64 {
-    let configured = u64::from(config.compact_user_message_max_tokens);
-    let Some(window_u32) = context_window.filter(|window| *window > 0) else {
-        return configured;
-    };
-    let window = u64::from(window_u32);
-    let cap = configured.min(window / 5);
-    let ratio = config.effective_async_compact_threshold();
-    if ratio <= 0.0 {
-        return cap;
-    }
-    let threshold = (window as f64 * ratio).ceil() as u64;
-    if fixed_prefix_tokens >= threshold {
-        let hard_cap = hard_cap_tokens.unwrap_or_else(|| window.saturating_sub(window / 25));
-        let summary_target = generation::SummaryWindow {
-            context_window: Some(window_u32),
-            hard_cap_tokens: Some(hard_cap),
-            fixed_prefix_tokens,
-        }
-        .summary_target_tokens(config.summary_max_tokens);
-        let work_margin = window / 16;
-        return cap.min(
-            hard_cap
-                .saturating_sub(fixed_prefix_tokens)
-                .saturating_sub(u64::from(summary_target))
-                .saturating_sub(work_margin),
-        );
-    }
-    let summary_target = generation::SummaryWindow {
-        context_window: Some(window_u32),
-        hard_cap_tokens: hard_cap_tokens.or_else(|| Some(window.saturating_sub(window / 25))),
-        fixed_prefix_tokens,
-    }
-    .summary_target_tokens(config.summary_max_tokens);
-    // 极小窗口或低阈值配置下不让摘要预留吃光尾部预算；64k/200k 目标低于此上限。
-    let summary_reserve = u64::from(summary_target).min(threshold / 2);
-    cap.min(
-        threshold
-            .saturating_sub(fixed_prefix_tokens)
-            .saturating_sub(summary_reserve),
-    )
+    super::budget::tail_budget_tokens(config, context_window, hard_cap_tokens, fixed_prefix_tokens)
 }
 
 fn stale() -> AgentError {

@@ -205,6 +205,11 @@ const CANCELLED_OUTPUT_MARKERS: &[&str] = &[
 const NOTIFICATION_SUMMARY_LIMIT: usize = 200;
 /// 诊断上界（字符数）。超出时截断并显式标注。
 const NOTIFICATION_DIAGNOSTIC_LIMIT: usize = 400;
+/// 后台子代理报告注入父会话的正文上限（tokens，按 chars/4 估算）。
+///
+/// 固定在单步工具预算上限以下，避免完成提醒绕开单步工具预算把父会话一次推回
+/// 压缩阈值；完整报告仍保留在子线程中，可经 `resume` 取回。
+const NOTIFICATION_REPORT_MAX_TOKENS: usize = 4_000;
 
 impl BackgroundTaskResult {
     /// 终态标签：通知正文与提醒标题的单一权威。
@@ -276,7 +281,7 @@ impl BackgroundTaskResult {
         } else if self.success {
             // 非 shell 任务（subagent 等）没有输出文件，结果正文是唯一交付。
             text.push_str("\nresult:\n");
-            text.push_str(&self.output);
+            text.push_str(&self.notification_result_report());
         }
         // child_thread_id 存在时追加恢复提示行：
         // 主 agent 从 bg 完成/失败通知中得知被中断的 subagent 可凭 thread_id 恢复
@@ -291,6 +296,40 @@ impl BackgroundTaskResult {
             text.push_str(&failure.render_model_summary());
         }
         text
+    }
+
+    fn notification_result_report(&self) -> String {
+        let max_chars = NOTIFICATION_REPORT_MAX_TOKENS.saturating_mul(4);
+        let total_chars = self.output.chars().count();
+        let Some(child_thread_id) = self.child_thread_id.as_deref() else {
+            return self.output.clone();
+        };
+        if total_chars <= max_chars {
+            return self.output.clone();
+        }
+        let total_tokens = total_chars.div_ceil(4);
+        // 预留标记的最大字符长度（数字按 total_tokens 的最坏位数估算）。
+        let marker_probe = format!(
+            "\n\n[Report truncated for the parent context budget: showed 0/{total_tokens} tokens (head and tail); full report remains in the child thread, resume with Agent(resume_thread_id: {child_thread_id}) if omitted details are needed.]\n\n"
+        );
+        let marker_budget = marker_probe.chars().count().saturating_add(16);
+        let keep_chars = max_chars.saturating_sub(marker_budget);
+        let head_chars = keep_chars.saturating_mul(3) / 4;
+        let tail_chars = keep_chars.saturating_sub(head_chars);
+        let head: String = self.output.chars().take(head_chars).collect();
+        let tail: String = self
+            .output
+            .chars()
+            .rev()
+            .take(tail_chars)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let shown_tokens = (head_chars + tail_chars).div_ceil(4);
+        format!(
+            "{head}\n\n[Report truncated for the parent context budget: showed {shown_tokens}/{total_tokens} tokens (head and tail); full report remains in the child thread, resume with Agent(resume_thread_id: {child_thread_id}) if omitted details are needed.]\n\n{tail}"
+        )
     }
 
     fn is_shell_task(&self) -> bool {

@@ -2428,44 +2428,47 @@ fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
     let window = 64_000u32;
     let threshold = (f64::from(window) * config.effective_async_compact_threshold()).ceil() as u64;
     assert_eq!(threshold, 41_600);
-    // T41/T43：摘要预留改用与摘要生成同源的窗口自适应目标。
-    // fixed 21,967 → target 9,868，tail = min(12,800, 41,600 - 21,967 - 9,868) = 9,765。
+    let tail_budget = crate::agent::compact_v2::handoff::tail_budget_tokens;
+    // T49：摘要目标受窗口十分之一收紧（min(9,868, 6,400)=6,400），尾部预算
+    // 再保留一个满额单步工具批（6,400）。available = 41,600 - 21,967 - 6,400 = 13,233；
+    // tail = min(原公式 12,800, 13,233 - 6,400 = 6,833) = 6,833。
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(window),
-            Some(61_440),
-            21_967,
-        ),
-        9_765
+        tail_budget(&config, Some(window), Some(61_440), 21_967),
+        6_833
     );
-    // fixed 22,000 → target 9,860，tail = 41,600 - 22,000 - 9,860 = 9,740。
+    // fixed 22,000 → target 6,400，available 13,200，tail = 6,800。
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(window),
-            Some(61_440),
-            22_000,
-        ),
-        9_740
+        tail_budget(&config, Some(window), Some(61_440), 22_000),
+        6_800
     );
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(window), None, 21_967),
-        9_765,
+        tail_budget(&config, Some(window), None, 21_967),
+        6_833,
         "缺省 hard_cap 与摘要目标使用同一 window - window/25 口径"
     );
+    assert_eq!(
+        crate::agent::compact_v2::budget::single_step_tool_budget_tokens(Some(window)),
+        6_400
+    );
     for fixed in [21_967u64, 22_000, 25_000] {
-        let tail = crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(window),
-            Some(61_440),
-            fixed,
-        );
+        let tail = tail_budget(&config, Some(window), Some(61_440), fixed);
+        let target = crate::agent::compact_v2::budget::SummaryWindow {
+            context_window: Some(window),
+            hard_cap_tokens: Some(61_440),
+            fixed_prefix_tokens: fixed,
+        }
+        .summary_target_tokens(config.summary_max_tokens);
+        let step = 6_400u64.min((threshold - fixed - u64::from(target)) / 2);
         assert!(
-            (7_400..=9_800).contains(&tail),
-            "fixed={fixed} tail={tail} must keep the adaptive summary target while fitting an 8-10k read batch"
+            (5_000..=6_833).contains(&tail),
+            "fixed={fixed} tail={tail} must fit a bounded 6.4k single-step read batch"
         );
-        // 实际摘要约 4k：基础估算 = 固定前缀 + 实际摘要 + 尾部，距阈值仍 >=5k。
+        assert!(tail >= step, "fixed={fixed} tail={tail} step={step}");
+        assert!(
+            fixed + u64::from(target) + tail <= threshold - step,
+            "fixed={fixed} target={target} tail={tail} must satisfy after <= threshold - step"
+        );
+        // 实际摘要约 4k：基础估算距阈值仍 >=5k。
         let baseline = fixed + tail + 4_000;
         assert!(
             baseline <= threshold - 5_000,
@@ -2473,50 +2476,44 @@ fn sixty_four_k_tail_budget_reserves_summary_below_threshold() {
         );
     }
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(200_000),
-            Some(192_000),
-            0,
-        ),
+        tail_budget(&config, Some(200_000), Some(192_000), 0),
         20_000,
         "200k window keeps the configured 20k tail budget"
     );
-    // 32k: 硬顶 30,720 - 固定前缀 22,000 - 摘要目标 2,180 - 工作余量 2,000 = 4,540。
-    let tail = crate::agent::compact_v2::handoff::tail_budget_tokens(
-        &config,
-        Some(32_000),
-        Some(30_720),
-        22_000,
+    assert_eq!(
+        tail_budget(&config, Some(200_000), Some(192_000), 21_967),
+        20_000,
+        "200k fixed prefix still leaves the configured 20k tail budget"
     );
-    assert_eq!(tail, 4_540);
-    assert!((3_500..=5_000).contains(&tail), "tail={tail}");
-    assert!(22_000 + 2_180 + tail <= 30_720 - 2_000);
+    // 32k: 硬顶 30,720 - 固定前缀 22,000 - 摘要目标 2,180 = available 6,540；
+    // 单步 3,200；max 尾 = 3,340（原公式 4,540 被收紧）。
+    let tail = tail_budget(&config, Some(32_000), Some(30_720), 22_000);
+    assert_eq!(tail, 3_340);
+    assert!(tail >= 3_200);
+    assert_eq!(22_000 + 2_180 + tail, 30_720 - 3_200);
     // hard_cap 缺省时回落到 window - window/25。
+    assert_eq!(tail_budget(&config, Some(32_000), None, 22_000), 3_340);
+    // e2e 量级固定前缀 21,967：余量 8,753 / 4 = 2,188，available 6,565，
+    // 尾预算 3,365（距硬顶 3,200 = 单步预算）。
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(&config, Some(32_000), None, 22_000),
-        4_540
+        tail_budget(&config, Some(32_000), Some(30_720), 21_967),
+        3_365
     );
-    // e2e 量级固定前缀 21,967：余量 8,753 / 4 = 2,188，尾部 4,565。
+    assert_eq!(21_967 + 2_188 + 3_365, 30_720 - 3_200);
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(32_000),
-            Some(30_720),
-            21_967,
-        ),
-        4_565
+        crate::agent::compact_v2::budget::single_step_tool_budget_tokens(Some(32_000)),
+        3_200
     );
     assert_eq!(
-        crate::agent::compact_v2::handoff::tail_budget_tokens(
-            &config,
-            Some(32_000),
-            Some(30_720),
-            30_720,
-        ),
+        tail_budget(&config, Some(32_000), Some(30_720), 30_720),
         0,
         "fixed prefix + summary + work margin exceeding the hard cap saturates to zero"
     );
+    // 极端不足：fixed 27,000 → target 930，原尾公式 790 < 单步 3,200；
+    // 两者按上限收缩到 790，保持 tail >= step 且不溢出硬顶。
+    let tight = tail_budget(&config, Some(32_000), Some(30_720), 27_000);
+    assert_eq!(tight, 790);
+    assert!(27_000 + 930 + tight <= 30_720 - tight);
 }
 
 #[tokio::test]
@@ -2552,13 +2549,13 @@ async fn sixty_four_k_compaction_lands_below_threshold_with_margin_and_rearms() 
         let requests = worker.requests.lock();
         assert_eq!(
             summary_request_target(&requests[0]),
-            4_930,
-            "64k 首轮目标 = target 9,860 / 2"
+            3_200,
+            "64k 首轮目标 = target 6,400 / 2（窗口 1/10 收紧）"
         );
         assert_eq!(
             requests[0].max_tokens,
-            Some(19_720),
-            "64k summary request ceiling = target*2"
+            Some(12_800),
+            "64k summary request ceiling = max(target*2, 8,192)"
         );
     }
     let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
@@ -2742,7 +2739,7 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
     let (_bound, mut ctx, _main, worker, _events) =
         make_scenario_with_fixed_prompt(0, false, FIXED).await;
     ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
-    // 14,000 chars ≈ 3,500 tokens，压后基础估算 ≈ 34.5k，距 41,600 留出 >6k。
+    // 摘要 14,000 chars ≈ 3,500 tokens；压后基础估算 ≈ 32k，距 41,600 留出 >9k。
     worker.summary_chars.store(14_000, Ordering::SeqCst);
     ctx.session
         .transcript
@@ -2753,7 +2750,8 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
         .transcript
         .write()
         .append(BaseMessage::ai("o".repeat(56_000)));
-    // 8 个并行 Read 结果 36,000 chars + 调用参数 ≈ 9.05k tokens，落在 ~9.7k 尾部预算内。
+    // 8 个并行 Read 各 4,500 chars；单步预算先截断到 ≤6,400 tokens，交换整体落入
+    // 6,833 的尾部预算（调用参数约 50 tokens）。
     let payloads: Vec<String> = (0..8)
         .map(|index| read_payload("t43", index, 4_500))
         .collect();
@@ -2772,9 +2770,9 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
             !request_text.contains("RECENT_READ t43"),
             "retained read batch must stay out of the summary input"
         );
-        // 64k fixed 21,967：target=(61,440-21,967)/4=9,868，首轮 4,934，max_tokens 19,736。
-        assert_eq!(summary_request_target(&requests[0]), 4_934);
-        assert_eq!(requests[0].max_tokens, Some(19_736));
+        // 64k fixed 21,967：target=min(9,868, 6,400)=6,400，首轮 3,200，max_tokens 12,800。
+        assert_eq!(summary_request_target(&requests[0]), 3_200);
+        assert_eq!(requests[0].max_tokens, Some(12_800));
     }
     let current = ctx
         .compact
@@ -2827,6 +2825,19 @@ async fn sixty_four_k_parallel_read_batch_stays_in_tail_and_allows_edit() {
         for index in 0..8 {
             assert!(text.contains(&format!("RECENT_READ t43 #{index}")));
         }
+        assert!(
+            text.contains("truncated"),
+            "truncation marker must reach the model"
+        );
+        let result_tokens: u64 = visible
+            .iter()
+            .filter(|message| matches!(message, BaseMessage::Tool { .. }))
+            .map(|message| (message.content().chars().count() as u64).div_ceil(4))
+            .sum();
+        assert!(
+            result_tokens <= 6_400,
+            "retained read outputs={result_tokens} must stay within the single-step budget"
+        );
     }
     super::admit_final_request(&ctx, after)
         .expect("request carrying the retained read tail must be admitted");
@@ -3403,12 +3414,36 @@ fn append_parallel_read_batch(
     prefix: &str,
     payloads: &[String],
 ) -> Vec<crate::messages::MessageId> {
-    let requests = (0..payloads.len())
+    let calls: Vec<(String, serde_json::Value)> = (0..payloads.len())
         .map(|index| {
+            (
+                "Read".to_string(),
+                serde_json::json!({"path": format!("file-{index}.rs")}),
+            )
+        })
+        .collect();
+    // 模拟生产 dispatch 的单步工具预算：同一批并行 Read 在写入 transcript 前
+    // 已按当前窗口预算截断，压缩尾部需要容纳的是截断后的交换。
+    let window = ctx
+        .compact
+        .context_budget
+        .as_ref()
+        .filter(|budget| budget.context_window > 0)
+        .map(|budget| budget.context_window);
+    let mut bounded = payloads.to_vec();
+    crate::agent::stages::tool_dispatch::tool_output_budget::apply_single_step_tool_budget(
+        &calls,
+        &mut bounded,
+        window,
+    );
+    let requests = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (_, input))| {
             crate::messages::ToolCallRequest::new(
                 format!("{prefix}-{index}"),
                 "Read",
-                serde_json::json!({"path": format!("file-{index}.rs")}),
+                input.clone(),
             )
         })
         .collect();
@@ -3417,7 +3452,7 @@ fn append_parallel_read_batch(
         .transcript
         .write()
         .append(BaseMessage::ai_with_tool_calls("", requests))];
-    for (index, payload) in payloads.iter().enumerate() {
+    for (index, payload) in bounded.iter().enumerate() {
         ids.push(
             ctx.session
                 .transcript
@@ -3595,6 +3630,13 @@ async fn sixty_four_k_read_compact_edit_rounds_keep_latest_batch_visible() {
         .write()
         .append(BaseMessage::ai("o".repeat(56_000)));
     for round in 0..3usize {
+        if round > 0 {
+            // 模拟前序工作累积，保持每轮都会触发压缩；新读批仍是最新交换。
+            ctx.session
+                .transcript
+                .write()
+                .append(BaseMessage::ai("o".repeat(56_000)));
+        }
         let prefix = format!("r{round}");
         let payloads: Vec<String> = (0..8)
             .map(|index| read_payload(&prefix, index, 4_500))
@@ -3672,8 +3714,8 @@ async fn sixty_four_k_read_compact_edit_rounds_keep_latest_batch_visible() {
             .estimated_context_tokens()
             .unwrap();
         assert!(
-            after < THRESHOLD - 5_000,
-            "round {round} after={after} must leave >=5k margin below {THRESHOLD}"
+            after <= THRESHOLD - 6_400,
+            "round {round} after={after} must satisfy after <= 41,600 - 6,400"
         );
         {
             let history = ctx.session.transcript.read();
@@ -3699,6 +3741,164 @@ async fn sixty_four_k_read_compact_edit_rounds_keep_latest_batch_visible() {
             .any(|message| message.id() == old_work),
         "older work must be replaced by the prefix summary"
     );
+}
+
+#[tokio::test]
+async fn sixty_four_k_summary_at_window_target_stays_below_threshold_minus_step() {
+    const WINDOW: u32 = 64_000;
+    const FIXED: u64 = 21_967;
+    const THRESHOLD: u64 = 41_600;
+    const STEP: u64 = 6_400;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    let hint_chars = crate::agent::compact_v2::CONTINUATION_HINT.chars().count() + 2;
+    let summary_prefix_chars =
+        "This session continues from a previous conversation. Below is a summary of the prior dialogue.\n\n"
+            .chars()
+            .count();
+    // 让完整摘要消息（CONTINUATION_HINT + 摘要前缀 + 正文）恰好达到 6,400 tokens。
+    worker.summary_chars.store(
+        (STEP as usize) * 4 - hint_chars - summary_prefix_chars,
+        Ordering::SeqCst,
+    );
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(56_000)));
+    let payloads: Vec<String> = (0..8)
+        .map(|index| read_payload("t49", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t49", &payloads);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(!step(&ctx).await.unwrap());
+    wait_entered(&worker).await;
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after <= THRESHOLD - STEP,
+        "after={after} must satisfy after <= 41,600 - 6,400 when the summary reaches its target"
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 10, "{visible:?}");
+        let content = visible[0].content();
+        let summary_tokens = (content.chars().count() as u64).div_ceil(4);
+        assert!(
+            summary_tokens <= STEP,
+            "simulated summary={summary_tokens} chars={} must hit the 6,400 target",
+            content.chars().count()
+        );
+        let visible_ids: std::collections::HashSet<_> =
+            visible.iter().map(|message| message.id()).collect();
+        for id in &batch {
+            assert!(
+                visible_ids.contains(id),
+                "latest read batch must stay in the retained tail"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn thirty_two_k_large_parallel_batch_keeps_latest_exchange_in_tail_under_hard_cap() {
+    const WINDOW: u32 = 32_000;
+    const FIXED: u64 = 21_967;
+    const HARD_CAP: u64 = 30_720;
+    const STEP: u64 = 3_200;
+    let (_bound, mut ctx, _main, worker, _events) =
+        make_scenario_with_fixed_prompt(0, false, FIXED).await;
+    ctx.compact.context_budget = Some(ContextBudget::new(WINDOW));
+    worker.output_limit.store(32_000, Ordering::SeqCst);
+    worker.summary_chars.store(5_270, Ordering::SeqCst);
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::human("old task"));
+    ctx.session
+        .transcript
+        .write()
+        .append(BaseMessage::ai("o".repeat(32_000)));
+    let payloads: Vec<String> = (0..20)
+        .map(|index| read_payload("t49b", index, 4_500))
+        .collect();
+    let batch = append_parallel_read_batch(&ctx, "t49b", &payloads);
+    worker.paused.store(true, Ordering::SeqCst);
+    assert!(matches!(step(&ctx).await, Err(AgentError::CompactPending)));
+    wait_entered(&worker).await;
+    {
+        let requests = worker.requests.lock();
+        assert_eq!(summary_request_target(&requests[0]), 1_094);
+        assert_eq!(requests[0].max_tokens, Some(8_192));
+    }
+    complete(&ctx, &worker).await;
+    assert!(step(&ctx).await.unwrap());
+    let after = ctx
+        .compact
+        .token_tracker
+        .read()
+        .estimated_context_tokens()
+        .unwrap();
+    assert!(
+        after <= HARD_CAP - STEP,
+        "after={after} must satisfy after <= 30,720 - 3,200"
+    );
+    assert!(
+        HARD_CAP - after >= STEP,
+        "hard-cap headroom={} must keep at least one full single-step batch",
+        HARD_CAP - after
+    );
+    {
+        let history = ctx.session.transcript.read();
+        let visible = history.visible_messages();
+        assert_eq!(visible.len(), 22, "{visible:?}");
+        assert!(visible[0].content().contains("RECOVERED"));
+        let visible_ids: std::collections::HashSet<_> =
+            visible.iter().map(|message| message.id()).collect();
+        for id in &batch {
+            assert!(
+                visible_ids.contains(id) && !history.is_excluded(*id),
+                "20-call read exchange must stay paired in the retained tail (no tail=0)"
+            );
+        }
+        let tool_messages: Vec<_> = visible
+            .iter()
+            .filter(|message| matches!(message, BaseMessage::Tool { .. }))
+            .collect();
+        assert_eq!(
+            tool_messages.len(),
+            20,
+            "every tool call must keep its result message"
+        );
+        let result_tokens: u64 = tool_messages
+            .iter()
+            .map(|message| (message.content().chars().count() as u64).div_ceil(4))
+            .sum();
+        assert!(
+            result_tokens <= STEP,
+            "result_tokens={result_tokens} must stay within 3,200"
+        );
+        let text = serde_json::to_string(&visible).unwrap();
+        for index in 0..20 {
+            assert!(
+                text.contains(&format!("RECENT_READ t49b #{index}")),
+                "visible tail missing read result #{index}"
+            );
+        }
+    }
+    super::admit_final_request(&ctx, after)
+        .expect("request carrying the bounded tail must fit below the hard cap");
 }
 
 struct ThinkingSummaryModel {

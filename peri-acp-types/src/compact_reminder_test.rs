@@ -105,4 +105,12 @@ fn test_current_continuation_prioritizes_archived_skills_and_targeted_checks() {
     assert!(CONTINUATION_HINT.contains("including preloads"));
     assert!(CONTINUATION_HINT.contains("Wait for needed results"));
     assert!(CONTINUATION_HINT.contains("Check state only if it can change the next action"));
+    assert!(CONTINUATION_HINT.contains("working memory"));
+    assert!(
+        CONTINUATION_HINT.contains("continue from the current task and next action in the summary")
+    );
+    assert!(CONTINUATION_HINT.contains("instead of re-reading summarized files in bulk"));
+    assert!(CONTINUATION_HINT.contains("minimal necessary slice (offset/limit)"));
+    assert!(CONTINUATION_HINT.contains("edit or verify immediately"));
+    assert!(CONTINUATION_HINT.contains("do not pre-read all files before acting"));
 }

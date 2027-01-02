@@ -1,5 +1,6 @@
 //! Asynchronous summaries and restoration of previously committed projections.
 
+pub(crate) mod budget;
 pub mod config;
 pub(crate) mod generation;
 pub(crate) mod handoff;

@@ -20,6 +20,7 @@ mod stage_effective_tool_dispatcher;
 use stage_effective_tool_dispatcher as effective_dispatcher;
 mod execution;
 pub(super) mod mcp_guard;
+pub(crate) mod tool_output_budget;
 
 use crate::agent::events_v2::RenderEvent;
 use crate::agent::react::{Reasoning, ToolCall, ToolResult};
