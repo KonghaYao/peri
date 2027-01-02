@@ -2555,7 +2555,7 @@ async fn sixty_four_k_compaction_lands_below_threshold_with_margin_and_rearms() 
         assert_eq!(
             requests[0].max_tokens,
             Some(12_800),
-            "64k summary request ceiling = max(target*2, 8,192)"
+            "64k summary request ceiling = max(target*2=12,800, reasoning floor 12,288)"
         );
     }
     let summary_request = serde_json::to_string(&worker.requests.lock()[0]).unwrap();
@@ -3197,8 +3197,8 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
         );
         assert_eq!(
             request.max_tokens,
-            Some(8_192),
-            "max_tokens = min(32,000, max(target*2, reasoning floor 8,192))"
+            Some(12_288),
+            "max_tokens = min(32,000, max(target*2, reasoning floor 12,288))"
         );
     }
     complete(&ctx, &worker).await;
@@ -3239,7 +3239,7 @@ async fn small_window_32k_adaptive_summary_budget_converges_with_headroom() {
             );
             assert_eq!(
                 request.max_tokens,
-                Some(8_192),
+                Some(12_288),
                 "round {round} request ceiling must stay bounded"
             );
         }
@@ -3327,7 +3327,7 @@ async fn small_window_32k_max_tokens_truncation_recovers_within_bounded_requests
         assert!(
             requests
                 .iter()
-                .all(|request| request.max_tokens == Some(8_192)),
+                .all(|request| request.max_tokens == Some(12_288)),
             "every recovery request must keep the bounded output ceiling"
         );
         let second = serde_json::to_string(&requests[1]).unwrap();
@@ -3840,7 +3840,7 @@ async fn thirty_two_k_large_parallel_batch_keeps_latest_exchange_in_tail_under_h
     {
         let requests = worker.requests.lock();
         assert_eq!(summary_request_target(&requests[0]), 1_094);
-        assert_eq!(requests[0].max_tokens, Some(8_192));
+        assert_eq!(requests[0].max_tokens, Some(12_288));
     }
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
@@ -4000,7 +4000,7 @@ async fn small_window_32k_parallel_read_batch_survives_hard_cap_compaction_and_a
             "retained read batch must stay out of the summary input"
         );
         assert_eq!(summary_request_target(&requests[0]), 1_090);
-        assert_eq!(requests[0].max_tokens, Some(8_192));
+        assert_eq!(requests[0].max_tokens, Some(12_288));
     }
     complete(&ctx, &worker).await;
     assert!(step(&ctx).await.unwrap());
@@ -4236,7 +4236,7 @@ async fn small_window_32k_summary_request_leaves_room_for_reasoning_tokens() {
         assert_eq!(requests.len(), 1, "summary must complete without recovery");
         let request = &requests[0];
         assert_eq!(summary_request_target(request), 1_090);
-        assert_eq!(request.max_tokens, Some(8_192));
+        assert_eq!(request.max_tokens, Some(12_288));
         let limit = request.max_tokens.unwrap();
         assert!(
             limit > 3_500 + 1_317,
