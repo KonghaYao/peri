@@ -1545,7 +1545,6 @@ popup-download-finished-notify = Theme download complete: { $success }/{ $total 
 # ---- System Notes (app message stream) ----
 app-note-budget-warning = Context usage { NUMBER($pct, maximumFractionDigits: 0) }% ({ $used }/{ $limit })
 app-note-compact-completed = { $type } completed { $detail }
-app-note-compact-completed-summary = { $type } completed { $detail } — { $summary }
 app-note-compact-detail = ({ $messages } messages, ~{ $tokens } tokens saved (est.), { $files } files, { $skills } skills)
 app-note-compact-detail-usage = ({ $messages } messages, ~{ $tokens } tokens saved (est.), context { $before }% → { $after }%, { $files } files, { $skills } skills)
 app-note-compact-detail-full = ({ $messages } messages, token saving unmeasured, { $files } files, { $skills } skills)

@@ -1023,7 +1023,16 @@ async fn test_compact_notes_follow_ui_locale_on_bridge_task() {
     let notes = note_texts(&VIEW_MODELS.state().read());
     assert_eq!(notes.len(), 1, "完成提示应替换压缩中行: {notes:?}");
     assert!(notes[0].contains("异步压缩完成"), "{}", notes[0]);
-    assert!(notes[0].contains("上下文占用 92% → 34%"), "{}", notes[0]);
+    assert!(
+        notes[0].contains("上下文占用 94% → 34%"),
+        "压缩前百分比应取事件估算而非陈旧状态栏快照: {}",
+        notes[0]
+    );
+    assert!(
+        !notes[0].contains("92%") && !notes[0].contains("Skills"),
+        "不得回退陈旧百分比或混入英文 Skills: {}",
+        notes[0]
+    );
 
     shutdown.cancel();
     drop(tx);

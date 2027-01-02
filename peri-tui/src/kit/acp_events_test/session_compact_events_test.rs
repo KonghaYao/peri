@@ -1318,11 +1318,15 @@ fn test_compact_notes_follow_ui_locale() {
         "应展示估算节省口径: {zh}"
     );
     assert!(
-        zh.contains("上下文占用 92% → 34%"),
-        "应展示真实占用变化: {zh}"
+        zh.contains("上下文占用 94% → 34%"),
+        "应展示真实占用变化（事件 before = after + saved）: {zh}"
     );
     assert!(
-        !zh.contains("Async compaction") && !zh.contains("Compressing"),
+        zh.contains("重新注入 0 个文件、0 个技能）"),
+        "Skills 需本地化: {zh}"
+    );
+    assert!(
+        !zh.contains("Async compaction") && !zh.contains("Compressing") && !zh.contains("Skills"),
         "中文界面不得混入英文压缩文案: {zh}"
     );
 
@@ -1346,8 +1350,125 @@ fn test_compact_notes_follow_ui_locale() {
     let en = &en_notes[0];
     assert!(en.contains("Async compaction completed"), "{en}");
     assert!(en.contains("~118869 tokens saved (est.)"), "{en}");
-    assert!(en.contains("context 92% → 34%"), "{en}");
+    assert!(en.contains("context 94% → 34%"), "{en}");
     assert!(!en.contains("压缩"), "英文界面不得混入中文压缩文案: {en}");
+}
+
+#[test]
+#[serial]
+fn test_compact_completed_usage_transition_prefers_event_estimates_over_stale_bar() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    struct Restore(Option<ContextUsage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::i18n::init(Some("en"));
+            *CONTEXT_USAGE.state().write() = self.0;
+        }
+    }
+    let _restore = Restore(*CONTEXT_USAGE.state().read());
+    crate::i18n::init(Some("zh-CN"));
+
+    // 状态栏仍是上一次快照 64%（20480/32000）；本次事件 before=29718、after=29679、saved=39。
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 20_480,
+        window: 32_000,
+    });
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactCompleted {
+            summary: "This session continues from a previous conversation. Below is the original summary."
+                .into(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "async".into(),
+            affected_count: 2,
+            estimated_tokens_saved: 39,
+            estimated_tokens_after: 29_679,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+    );
+
+    let note = current_note_texts(&mut state)
+        .into_iter()
+        .next()
+        .expect("完成提示应出现");
+    assert!(
+        note.contains("上下文占用 93% → 93%"),
+        "压缩前百分比应取事件估算而非陈旧状态栏快照: {note}"
+    );
+    assert!(!note.contains("64%"), "不得展示陈旧快照百分比: {note}");
+    assert!(
+        !note.contains("This session") && !note.contains("Below") && !note.contains("——"),
+        "完成提示不得拼接原始英文摘要正文: {note}"
+    );
+    assert!(
+        note.ends_with("重新注入 0 个文件、0 个技能）"),
+        "完成提示需完整本地化且不被截断: {note}"
+    );
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 29_679,
+            window: 32_000,
+        }),
+        "压缩完成时状态栏应立即刷新到压缩后估算"
+    );
+}
+
+#[test]
+#[serial]
+fn test_compact_completed_legacy_event_falls_back_to_context_usage() {
+    use crate::kit::atoms::{CONTEXT_USAGE, ContextUsage};
+
+    struct Restore(Option<ContextUsage>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::i18n::init(Some("en"));
+            *CONTEXT_USAGE.state().write() = self.0;
+        }
+    }
+    let _restore = Restore(*CONTEXT_USAGE.state().read());
+    crate::i18n::init(Some("zh-CN"));
+
+    *CONTEXT_USAGE.state().write() = Some(ContextUsage::Known {
+        tokens: 20_000,
+        window: 32_000,
+    });
+    let mut state = compact_test_state();
+    super::dispatch_and_notify(
+        &mut state,
+        &AcpEventData::CompactCompleted {
+            summary: String::new(),
+            messages: Vec::new(),
+            trigger: "auto".into(),
+            strategy: "async".into(),
+            affected_count: 2,
+            estimated_tokens_saved: 2_000,
+            estimated_tokens_after: 0,
+            files: Vec::new(),
+            skills: Vec::new(),
+        },
+    );
+
+    let note = current_note_texts(&mut state)
+        .into_iter()
+        .next()
+        .expect("完成提示应出现");
+    assert!(
+        note.contains("上下文占用 63% → 56%"),
+        "旧事件缺 estimated_tokens_after 时回退状态栏快照扣减: {note}"
+    );
+    assert_eq!(
+        *CONTEXT_USAGE.state().read(),
+        Some(ContextUsage::Known {
+            tokens: 18_000,
+            window: 32_000,
+        }),
+        "旧事件仍按节省量刷新状态栏占用"
+    );
 }
 
 #[test]
@@ -1365,7 +1486,14 @@ fn test_compact_completed_omits_percentage_when_usage_unknown() {
     let _restore = Restore(*CONTEXT_USAGE.state().read());
     crate::i18n::init(Some("en"));
 
-    for stored in [None, Some(ContextUsage::Unknown)] {
+    for stored in [
+        None,
+        Some(ContextUsage::Unknown),
+        Some(ContextUsage::Known {
+            tokens: 1_000,
+            window: 0,
+        }),
+    ] {
         *CONTEXT_USAGE.state().write() = stored;
         let mut state = compact_test_state();
         super::dispatch_and_notify(
@@ -1388,6 +1516,11 @@ fn test_compact_completed_omits_percentage_when_usage_unknown() {
             .expect("完成提示应出现");
         assert!(!note.contains('%'), "未知占用不得伪造百分比: {note}");
         assert!(!note.contains("→"), "未知占用不得显示变化箭头: {note}");
+        assert_eq!(
+            *CONTEXT_USAGE.state().read(),
+            stored,
+            "窗口未知时不得改写状态栏占用"
+        );
     }
 }
 

@@ -53,6 +53,34 @@ pub(crate) fn usage_transition(
     Some((before.round() as u64, after.round() as u64))
 }
 
+/// 用压缩事件自带的前后估算与当前有效 window 计算百分比变化。
+///
+/// ACP 事件只透传 `estimated_tokens_after` 与 `estimated_tokens_saved`，生产侧
+/// `estimated_tokens_after = estimated_tokens_before.saturating_sub(saved)`，故
+/// `after > 0` 时用 `after + saved` 还原压缩前估算。`after == 0`（旧事件缺字段或
+/// 未测量）或窗口未知时返回 `None`，由调用方回退到状态栏快照。
+pub(crate) fn compact_event_usage_transition(
+    stored: Option<ContextUsage>,
+    estimated_tokens_after: u64,
+    estimated_tokens_saved: u64,
+) -> Option<(u64, u64)> {
+    let Some(ContextUsage::Known { window, .. }) = stored else {
+        return None;
+    };
+    if estimated_tokens_after == 0 {
+        return None;
+    }
+    let before = ContextUsage::Known {
+        tokens: estimated_tokens_after.saturating_add(estimated_tokens_saved),
+        window,
+    };
+    let after = ContextUsage::Known {
+        tokens: estimated_tokens_after,
+        window,
+    };
+    usage_transition(Some(before), Some(after))
+}
+
 /// 压缩完成后用事件携带的压缩后估算立即刷新展示值，避免等待下一次 Act 的
 /// `StateSnapshotMeta`。旧事件缺省 `estimated_tokens_after` 为 0 时退化为按节省量扣减。
 /// 返回是否实际更新了已知占用。

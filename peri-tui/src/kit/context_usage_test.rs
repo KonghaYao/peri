@@ -97,6 +97,46 @@ fn compact_estimate_updates_known_usage_immediately() {
     restore(previous);
 }
 
+/// 压缩事件自带前后估算与当前有效 window 计算百分比，忽略快照中的滞后 token 值。
+#[test]
+#[serial]
+fn compact_event_transition_uses_event_estimates_and_current_window() {
+    let stale = Some(ContextUsage::Known {
+        tokens: 20_480,
+        window: 32_000,
+    });
+    assert_eq!(
+        super::compact_event_usage_transition(stale, 29_679, 39),
+        Some((93, 93)),
+        "before 由 after + saved 还原，百分比按当前 window 四舍五入"
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(stale, 0, 39),
+        None,
+        "旧事件缺 estimated_tokens_after 时交由调用方回退快照"
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(None, 29_679, 39),
+        None
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(Some(ContextUsage::Unknown), 29_679, 39),
+        None
+    );
+    assert_eq!(
+        super::compact_event_usage_transition(
+            Some(ContextUsage::Known {
+                tokens: 20_480,
+                window: 0,
+            }),
+            29_679,
+            39,
+        ),
+        None,
+        "窗口无效时不得猜测百分比"
+    );
+}
+
 /// window 变化：同一批 token 的百分比按当前有效 window 重算。
 #[test]
 #[serial]

@@ -1041,3 +1041,34 @@ fn info_system_note_wraps_at_standard_width() {
     assert!(!joined.contains('…'));
     assert!(joined.contains(tail));
 }
+
+/// 本地化压缩完成提示在 220 与 80 列均完整保留，尾部不被截断。
+#[test]
+fn compact_completion_note_stays_complete_at_220_and_80_cols() {
+    let text = "异步压缩完成 （压缩 2 条消息，估算节省 39 tokens，上下文占用 93% → 93%，重新注入 0 个文件、0 个技能）";
+    for cols in [220, 80] {
+        let grid = GridSpec::grid_for(cols);
+        let vm = TuiRenderUnit::TuiSystemNote(TuiSystemNote {
+            text: text.to_string(),
+            level: TuiNoteLevel::Info,
+            content_hash: 205,
+            standalone: true,
+        });
+        let lines = render::vm_to_lines(&vm, &grid);
+        assert!(!lines.is_empty(), "cols={cols}");
+        for line in &lines {
+            let rendered = super::line_text(line);
+            assert!(!rendered.contains('…'), "不得用省略号截断: {rendered:?}");
+            assert!(
+                rendered.width() <= grid.line_width() as usize,
+                "折行后每行不得超过网格宽度: {rendered:?}"
+            );
+        }
+        // 每行最后一个 span 是折行后的正文；拼接后必须与全文一致。
+        let body: String = lines
+            .iter()
+            .filter_map(|line| line.spans.last().map(|s| s.content.as_ref()))
+            .collect();
+        assert_eq!(body, text, "cols={cols} 完成提示须完整保留");
+    }
+}

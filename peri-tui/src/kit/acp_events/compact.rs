@@ -183,18 +183,24 @@ pub(super) fn handle_compact_completed(
     }
 
     // 压缩完成后立即按压缩后估算刷新状态栏上下文占用，不等下一轮 Act 的 StateSnapshotMeta。
-    // 完成提示展示的是同一份状态前后百分比，与 composer 状态栏口径一致；任一侧未知则省略。
-    let usage_before = crate::kit::context_usage::current_usage();
+    // 完成提示的占用变化优先用事件自带的前后估算与当前有效 window 计算，避免读到滞后的
+    // 状态栏快照作为压缩前值；旧事件缺 estimated_tokens_after 时才回退快照口径。
+    let stored_usage = crate::kit::context_usage::current_usage();
+    let mut usage_transition = crate::kit::context_usage::compact_event_usage_transition(
+        stored_usage,
+        estimated_tokens_after,
+        estimated_tokens_saved,
+    );
     let usage_updated = crate::kit::context_usage::apply_compact_estimate(
         estimated_tokens_after,
         estimated_tokens_saved,
     );
-    let usage_after = crate::kit::context_usage::current_usage();
-    let usage_transition = if usage_updated {
-        crate::kit::context_usage::usage_transition(usage_before, usage_after)
-    } else {
-        None
-    };
+    if usage_transition.is_none() && usage_updated {
+        usage_transition = crate::kit::context_usage::usage_transition(
+            stored_usage,
+            crate::kit::context_usage::current_usage(),
+        );
+    }
 
     // 完成事件替换压缩中行；若旧端未发 CompactScheduled，清理是 no-op。
     clear_compacting_note(state);
@@ -232,28 +238,14 @@ pub(super) fn handle_compact_completed(
         detail_args.push(("after".to_string(), FluentValue::from(after)));
     }
     let detail = i18n::tr_args(detail_key, &detail_args);
-    let summary_display: String = summary.chars().take(60).collect();
-    let text = if summary_display.is_empty() {
-        i18n::tr_args(
-            "app-note-compact-completed",
-            &[
-                ("detail".into(), FluentValue::from(detail.as_str())),
-                ("type".into(), FluentValue::from(compact_type.as_str())),
-            ],
-        )
-    } else {
-        i18n::tr_args(
-            "app-note-compact-completed-summary",
-            &[
-                ("detail".into(), FluentValue::from(detail.as_str())),
-                (
-                    "summary".into(),
-                    FluentValue::from(summary_display.as_str()),
-                ),
-                ("type".into(), FluentValue::from(compact_type.as_str())),
-            ],
-        )
-    };
+    // 完成提示只展示本地化统计信息；事件携带的 summary 是原始摘要正文，不面向用户展示。
+    let text = i18n::tr_args(
+        "app-note-compact-completed",
+        &[
+            ("detail".into(), FluentValue::from(detail.as_str())),
+            ("type".into(), FluentValue::from(compact_type.as_str())),
+        ],
+    );
     if trigger == "manual" {
         crate::kit::atoms::PENDING_COMPACT_NOTE.set(Some(text.clone()));
     }
